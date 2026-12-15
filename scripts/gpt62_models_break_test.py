@@ -379,6 +379,7 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--dry-anchors", action="store_true")
+    ap.add_argument("--tolerate", action="append", default=[], help="a failed check label (prefix) excused in the positive controls only")
     args = ap.parse_args()
     if args.dry_anchors:
         return check_anchors()
@@ -396,6 +397,14 @@ def main():
         for control in CONTROLS:
             r = selftest(binary, work, control)
             ok = r.returncode == 0
+            if not ok and args.tolerate:
+                # A local run on a Mac whose live assistant holds its own keep-awake
+                # assertion fails one real-system check on the unmodified copy too
+                # (identical on the shipped release). Only listed labels are excused.
+                failed = [l.strip()[1:].strip() for l in (r.stdout + r.stderr).splitlines() if l.strip().startswith("✖")]
+                ok = bool(failed) and all(any(f.startswith(t) for t in args.tolerate) for f in failed)
+                if ok:
+                    print(f"  (tolerated on this machine: {failed})", flush=True)
             print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes {' '.join(control[:1] + control[3:])}", flush=True)
             if not ok:
                 print((r.stdout + r.stderr)[-3000:])
