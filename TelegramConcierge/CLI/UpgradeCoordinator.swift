@@ -46,7 +46,14 @@ enum UpgradeCoordinator {
         }
     }
 
+    enum Reason: String, Error {
+        case busy = "busy_return", unwritable, trust = "trust_refused"
+        case host = "needs_newer_host", invalid = "manifest_invalid"
+        case recovery = "stuck_recovery"
+    }
+
     enum Outcome: Equatable {
+        case publicationFailed(Reason)
         case committed(version: String, barrierId: String)
         case cancelled(String)
         case refused(String)
@@ -81,7 +88,7 @@ enum UpgradeCoordinator {
     static func acquire(_ paths: UpgradeBarrier.Paths = .live) -> Result<ProfileFileLock, UpgradeJournal.Failure> {
         switch UpgradeFiles.take(paths.lock) {
         case .acquired(let l): return .success(l)
-        case .busy: return .failure(.init(alreadyRunning))
+        case .busy: return .failure(.init(alreadyRunning, reason: .busy))
         case .failed(let why): return .failure(.init(why))
         }
     }
@@ -99,6 +106,11 @@ enum UpgradeCoordinator {
         guard let barrier = previous else { return nil }
         switch barrier.state {
         case .cancelled:
+            if case .value = UpgradeBarrier.journal(settings.paths) {
+                guard case .cancelled = UpgradeJournal.recover(barrier, allowStuck: false, paths: settings.paths) else {
+                    return UpgradeBarrier.stuckMessage
+                }
+            }
             guard case .absent = UpgradeBarrier.journal(settings.paths) else { return UpgradeBarrier.stuckMessage }
             return nil
         case .closed:
@@ -167,6 +179,7 @@ enum UpgradeCoordinator {
         if adaCLIVersion.hasSuffix("-dev"), let override = runOverrideForTesting { return await override(staged, settings, afterCommit) }
         let paths = settings.paths
         let own = settings.ownLease
+        if settings.publication != nil { UpgradeService.swapHook("coordinator", staged.binary) }
         // 3. Publish the barrier (under registry.lock when there is one).
         var barrier = UpgradeBarrier.Record(
             id: settings.publication?.barrierID ?? UUID().uuidString.lowercased(), state: .open, targetVersion: staged.version, targetSequence: staged.sequence,
@@ -178,7 +191,7 @@ enum UpgradeCoordinator {
         // Every running Briglia must be a member (R1): one without a lease
         // would never park.
         let unleased = settings.unleased()
-        if !unleased.isEmpty { return .refused(UnleasedInstances.describe(unleased)) }
+        if !unleased.isEmpty { return settings.publication == nil ? .refused(UnleasedInstances.describe(unleased)) : .publicationFailed(.busy) }
         do {
             if AssistantRegistry.exists(settings.registryPaths) {
                 try AssistantRegistry.withLock(settings.registryPaths) { doc in
@@ -187,10 +200,10 @@ enum UpgradeCoordinator {
                         // admissible); a live one is still being set up.
                         if r.state == "adding", let op = r.addingOp,
                            ProfileFileLock.probe(settings.registryPaths.txLease(op)) == .dead { continue }
-                        if r.state == "adding" { throw UpgradeJournal.Failure("‘\(r.displayName)’ is being set up; try again in a minute") }
-                        if r.state != "active" { throw UpgradeJournal.Failure("‘\(r.displayName)’ is being removed; try again in a minute") }
+                        if r.state == "adding" { throw UpgradeJournal.Failure("‘\(r.displayName)’ is being set up; try again in a minute", reason: .busy) }
+                        if r.state != "active" { throw UpgradeJournal.Failure("‘\(r.displayName)’ is being removed; try again in a minute", reason: .busy) }
                         for (_, a) in r.activeTx where ProfileFileLock.probe(settings.registryPaths.txLease(a.txId)) != .dead {
-                            throw UpgradeJournal.Failure("a settings change of ‘\(r.displayName)’ is finishing; try again in a minute")
+                            throw UpgradeJournal.Failure("a settings change of ‘\(r.displayName)’ is finishing; try again in a minute", reason: .busy)
                         }
                     }
                     UpgradeBarrier.clearAcks(paths)
@@ -201,24 +214,25 @@ enum UpgradeCoordinator {
                 try UpgradeBarrier.writeBarrier(barrier, paths)
             }
         } catch {
+            if settings.publication != nil { return .publicationFailed((error as? UpgradeJournal.Failure)?.reason ?? .unwritable) }
             return .refused("\(error)")
         }
         MemberEntry.isCoordinator = true
         try? own?.update { $0.coordinator = true }
-        func cancel(_ why: String) -> Outcome {
+        func cancel(_ why: String, _ reason: Reason = .busy) -> Outcome {
             barrier.state = .cancelled
             barrier.reason = why
             try? UpgradeBarrier.writeBarrier(barrier, paths)
             try? own?.update { $0.coordinator = false }
             MemberEntry.isCoordinator = false
-            return .cancelled(why)
+            return settings.publication == nil ? .cancelled(why) : .publicationFailed(reason)
         }
         // Then probe every lease (the ordering rule). Snapshot assistants.
         let dirs = settings.solo ? [] : memberDirectories(settings.registryPaths, defaultDirectory: paths.root.deletingLastPathComponent().appendingPathComponent("members", isDirectory: true))
         var participants: [UpgradeBarrier.Participant] = []
         for d in dirs {
             for e in MemberLeases.list(d.directory) where e.probe != .dead {
-                if e.probe == .unknown { return cancel("a Briglia process of ‘\(displayName(d.profile, settings.registryPaths))’ cannot be identified") }
+                if e.probe == .unknown { return cancel("a Briglia process of ‘\(displayName(d.profile, settings.registryPaths))’ cannot be identified", .trust) }
                 if e.isAssistant, let side = e.sidecar {
                     participants.append(.init(profile: d.profile, generation: d.generation, lease: e.uuid,
                                               incarnation: side.incarnation, coordinator: e.uuid == own?.uuid))
@@ -226,7 +240,7 @@ enum UpgradeCoordinator {
             }
         }
         barrier.participants = participants
-        do { try UpgradeBarrier.writeBarrier(barrier, paths) } catch { return cancel("cannot record the update: \(error)") }
+        do { try UpgradeBarrier.writeBarrier(barrier, paths) } catch { return cancel("cannot record the update: \(error)", .unwritable) }
 
         // 4–5. Wait for every participant to park and every session to end.
         let deadline = Date().addingTimeInterval(settings.waitSeconds)
@@ -236,10 +250,11 @@ enum UpgradeCoordinator {
             var busy: [String] = []
             for d in dirs {
                 for e in MemberLeases.list(d.directory) where e.probe != .dead {
-                    if e.probe == .unknown { return cancel("a Briglia process of ‘\(displayName(d.profile, settings.registryPaths))’ cannot be identified") }
+                    if e.probe == .unknown { return cancel("a Briglia process of ‘\(displayName(d.profile, settings.registryPaths))’ cannot be identified", .trust) }
                     if e.uuid == own?.uuid, !e.isAssistant { continue }      // a session coordinator
                     if e.isAssistant {
                         if !participants.contains(where: { $0.lease == e.uuid }) {
+                            if settings.publication != nil { return cancel("An assistant is starting.") }
                             // A late starter: it parks at startup and acks;
                             // add it to the snapshot before publication.
                             if let ack = UpgradeBarrier.readAck(e.uuid, paths), ack.barrierId == barrier.id, ack.state == .parked,
@@ -286,15 +301,18 @@ enum UpgradeCoordinator {
         }
 
         guard await settings.ready() else { return cancel("busy_return") }
-        let exclusive = settings.solo ? SoloPublication.Exclusive() : nil
+        let exclusive: SoloPublication.Exclusive?
+        do { exclusive = settings.solo ? try SoloPublication.Exclusive.acquire() : nil }
+        catch let reason as Reason { return cancel(reason.rawValue, reason) }
+        catch { return cancel("Cannot lock the installation.", .unwritable) }
         defer { withExtendedLifetime(exclusive) {} }
-        if settings.solo && (exclusive == nil || CoordinationMode.active) { return cancel("busy_return") }
+        if settings.solo && CoordinationMode.active { return cancel("busy_return") }
         // 6. Pre-publication checks with everyone parked.
         let lateUnleased = settings.unleased()
         if !lateUnleased.isEmpty { return cancel(UnleasedInstances.describe(lateUnleased)) }
         for root in settings.checkpointRoots() {
             do { try TurnCheckpointStore.refuseReplacementWithUnfinishedEnvelope(dataRoot: root) } catch {
-                return cancel("\(error)")
+                return cancel("\(error)", .recovery)
             }
         }
         // The trust floor (an unreadable one is not known: nothing is
@@ -308,15 +326,17 @@ enum UpgradeCoordinator {
             return trustRefusal(candidate: staged.sequence, floor: floor.sequence,
                                 installed: settings.installedSequence(settings.executable))
         }
+        var boundaryReason: Reason?
         func publicationRefusal() -> String? {
             if let refusal = checkCandidate() { return settings.publication == nil ? refusal : "trust_refused" }
             guard lock.verifyName(), exclusive?.verifyName() != false else { return "trust_refused" }
             if let publication = settings.publication {
-                return publication.decide(installed: settings.installedSequence(settings.executable), solo: settings.solo)
+                boundaryReason = publication.decide(installed: settings.installedSequence(settings.executable), solo: settings.solo)
+                return boundaryReason?.rawValue
             }
             return settings.beginPublication() ? nil : "cancelled by the user before anything was installed"
         }
-        if let refusal = checkCandidate() { return cancel(settings.publication == nil ? refusal : "trust_refused") }
+        if let refusal = checkCandidate() { return cancel(settings.publication == nil ? refusal : "trust_refused", .trust) }
         if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed") }
         // 7–8. Journal, swap, verify, commit.
         do {
@@ -326,7 +346,7 @@ enum UpgradeCoordinator {
                                                   underLock: publicationRefusal)
             try UpgradeJournal.commit(journal, barrier: &barrier, paths: paths)
         } catch let notMoved as UpgradeJournal.NothingMoved {
-            return cancel(notMoved.description)
+            return cancel(notMoved.description, boundaryReason ?? notMoved.reason)
         } catch {
             // The same table recovery uses (rollback or stuck).
             let current = UpgradeBarrier.current(paths) ?? barrier
@@ -393,6 +413,11 @@ enum UpgradeCoordinator {
         }
         defer { held?.release() }
         guard var barrier = UpgradeBarrier.current(settings.paths), barrier.state == .committed else { return .waiting }
+        // An unrelated hosted launch cannot diagnose a bad installation
+        // merely because its launcher selected a different executable.
+        if HostContext.isHosted, let path = barrier.executable, path != UpgradeService.executableURL.path {
+            return .waiting
+        }
         guard UpgradeBarrier.committedPairOnDisk(barrier, paths: settings.paths) else {
             barrier.state = .stuck
             barrier.reason = pairMismatchReason

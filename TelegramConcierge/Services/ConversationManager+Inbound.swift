@@ -380,7 +380,10 @@ extension ConversationManager {
                         } else {
                         upgradePollingProducers = false
                         let polled: [TelegramBotService.PolledUpdate]
+                        let backlogEpoch = telegramBacklogEpoch
+                        try await telegramService.requireReadableCursor()
                         let replay = await telegramService.retainedHead()
+                        guard !isRestoringMind, backlogEpoch == telegramBacklogEpoch else { continue }
                         if let replay {
                             if admissionPaused { continue }
                             polled = [.init(updateId: replay.updateId, update: replay)]
@@ -424,10 +427,12 @@ extension ConversationManager {
                                 // this is the call it always was.)
                                 let work = !Self.upgradeExempt(update.message?.text ?? "")
                                 if work { upgradeIngress += 1 }
+                                if replay != nil && adaCLIVersion.hasSuffix("-dev") { replayForTesting?(update) }
                                 await processPolledUpdate(update)
                                 if work { upgradeIngress -= 1 }
                                 processingTelegramUpdateId = nil
                             }
+                            if replay != nil && backlogEpoch != telegramBacklogEpoch { break }
                             if !persistPendingInboundBuffers() {
                                 inboundDurabilityFailure = true
                             }

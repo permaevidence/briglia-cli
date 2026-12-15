@@ -320,11 +320,12 @@ enum UpgradeBarrier {
             rec = Installed(version: disk.version, sequence: disk.sequence, executable: path,
                             binarySHA256: old.binarySHA256, bundleHash: old.bundleHash)
         } else {
-            // A host can launch the previous image at a different path.
-            // Standalone solo sessions stay with their own installation.
-            guard case .value(let raw) = readFile(paths.installed, as: Installed.self), raw.sequence > runningSequence,
-                  CoordinationMode.active || HostContext.isHosted || raw.executable == executable.path,
-                  let installed = validatedInstalled(paths, executable: URL(fileURLWithPath: raw.executable)),
+            // A hosted launch belongs to the resolved executable selected
+            // by the launcher. Only non-hosted enrolled members follow the
+            // shared installation across paths.
+            guard case .value(let raw) = readFile(paths.installed, as: Installed.self), raw.sequence > runningSequence else { return }
+            let adopted = !HostContext.isHosted && CoordinationMode.active ? URL(fileURLWithPath: raw.executable) : executable
+            guard let installed = validatedInstalled(paths, executable: adopted),
                   installed.sequence > runningSequence else { return }
             rec = installed
         }
@@ -369,7 +370,8 @@ enum UpgradeBarrier {
     /// barrier's committed binary hash equals the installed binary's.
     static func committedPairOnDisk(_ barrier: Record, paths: Paths = .live) -> Bool {
         guard let expected = barrier.committedBinarySHA256, case .value(let rec) = readFile(paths.installed, as: Installed.self),
-              rec.binarySHA256 == expected else { return false }
+              rec.binarySHA256 == expected, barrier.executable == nil || barrier.executable == rec.executable,
+              !HostContext.isHosted || rec.executable == UpgradeService.executableURL.path else { return false }
         return validatedInstalled(paths, executable: URL(fileURLWithPath: rec.executable)) != nil
     }
 

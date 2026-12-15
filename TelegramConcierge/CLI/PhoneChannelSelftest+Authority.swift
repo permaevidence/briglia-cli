@@ -61,7 +61,36 @@ extension PhoneManagerLab {
 
     /// A phone's command that ends in the exec. `path`: "restart",
     /// "upgrade" (one assistant) or "coordinated".
+    private func ordinaryRouting() async {
+        guard let (manager, phone, _) = await pairedWithHistory("XE4") else { return }
+        let telegram = addTelegram(manager)
+        manager._svSetLastUserAddress(telegramAddress)
+        let gate = LifeGate()
+        UpgradeService.checkOverrideForTesting = {
+            await gate.wait()
+            return .available(.init(version: "9.9.21", sequence: 999, url: "https://invalid.example/test", sha256: "00", size: 1))
+        }
+        UpgradeService.installOverrideForTesting = { _ in }
+        await manager.inTelegramReplyScope { _ = await manager.handleControlCommandIfNeeded("/upgrade") }
+        let waiting = await transportEventually(5) { gate.hasEntered }
+        await sgCommand(phone, "intervening", "/status")
+        let answer = await sgAwaitResult(phone, "intervening")
+        let changed = manager.ambientAddress == appChat
+        UpgradeService.restartInterceptForTesting = { [self] in
+            let marker = UpgradeService.consumeRestartMarker()
+            log.check("XE4 a detached Telegram upgrade retains its address through a phone command and restart",
+                      waiting && changed && answer?.ok == true && marker?.channel == telegramAddress
+                        && telegram.delivered.contains { $0.contains("Updating") }
+                        && telegram.delivered.contains { $0.contains("installed — restarting") })
+            exit(PhoneChannelSelftest.summary(log))
+        }
+        gate.release()
+        _ = await transportEventually(15) { !manager.ordinaryUpgradeRunning }
+        log.check("XE4 the ordinary upgrade reached restart", false)
+    }
+
     func s8Exec(_ path: String) async {
+        if path == "ordinary" { await ordinaryRouting(); return }
         ConversationManager.phoneSecurityNoticesMutedForTesting = true
         let label = ["restart": "XE1", "upgrade": "XE2", "coordinated": "XE3"][path] ?? "XE?"
         let what = ["restart": "/restart", "upgrade": "/upgrade on one assistant", "coordinated": "/upgrade coordinated"][path] ?? path

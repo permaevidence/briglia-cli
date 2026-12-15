@@ -606,6 +606,8 @@ extension ConversationManager {
             intent = saved
         }
         else {
+            do { try await telegramService.requireReadableCursor() }
+            catch { return "✖ Cannot read the Telegram backlog. Repair telegram_offset.json before rotating." }
             let cursor = await telegramService.confirmedCursor()
             intent = ManagedBots.RotationIntent(botId: botId, startedAt: Date(), lastUpdateId: cursor.lastUpdateId, lastUpdateAt: cursor.lastUpdateAt)
         }

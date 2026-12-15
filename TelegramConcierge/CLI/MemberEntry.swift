@@ -116,11 +116,25 @@ enum MemberEntry {
         MemberLeases.directory(profile: profile, generation: generation)
     }
 
-    static func enter(arguments: [String]) {
+    static func enter(arguments: [String], settings: UpgradeCoordinator.Settings = .init()) {
         guard let role = classify(arguments) else { return }
+        // Identification and migration own their own zero-write preflight.
+        // Leave pending installs to the command gates (including setup-api's
+        // structured refusal). No member or publication directory yet.
+        if arguments == ["setup-api", "status"] || arguments == ["setup-api", "migrate"] ||
+            ["migrate", "__migrate-probe", "__migrate-gate"].contains(arguments.first ?? "") { return }
+        let migration = IdentityMigration.status()
+        if migration.pending {
+            // Diagnostics remain usable. API verbs have their own JSON
+            // migration_needed response, including the service verbs.
+            if arguments.first == "setup-api" || arguments.first == "doctor" ||
+                arguments == ["service", "status"] || arguments == ["toolchain", "status"] { return }
+            print(IdentityMigration.pendingMessage(migration))
+            exit(2)
+        }
         if role != .recovery {
             guard SoloPublication.enter() else { fail(UpgradeBarrier.updatingMessage, code: 75) }
-            recoverBeforeEntry(role: role)
+            recoverBeforeEntry(role: role, settings: settings)
         }
         if CoordinationMode.active { enter(role: role) }
     }
@@ -271,7 +285,7 @@ enum MemberEntry {
                 }
                 if barrier.state == .open, let lease = current {
                     UpgradeBarrier.writeAck(UpgradeBarrier.Ack(barrierId: barrier.id, incarnation: lease.sidecar.incarnation,
-                                                               state: .parked, reason: "starting"), lease: lease.uuid)
+                                                               state: barrier.intentID == nil ? .parked : .busy, reason: "starting"), lease: lease.uuid)
                 }
                 Thread.sleep(forTimeInterval: poll)
             case .committed:

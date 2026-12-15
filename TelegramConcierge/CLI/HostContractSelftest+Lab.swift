@@ -1463,7 +1463,20 @@ enum HostContractRoles {
                                                  binarySHA256: UpgradeBarrier.sha256(file: binary) ?? "", bundleHash: "absent")
         try? UpgradeBarrier.encoder().encode(installed).write(to: paths.installed)
         let before = HostContext.instanceID
-        UpgradeBarrier.reexecIfOlder(paths, runningSequence: ReleaseSequence.compiled) { path, _ in
+        // The disposable launch selects its own installation independently
+        // of installed.json. Even a valid newer pair elsewhere cannot win.
+        guard let other = try? UpgradeIntentSelftest.Fixture.pair(root.appendingPathComponent("other"),
+                                                                 sequence: installed.sequence + 1, version: "10.0.0"),
+              let pair = UpgradeBarrier.identity(binary: other.binary, bundle: other.bundle),
+              UpgradeBarrier.releaseIdentity(of: other.binary)?.sequence == other.sequence,
+              UpgradeJournal.probeInstalled(other.binary, barrierId: "") else { Foundation.exit(2) }
+        let foreign = UpgradeBarrier.Installed(version: other.version, sequence: other.sequence, executable: other.binary.path,
+                                               binarySHA256: pair.binarySHA256, bundleHash: pair.bundleHash)
+        try? UpgradeBarrier.encoder().encode(foreign).write(to: paths.installed)
+        guard UpgradeBarrier.validatedInstalled(paths, executable: other.binary) == foreign else { Foundation.exit(2) }
+        UpgradeBarrier.reexecIfOlder(paths, executable: binary) { _, _ in Foundation.exit(3) }
+        try? UpgradeBarrier.encoder().encode(installed).write(to: paths.installed)
+        UpgradeBarrier.reexecIfOlder(paths, runningSequence: ReleaseSequence.compiled, executable: binary) { path, _ in
             guard mode == "ok" else { errno = ENOENT; return }
             let next = HostContext.read(environment: ProcessInfo.processInfo.environment, pid: getpid(), headless: true)
             let object: [String: Any] = [

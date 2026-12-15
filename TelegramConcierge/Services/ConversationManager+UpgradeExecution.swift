@@ -49,13 +49,25 @@ extension ConversationManager {
     }
 
     func executeUpgrade(_ expected: UpgradeIntent) async throws {
-        guard ownsUpgradeWork, !ordinaryUpgradeRunning, !HostQuit.shared.accepted,
-              case .success(let lock) = UpgradeCoordinator.acquire() else { return }
+        guard ownsUpgradeWork, !ordinaryUpgradeRunning, !HostQuit.shared.accepted else { return }
+        let lock: ProfileFileLock
+        switch UpgradeCoordinator.acquire() {
+        case .success(let held): lock = held
+        case .failure(let failure):
+            guard failure.reason != .busy, !expected.decided else { return }
+            try UpgradeIntentStore.live.transaction(now: upgradeClock()) { files, view in
+                guard var current = view.active, current.id == expected.id, !current.decided else { return }
+                current.stopped(failure.reason.rawValue, now: upgradeClock())
+                try files.save(current)
+            }
+            return
+        }
         defer { lock.release() }
         var settings = UpgradeCoordinator.Settings()
         if adaCLIVersion.hasSuffix("-dev"), let exe = upgradeExecutableForTesting { settings.executable = exe }
         let now = upgradeClock()
         if expected.decided {
+            defer { if UpgradeBarrier.current()?.state == .stuck { waitForUpgradeRepair(settings) } }
             try UpgradeCoordinator.reconcileDecision(settings, now: now,
                 running: .init(version: adaCLIVersion, sequence: ReleaseSequence.compiled))
             return
@@ -87,9 +99,10 @@ extension ConversationManager {
         if expected.steps.first?.state != .waiting { try end("busy_return"); return }
         guard try change({ _, _ in }), (expected.retryAt ?? 0) <= now else { return }
         let settled = await Task.detached { [settings] in UpgradeCoordinator.settlePrevious(settings) }.value
-        if let why = settled {
-            if why == UpgradeBarrier.stuckMessage || UpgradeBarrier.current()?.state == .stuck {
-                pauseAdmission()
+        if settled != nil {
+            // Only a committed barrier can be waiting on restart acknowledgements.
+            if UpgradeBarrier.current(settings.paths)?.state != .committed {
+                waitForUpgradeRepair(settings)
                 try end("stuck_recovery")
             }
             return
@@ -166,7 +179,7 @@ extension ConversationManager {
         guard try await checkpoint() else { return }
         settings.solo = solo
         defer {
-            if UpgradeBarrier.current()?.state == .stuck { pauseAdmission() }
+            if UpgradeBarrier.current()?.state == .stuck { waitForUpgradeRepair(settings) }
             else if solo || upgradeParkedFor != nil { upgradeParkedFor = nil; resumeAdmission() }
         }
         if solo {
@@ -194,13 +207,17 @@ extension ConversationManager {
             if store.read(now: upgradeClock()).value?.active?.decided == true {
                 try UpgradeCoordinator.reconcileDecision(settings, now: upgradeClock(), running: nil)
             } else { try end("stuck_recovery") }
-        case .cancelled(let why), .refused(let why):
+        case .publicationFailed(let reason):
             if store.read(now: upgradeClock()).value?.active?.decided == true {
                 try UpgradeCoordinator.reconcileDecision(settings, now: upgradeClock(), running: nil)
-            } else if why == "needs_newer_host" || why == "manifest_invalid" { try end(why) }
-            else if why.contains("trust") || why.contains("sequence") || why.contains("installed build") {
-                try end("trust_refused")
-            } else { try end("busy_return") }
+            } else if reason == .recovery {
+                _ = try change { $0.stopped(reason.rawValue, now: $1, rollback: true) }
+            } else { try end(reason.rawValue) }
+        case .cancelled, .refused:
+            // A failure after the decision always goes through recovery.
+            if store.read(now: upgradeClock()).value?.active?.decided == true {
+                try UpgradeCoordinator.reconcileDecision(settings, now: upgradeClock(), running: nil)
+            } else { try end("unwritable") }
         }
     }
 
@@ -215,10 +232,45 @@ extension ConversationManager {
         return (staged, pair)
     }
 
-    private func restartForIntent(_ barrier: UpgradeBarrier.Record) async {
+    // A solo manager has no member monitor. Stay parked until the same
+    // barrier has a verified disposition. Never install again from here.
+    func waitForUpgradeRepair(_ settings: UpgradeCoordinator.Settings) {
+        pauseAdmission()
+        guard !CoordinationMode.active, upgradeRepairTask == nil,
+              let blocked = UpgradeBarrier.current(settings.paths) else { return }
+        upgradeRepairTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, self.ownsUpgradeWork, !HostQuit.shared.accepted, !Task.isCancelled else { return }
+                guard let current = UpgradeBarrier.current(settings.paths), current.id == blocked.id,
+                      !current.isActive, current.executable == settings.executable.path,
+                      await self.upgradeBusyReason(initiating: true) == nil,
+                      case .success(let lock) = UpgradeCoordinator.acquire(settings.paths) else { continue }
+                defer { lock.release() }
+                let exe = settings.executable
+                let dir = exe.deletingLastPathComponent()
+                guard let placement = try? UpgradeService.placementLock(in: dir, timeout: 0) else { continue }
+                defer { placement.release() }
+                guard UpgradeBarrier.current(settings.paths) == current,
+                      case .absent = UpgradeBarrier.journal(settings.paths),
+                      let pair = UpgradeBarrier.identity(binary: exe, bundle: dir.appendingPathComponent(BundleCheck.bundleName)),
+                      let image = UpgradeBarrier.releaseIdentity(of: exe) else { continue }
+                if current.state == .closed {
+                    guard let installed = UpgradeBarrier.validatedInstalled(settings.paths, executable: exe),
+                          installed.sequence == image.sequence, installed.version == image.version,
+                          current.committedBinarySHA256 == pair.binarySHA256 else { continue }
+                } else if current.state != .cancelled || current.rolledBack != pair { continue }
+                await self.restartForIntent(current, repaired: true)
+            }
+        }
+    }
+
+    private func restartForIntent(_ barrier: UpgradeBarrier.Record, repaired: Bool = false) async {
         discardUpgradeStaging()
-        UpgradeService.writeRestartMarker(version: barrier.targetVersion, barrierId: barrier.id,
-                                          oldLease: MemberEntry.current?.uuid, intentID: barrier.intentID)
+        if !repaired {
+            UpgradeService.writeRestartMarker(version: barrier.targetVersion, barrierId: barrier.id,
+                                              oldLease: MemberEntry.current?.uuid, intentID: barrier.intentID)
+        }
         saveConversation()
         await telegramService.persistOffsetNow()
         await settlePhoneLinkBeforeExec()

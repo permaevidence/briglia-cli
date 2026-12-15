@@ -87,19 +87,35 @@ enum SoloPublication {
         private let enrollmentLock: ProfileFileLock
         private let held: ProfileFileLock
         private let convert: Bool
-        init?() {
-            guard case .acquired(let lock) = UpgradeFiles.take(enrollmentPath) else { return nil }
-            enrollmentLock = lock
+        convenience init?() {
+            try? self.init(session: SoloPublication.session)
+        }
+
+        private static func acquire(_ url: URL) throws -> ProfileFileLock {
+            switch UpgradeFiles.take(url) {
+            case .acquired(let lock): return lock
+            case .busy: throw UpgradeCoordinator.Reason.busy
+            case .failed: throw UpgradeCoordinator.Reason.unwritable
+            }
+        }
+
+        static func acquire() throws -> Exclusive {
+            try Exclusive(session: SoloPublication.session)
+        }
+
+        private init(session: ProfileFileLock?) throws {
+            enrollmentLock = try Self.acquire(enrollmentPath)
             if let session {
+                guard session.verifyName() else { throw UpgradeCoordinator.Reason.trust }
+                guard flock(session.fd, LOCK_EX | LOCK_NB) == 0 else {
+                    let busy = errno == EWOULDBLOCK || errno == EINTR
+                    Self.restore(session)
+                    throw busy ? UpgradeCoordinator.Reason.busy : UpgradeCoordinator.Reason.unwritable
+                }
                 held = session
                 convert = true
-                guard session.verifyName(), flock(session.fd, LOCK_EX | LOCK_NB) == 0 else {
-                    Self.restore(session)
-                    return nil
-                }
             } else {
-                guard case .acquired(let lock) = UpgradeFiles.take(path) else { return nil }
-                held = lock
+                held = try Self.acquire(path)
                 convert = false
             }
         }

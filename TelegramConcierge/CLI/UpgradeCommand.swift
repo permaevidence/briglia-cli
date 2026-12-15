@@ -160,6 +160,8 @@ struct Upgrade: AsyncParsableCommand {
         print("Waiting for every assistant to reach a quiet moment (up to 10 minutes)…")
         let outcome = await UpgradeCoordinator.run(staged: staged, settings: settings, holding: lock)
         switch outcome {
+        case .publicationFailed(let reason):
+            print("✖ \(reason.rawValue)"); throw ExitCode(1)
         case .committed(let version, _):
             print("✔ Briglia CLI updated to \(version); every assistant restarted.")
         case .cancelled(let why):

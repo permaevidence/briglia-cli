@@ -38,7 +38,7 @@ extension UpgradeIntentSelftest {
             manager.upgradeExecutableForTesting = executable
         }
 
-        static func pair(_ base: URL, sequence: Int, version: String) throws -> StagedUpgrade {
+        nonisolated static func pair(_ base: URL, sequence: Int, version: String) throws -> StagedUpgrade {
             let bin = base.appendingPathComponent("briglia")
             let bundle = base.appendingPathComponent(BundleCheck.bundleName)
             try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
@@ -91,17 +91,27 @@ extension UpgradeIntentSelftest {
                       "moved-bundle-aside", "moved-binary-in", "moved-bundle-in", "placed", "verified",
                       "installed", "journal-committed", "barrier-committed", "restart_pending", "closed",
                       "done", "cancelled", "failed", "revoked", "mixed", "missing", "corrupt", "foreign",
-                      "journal-link", "different-image", "no-journal", "replacement"] {
+                      "journal-link", "different-image", "no-journal", "replacement", "replacement-placed",
+                      "rollback-recorded", "unlink", "extra", "live-repair", "foreign-entry", "remote-work", "eof-before", "eof-after", "quit-before", "quit-after",
+                      "poll-wire", "wipe-backlog", "delivery"] {
             let home = binary.deletingLastPathComponent().appendingPathComponent(point).appendingPathComponent(binary.lastPathComponent)
             var env = HostContractLab.cleanEnvironment(root: home.path)
             env["CFFIXED_USER_HOME"] = home.path
             env[PhoneExperiment.key] = "0"
             env["BRIGLIA_INTENT_CRASH_FIXTURE"] = point
             let interrupt = ["missing": "closed", "corrupt": "closed", "foreign": "placed", "journal-link": "placed",
-                             "different-image": "restart_pending", "no-journal": "moved-binary-in", "replacement": "moved-bundle-in"]
+                             "different-image": "restart_pending", "no-journal": "moved-binary-in", "replacement": "moved-bundle-in",
+                             "replacement-placed": "placed", "rollback-recorded": "placed", "unlink": "placed",
+                             "extra": "barrier-committed", "live-repair": "moved-binary-aside", "foreign-entry": "closed"]
             env["BRIGLIA_UPGRADE_KILL"] = interrupt[point] ?? point
             let args = [binary.path, "__upgrade-intent-selftest", "--child"]
             let killed = HostContractLab.run(args, environment: env, timeout: 15)
+            if point == "rollback-recorded" {
+                env["BRIGLIA_UPGRADE_KILL"] = point
+                env["BRIGLIA_RECOVERY_PASS"] = "1"
+                let interrupted = HostContractLab.run(args, environment: env, timeout: 15)
+                if interrupted.status != 91 { failures.append(point + "-cleanup") }
+            }
             env.removeValue(forKey: "BRIGLIA_UPGRADE_KILL")
             let recovered = HostContractLab.run(args, environment: env, timeout: 15)
             if killed.status != 91 || recovered.status != 0 {
@@ -116,11 +126,88 @@ extension UpgradeIntentSelftest {
         print("Solo update crash checks passed")
     }
 
+    private func registerExtra() throws {
+        let work = AssistantRegistry.newRecord(name: "work", displayName: "Work")
+        try AssistantRegistry.withLock(.live) { doc in
+            doc = .init(version: 1, records: [AssistantRegistry.newRecord(name: "default", displayName: "Default"), work])
+        }
+        let url = AssistantProfile.metadataURL("work")
+        try PrivateStorage.ensureDirectory(url.deletingLastPathComponent())
+        let meta = AssistantProfile.Metadata(version: 1, name: "work", displayName: "Work",
+                                             createdAt: Date(), homeFolder: StoragePaths.dataRoot.path, template: nil)
+        try PrivateStorage.writeAtomically(AssistantProfile.encodeMetadata(meta), to: url)
+    }
+
+    private static func runExtra(_ point: String, now: Int) -> Bool {
+        var env = ProcessInfo.processInfo.environment
+        env[AssistantProfile.experimentalKey] = "1"
+        env["BRIGLIA_INTENT_CRASH_FIXTURE"] = point
+        env["BRIGLIA_TEST_EXTRA_TIME"] = String(now)
+        let child = HostContractLab.run([HostContractLab.selfPath, "--profile", "work", "__upgrade-intent-selftest", "--child"],
+                                        environment: env, timeout: 10)
+        return child.status == 0
+    }
+
+    @MainActor private func extraRecovery(_ record: UpgradeIntent) async throws {
+        try registerExtra()
+        guard Self.runExtra("extra", now: Self.instant),
+              let barrier = UpgradeBarrier.current(), let work = barrier.participants?.first,
+              UpgradeBarrier.readAck(work.lease)?.state == .restarted,
+              UpgradeIntentStore.live.read(now: Self.instant).value?.active?.id == record.id else { throw ExitCode(1) }
+        let lock = try UpgradeCoordinator.acquire().get()
+        defer { lock.release() }
+        var settings = UpgradeCoordinator.Settings()
+        settings.executable = URL(fileURLWithPath: record.evidence!.executable)
+        try UpgradeCoordinator.reconcileDecision(settings, now: Self.instant, running: .init(version: "9.9.21", sequence: 999))
+        guard UpgradeIntentStore.live.read(now: Self.instant).value?.find(record.id)?.outcome == "done" else { throw ExitCode(1) }
+    }
+
+    @MainActor func extraChild() async throws {
+        guard let work = MemberEntry.registryRecord("work"),
+              let now = Int(ProcessInfo.processInfo.environment["BRIGLIA_TEST_EXTRA_TIME"] ?? "") else { throw ExitCode(1) }
+        let lease = try MemberLease.create(in: MemberLeases.extraDirectory("work", generation: work.generation),
+                                           role: "assistant", sessionKind: "daemon", profile: "work")
+        MemberEntry.setTestMember(lease)
+        defer { lease.release() }
+        let m = ConversationManager()
+        m.upgradeClock = { now }
+        if ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"] == "work" {
+            let clock = Clock()
+            clock.now = now - 240
+            UpgradeWork.shared.useClockForTesting { Double(clock.now) }
+            UpgradeWork.shared.joinMachine()
+            clock.now = now - 120
+            m.browserSettingsAppIngress += 1
+            clock.now = now
+            m.browserSettingsAppIngress -= 1
+            return
+        }
+        guard var barrier = UpgradeBarrier.current(), barrier.state == .committed,
+              ProfileFileLock.probe(UpgradeBarrier.Paths.live.lock) == .dead else { throw ExitCode(1) }
+        barrier.participants = [.init(profile: "work", generation: work.generation, lease: lease.uuid,
+                                      incarnation: lease.sidecar.incarnation, coordinator: false)]
+        try UpgradeBarrier.writeBarrier(barrier)
+        m.upgradeParkedFor = barrier.id
+        m.pauseAdmission()
+        UpgradeService.restartInterceptForTesting = {
+            guard let marker = UpgradeService.consumeRestartMarker(), marker.intentID == barrier.intentID,
+                  marker.oldLease == lease.uuid, marker.barrierId == barrier.id else { Foundation.exit(1) }
+            ConversationManager.acknowledgeUpgradeRestart(barrierId: barrier.id, oldLease: lease.uuid)
+            Foundation.exit(0)
+        }
+        await m.upgradeMonitorTick(lease: lease)
+        throw ExitCode(1)
+    }
+
     @MainActor func crashChild(_ point: String) async throws {
         let store = UpgradeIntentStore.live
         let now = Self.instant
         let root = store.root.appendingPathComponent("private-pair")
         let killing = ProcessInfo.processInfo.environment["BRIGLIA_UPGRADE_KILL"] != nil
+        if point == "remote-work", !killing {
+            guard store.read(now: now).value?.active?.steps.first?.state == .waiting else { throw ExitCode(1) }
+            return
+        }
         guard !CoordinationMode.active, ProcessInfo.processInfo.environment[AssistantProfile.experimentalKey] == nil else { throw ExitCode(1) }
         if point == "entry" {
             guard !SoloPublication.enter(), MemberEntry.promoteToAssistant() != nil,
@@ -131,8 +218,46 @@ extension UpgradeIntentSelftest {
             guard (try? SoloPublication.enrollment()) == nil else { throw ExitCode(1) }
             return
         }
+        if point == "remote-work" {
+            try registerExtra()
+            let clock = Clock()
+            let manager = ConversationManager()
+            let fx = try Fixture(manager, clock: clock, coordinated: true)
+            defer { fx.finish() }
+            manager.upgradeOwner = fx.owner
+            let epoch = try store.startup(now: now).epoch
+            guard let record = try store.admit(now: now, generation: epoch.generation, id: epoch.issue(now: now),
+                                                authority: .terminal, token: nil)?.intent else { throw ExitCode(1) }
+            clock.now += 120
+            let remote = TransportFlag()
+            UpgradeService.swapHookForTesting = { event, _ in
+                if event == "locked", Self.runExtra("work", now: clock.now) { remote.turnOff() }
+            }
+            try await manager.executeUpgrade(record)
+            guard !remote.isOn, fx.installed == fx.old, store.read(now: clock.now).value?.active?.steps.first?.state == .waiting,
+                  UpgradeWork.shared.free == nil else { throw ExitCode(1) }
+            clock.now += 119
+            guard UpgradeWork.shared.free == nil else { throw ExitCode(1) }
+            clock.now += 1
+            guard UpgradeWork.shared.free != nil else { throw ExitCode(1) }
+            UpgradeJournal.killPoint(point)
+        }
+        if point.hasPrefix("eof-") || point.hasPrefix("quit-") {
+            try await terminalShutdown(point, killing: killing)
+            return
+        }
+        if point == "poll-wire" || point == "wipe-backlog" || point == "delivery" {
+            try await telegramChecks(point, killing: killing)
+            return
+        }
         if point == "mixed" { try await mixedBatch(killing: killing); return }
-        if killing {
+        if point == "daemon-entry" {
+            var settings = UpgradeCoordinator.Settings()
+            settings.executable = root.appendingPathComponent("install/briglia")
+            MemberEntry.enter(arguments: ["daemon"], settings: settings)
+            throw ExitCode(1)
+        }
+        if killing && ProcessInfo.processInfo.environment["BRIGLIA_RECOVERY_PASS"] == nil {
             let m = ConversationManager()
             try UpdateNoticeStore.setEnabled(false, paths: .live, now: Date(timeIntervalSince1970: Double(now)))
             await m.startPolling()
@@ -194,26 +319,81 @@ extension UpgradeIntentSelftest {
         guard before.decided, let evidence = before.evidence else { throw ExitCode(1) }
         let cancelled = try store.cancel(now: now, generation: before.generation, id: before.id)
         guard cancelled.active && cancelled.decided else { throw ExitCode(1) }
-        if ["missing", "corrupt", "foreign", "journal-link", "different-image", "no-journal", "replacement"].contains(point) {
+        if ["missing", "corrupt", "foreign", "journal-link", "different-image", "no-journal", "replacement", "replacement-placed"].contains(point) {
             try conflictingRecovery(point, settings: settings, record: before, now: now)
             return
         }
-        if ["moved-binary-aside", "moved-bundle-aside"].contains(point) {
+        if point == "foreign-entry" {
+            var foreign = settings
+            foreign.executable = try Fixture.pair(root.appendingPathComponent("other"), sequence: 1000, version: "10.0.0").binary
+            guard refuses(.stale, { try UpgradeCoordinator.reconcileDecision(foreign, now: now,
+                running: .init(version: "10.0.0", sequence: 1000)) }), store.read(now: now).value?.active?.id == before.id else { throw ExitCode(1) }
+        }
+        if point == "extra" {
+            lock.release()
+            try await extraRecovery(before)
+            return
+        }
+        if point == "unlink" {
+            UpgradeJournal.failRollbackUnlinkForTesting = true
+            guard refuses(.unreadable, { try UpgradeCoordinator.reconcileDecision(settings, now: now, running: nil) }),
+                  UpgradeBarrier.current()?.rolledBack == before.previousPair,
+                  case .value = UpgradeBarrier.journal(), UpgradeCoordinator.settlePrevious(settings) != nil else { throw ExitCode(1) }
+            UpgradeJournal.failRollbackUnlinkForTesting = false
+        }
+        if ["moved-binary-aside", "moved-bundle-aside", "live-repair"].contains(point) {
             guard !FileManager.default.fileExists(atPath: settings.executable.path) else { throw ExitCode(1) }
             // An installer, not the journal, repairs the absent binary.
             let dir = settings.executable.deletingLastPathComponent()
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(BundleCheck.bundleName))
             let pair = try Fixture.pair(dir, sequence: 999, version: "9.9.21")
-            guard let barrier = UpgradeBarrier.current() else { throw ExitCode(1) }
+            lock.release()
+            guard UpgradeBarrier.releaseIdentity(of: pair.binary)?.sequence == 999,
+                  UpgradeJournal.probeInstalled(pair.binary, barrierId: before.barrierID ?? "") else { throw ExitCode(1) }
+            let env = ProcessInfo.processInfo.environment
+            for probe in [["--version"], ["bundle-check"], ["migrate", "--status"]] {
+                let result = HostContractLab.run([HostContractLab.selfPath] + probe, environment: env, timeout: 10)
+                guard result.status == 0 else { throw ExitCode(1) }
+            }
+            var daemon = env
+            daemon["BRIGLIA_INTENT_CRASH_FIXTURE"] = "daemon-entry"
+            let entry = HostContractLab.run([HostContractLab.selfPath, "__upgrade-intent-selftest", "--child"],
+                                              environment: daemon, timeout: 10)
+            guard entry.status == 75, store.read(now: now).value?.active?.id == before.id,
+                  let barrier = UpgradeBarrier.current(), barrier.state == .stuck else { throw ExitCode(1) }
+            let repair = try UpgradeCoordinator.acquire().get()
+            defer { repair.release() }
             guard case .stuck = UpgradeJournal.recover(barrier, allowStuck: true),
                   UpgradeBarrier.identity(binary: pair.binary, bundle: pair.bundle) == evidence.pair else { throw ExitCode(1) }
+            if point == "live-repair" {
+                let manager = ConversationManager()
+                let owner = try InstanceLease.acquire(label: "repair").get()
+                defer { owner.release() }
+                manager.upgradeOwner = owner
+                manager.waitForUpgradeRepair(settings)
+                guard manager.admissionPaused else { throw ExitCode(1) }
+                UpgradeService.restartInterceptForTesting = {
+                    guard manager.admissionPaused, store.read(now: now).value?.find(before.id)?.outcome == "done",
+                          UpgradeBarrier.validatedInstalled(executable: pair.binary)?.sequence == 999 else { Foundation.exit(1) }
+                    Foundation.exit(0)
+                }
+                try UpgradeCoordinator.acceptVerifiedReplacement(evidence.pair, settings: settings, version: "9.9.21",
+                                                                  sequence: 999, clock: { now })
+                repair.release()
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                throw ExitCode(1)
+            }
             // Settlement and the subsequent retention check share the fixture clock.
             try UpgradeCoordinator.acceptVerifiedReplacement(evidence.pair, settings: settings, version: "9.9.21",
                                                               sequence: 999, clock: { now })
+            guard store.read(now: now).value?.find(before.id)?.outcome == "done",
+                  store.read(now: now).value?.find(before.id)?.evidence?.pair == evidence.pair else { throw ExitCode(1) }
+            return
         }
         try UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
         let after = store.read(now: now).value?.find(before.id)
-        if ["decision", "prepared", "installing", "moved-binary-in", "moved-bundle-in", "placed"].contains(point) {
+        if ["decision", "prepared", "installing", "moved-binary-in", "moved-bundle-in", "placed", "rollback-recorded", "unlink"].contains(point) {
+            guard case .absent = UpgradeBarrier.journal(), UpgradeCoordinator.settlePrevious(settings) == nil else { throw ExitCode(1) }
             guard after?.steps.first?.state == .waiting, after?.attempts == 1, after?.retryAt == now + 900,
                   UpgradeBarrier.releaseIdentity(of: settings.executable)?.sequence == 138 else { throw ExitCode(1) }
             if point == "placed" {
@@ -250,7 +430,7 @@ extension UpgradeIntentSelftest {
             try fm.createSymbolicLink(at: paths.journal, withDestinationURL: sentinel)
         case "no-journal":
             try fm.removeItem(at: paths.journal)
-        case "replacement":
+        case "replacement", "replacement-placed":
             // Same authenticated bytes, independently placed inode.
             let tmp = store.root.appendingPathComponent("new-install")
             try fm.copyItem(at: settings.executable, to: tmp)
@@ -258,10 +438,14 @@ extension UpgradeIntentSelftest {
             try fm.moveItem(at: tmp, to: settings.executable)
         default: break
         }
+        var independent = stat()
+        guard lstat(settings.executable.path, &independent) == 0 else { throw ExitCode(1) }
         for _ in 0..<2 {
             try UpgradeCoordinator.reconcileDecision(settings, now: now,
                 running: .init(version: "9.9.21", sequence: point == "different-image" ? 998 : 999))
-            guard let read = store.read(now: now).value?.find(record.id), !read.active,
+            var after = stat()
+            guard lstat(settings.executable.path, &after) == 0, HostDir.FileIdentity(after) == HostDir.FileIdentity(independent),
+                  let read = store.read(now: now).value?.find(record.id), !read.active,
                   read.steps.first?.outcome == "unknown_outcome",
                   try Data(contentsOf: sentinel) == bytes,
                   UpgradeBarrier.sha256(file: settings.executable) == record.evidence?.pair.binarySHA256 else { throw ExitCode(1) }
@@ -427,6 +611,22 @@ extension UpgradeIntentSelftest {
         try await m.executeUpgrade(noLock)
         UpgradeService.noPlacementLockForTesting = false
         log.check("no flock refuses before a decision", outcome(noLock) == "trust_refused" && fx.installed == fx.old)
+        for diskFull in [true, false] {
+            let record = try request()
+            let dir = fx.executable.deletingLastPathComponent()
+            let placement = dir.appendingPathComponent(InstallPlacementLock.fileName)
+            if !diskFull {
+                try? fm.removeItem(at: placement)
+                try fm.createDirectory(at: placement, withIntermediateDirectories: false)
+            }
+            UpgradeJournal.failSecondCopyForTesting = diskFull
+            try await m.executeUpgrade(record)
+            UpgradeJournal.failSecondCopyForTesting = false
+            if !diskFull { try fm.removeItem(at: placement) }
+            let leftovers = try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".briglia-upgrade-staged-") }
+            log.check(diskFull ? "second copy ENOSPC is terminal" : "placement open failure is terminal",
+                      outcome(record) == "unwritable" && current() == nil && leftovers.isEmpty && fx.installed == fx.old)
+        }
         let unknown = try request()
         let saved = try Data(contentsOf: fx.executable)
         try Data("#!/bin/sh\nexit 1\n".utf8).write(to: fx.executable)

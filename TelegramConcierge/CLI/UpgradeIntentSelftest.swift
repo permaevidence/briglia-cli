@@ -69,6 +69,14 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
             return
         }
         let domain = ProcessInfo.processInfo.processName
+        if AssistantProfile.isExtra, domain.hasPrefix(Self.prefix),
+           MachinePaths.defaultDataRoot().path.hasSuffix("/\(domain)/d/briglia"),
+           MachinePaths.defaultConfigRoot().path.hasSuffix("/\(domain)/c/briglia"),
+           AssistantProfile.selectedName == "work" {
+            try StoragePaths.ensureRootsChecked()
+            try await extraChild()
+            return
+        }
         guard domain.hasPrefix(Self.prefix), AssistantProfile.isDefault,
               StoragePaths.dataRoot.path.hasSuffix("/\(domain)/d/briglia"),
               StoragePaths.configRoot.path.hasSuffix("/\(domain)/c/briglia") else { throw ExitCode(1) }

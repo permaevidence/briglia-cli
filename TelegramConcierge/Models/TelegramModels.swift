@@ -230,6 +230,43 @@ struct TelegramMessage: Codable {
         unreadableKinds = UnreadableKind.allCases.filter { probe?.contains($0) == true }.map(\.rawValue)
     }
 
+    // Retention must reconstruct the same lenient decode. Preserve key
+    // presence, never the malformed or unsupported payload itself.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(messageId, forKey: .messageId)
+        try c.encodeIfPresent(from, forKey: .from)
+        try c.encode(chat, forKey: .chat)
+        try c.encode(date, forKey: .date)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(voice, forKey: .voice)
+        try c.encodeIfPresent(video, forKey: .video)
+        try c.encodeIfPresent(photo, forKey: .photo)
+        try c.encodeIfPresent(document, forKey: .document)
+        try c.encodeIfPresent(caption, forKey: .caption)
+        try c.encodeIfPresent(_replyToMessage, forKey: ._replyToMessage)
+        try c.encodeIfPresent(forwardOrigin, forKey: .forwardOrigin)
+        try c.encodeIfPresent(forwardFrom, forKey: .forwardFrom)
+        try c.encodeIfPresent(forwardFromChat, forKey: .forwardFromChat)
+        try c.encodeIfPresent(forwardDate, forKey: .forwardDate)
+        try c.encodeIfPresent(audio, forKey: .audio)
+        try c.encodeIfPresent(videoNote, forKey: .videoNote)
+        try c.encodeIfPresent(mediaGroupId, forKey: .mediaGroupId)
+        try c.encodeIfPresent(managedBotCreated, forKey: .managedBotCreated)
+        if audioState == .presentUndecodable { try c.encode(false, forKey: .audio) }
+        if videoNoteState == .presentUndecodable { try c.encode(false, forKey: .videoNote) }
+        var presence = encoder.container(keyedBy: UnreadableKind.self)
+        for key in UnreadableKind.allCases where unreadableKinds.contains(key.rawValue) {
+            try presence.encodeNil(forKey: key)
+        }
+    }
+
+    var signInPaste: String? {
+        [text, caption].compactMap { $0 }.first { CallbackPaste.looksLikeCallback($0) }
+    }
+
+    var containsSignInPaste: Bool { signInPaste != nil || replyToMessage?.containsSignInPaste == true }
+
     private static func lenient<T: Decodable>(_ type: T.Type, _ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys)
         -> (T?, TelegramFieldState) {
         guard c.contains(key) else { return (nil, .absent) }

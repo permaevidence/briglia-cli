@@ -747,7 +747,7 @@ BREAKS = [
     ("HB208 the journal swap skips the check under the lock", "journal swap: the check runs once the lock is held,", JOURNAL,
      "        if let refusal = underLock() { throw nothingMoved(refusal) }\n", "", SIGNING, False),
     ("HB209 the journal swap goes ahead when the lock stays busy", "journal swap: the lock busy past the wait", JOURNAL,
-     "        do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw nothingMoved(error.localizedDescription) }\n",
+     "        do { placement = try UpgradeService.placementLock(in: installDir) } catch {\n            throw nothingMoved(error.localizedDescription, (error as? UpgradeService.UpgradeError)?.placementBusy == true ? .busy : .unwritable)\n        }\n",
      "        placement = (try? UpgradeService.placementLock(in: installDir)) ?? nil\n", SIGNING, False),
     ("HB210 an installed bundle that cannot be read is journaled as absent", "journal swap: an installed bundle that cannot be read", JOURNAL,
      '              old.bundleHash != "absent" || !fm.fileExists(atPath: bundle.path) else {\n', "              true else {\n", SIGNING, False),

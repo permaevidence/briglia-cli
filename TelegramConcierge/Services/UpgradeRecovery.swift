@@ -4,7 +4,10 @@ extension UpgradeCoordinator {
     /// Caller owns upgrade.lock. Never replace a decision's barrier with
     /// another one, even if the previous coordinator died before journaling.
     static func reconcileDecision(_ settings: Settings, now: Int, running: UpgradeBarrier.ReleaseIdentity?,
-                                  allowStuck: Bool = false) throws {
+                                  allowStuck: Bool = false, acceptingReplacement: Bool = false) throws {
+        // Committed participants need only the barrier and installed pair
+        // for restart. Intent storage is owned by the default assistant.
+        if AssistantProfile.isExtra, UpgradeBarrier.current(settings.paths)?.state == .committed { return }
         let store = UpgradeIntentStore.live
         let snapshot: UpgradeIntentStore.Snapshot
         switch store.read(now: now) {
@@ -18,7 +21,11 @@ extension UpgradeCoordinator {
         let exe = settings.executable
         let bundle = exe.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)
         let evidence = intent.evidence
-        func reconcile() -> String {
+        // An unrelated image cannot testify about the adopted installation.
+        // Leave both the decision and its recovery material to that install.
+        if let owner = UpgradeBarrier.current(paths)?.executable ?? evidence?.executable,
+           owner != exe.path { throw UpgradeRefusal.stale }
+        func reconcile() throws -> String {
             guard let evidence, evidence.executable == exe.path,
                   let selected = intent.selection.cli, selected == evidence.target, evidence.target.valid,
                   UpgradeGeneration.hex(evidence.pair.binarySHA256, length: 64),
@@ -26,21 +33,49 @@ extension UpgradeCoordinator {
                   var barrier = UpgradeBarrier.current(paths), barrier.id == intent.barrierID,
                   UUID(uuidString: barrier.id) != nil, barrier.intentID == intent.id,
                   barrier.targetSequence == evidence.target.sequence, barrier.targetVersion == evidence.target.version,
-                  barrier.executable == evidence.executable else { return "unknown_outcome" }
+                  barrier.executable == evidence.executable, barrier.reason != UpgradeJournal.evidenceConflict else { return "unknown_outcome" }
             let phase: UpgradeBarrier.Phase?
             switch UpgradeBarrier.journal(paths) {
             case .malformed: return "unknown_outcome"
             case .value(let j):
                 guard UpgradeJournal.valid(j, for: barrier), j.new == evidence.pair,
                       j.old == intent.previousPair else { return "unknown_outcome" }
+                if acceptingReplacement { return "awaiting_repair" }
+                // After binary-aside an installer can supply the exact target
+                // while BOTH the original staged file and backup survive.
+                // Keep the decision pending for explicit signed acceptance.
+                if (barrier.state == .open || barrier.state == .stuck), j.phase == .moving,
+                   ["binary-aside", "bundle-aside", "binary-in"].contains(j.nextStep ?? ""),
+                   FileManager.default.fileExists(atPath: j.stagedBinary),
+                   FileManager.default.fileExists(atPath: j.backupBinary) {
+                    // A daemon may have started while the installer still
+                    // holds placement and has yet to put the bundle back.
+                    guard let placement = try? UpgradeService.placementLock(in: exe.deletingLastPathComponent(), timeout: 0)
+                    else { throw UpgradeRefusal.busy }
+                    defer { placement.release() }
+                    if UpgradeJournal.verifyPair(j, expect: j.new),
+                       UpgradeBarrier.sha256(file: URL(fileURLWithPath: j.backupBinary)) == j.old.binarySHA256,
+                       UpgradeBarrier.identity(binary: URL(fileURLWithPath: j.stagedBinary),
+                                               bundle: URL(fileURLWithPath: j.stagedBundle)) == j.new {
+                        barrier.state = .stuck
+                        barrier.reason = UpgradeBarrier.repairMessage
+                        try UpgradeBarrier.writeBarrier(barrier, paths)
+                        return "awaiting_repair"
+                    }
+                }
                 phase = j.phase
             case .absent: phase = nil
             }
-            if phase == nil, barrier.state == .open, intent.steps.first?.state == .installing {
+            if phase == nil, barrier.state == .open || barrier.state == .stuck, intent.steps.first?.state == .installing {
                 return "unknown_outcome"
             }
+            // Signed acceptance owns placement. Preserve evidence until
+            // the verified pair is recorded, without running a rollback.
+            if acceptingReplacement { return "awaiting_repair" }
             if barrier.state == .open || (barrier.state == .stuck && allowStuck) {
                 switch UpgradeJournal.recover(barrier, allowStuck: allowStuck, paths: paths) {
+                case .stuck where intent.previousPair != nil && UpgradeBarrier.current(paths)?.rolledBack == intent.previousPair:
+                    throw UpgradeRefusal.unreadable
                 case .malformed, .stuck: return "unknown_outcome"
                 default: break
                 }
@@ -51,6 +86,7 @@ extension UpgradeCoordinator {
             if barrier.state == .cancelled, intent.steps.first?.state != .restartPending,
                pair == intent.previousPair, barrier.committedBinarySHA256 == nil,
                barrier.rolledBack == pair || (phase == nil && intent.steps.first?.state == .deciding) {
+                guard UpgradeCoordinator.settlePrevious(settings) == nil else { throw UpgradeRefusal.unreadable }
                 return "rollback"
             }
             guard pair == evidence.pair, barrier.state != .stuck,
@@ -61,13 +97,17 @@ extension UpgradeCoordinator {
             return running.sequence == selected.sequence && running.version == selected.version ? "done" : "unknown_outcome"
         }
 
-        let result = reconcile()
+        let result = try reconcile()
+        if result == "awaiting_repair" { return }
         if result == "unknown_outcome", var barrier = UpgradeBarrier.current(paths),
            barrier.intentID == intent.id, barrier.state == .open {
             barrier.state = .stuck
             barrier.reason = UpgradeJournal.evidenceConflict
             try UpgradeBarrier.writeBarrier(barrier, paths)
         }
+        // Participants recover the pair under upgrade.lock. Only the
+        // default assistant writes the intent, on its next entry if absent.
+        guard AssistantProfile.isDefault else { return }
         try store.transaction(now: now) { files, view in
             guard var record = view.active, record.id == intent.id, record.generation == intent.generation,
                   record.barrierID == intent.barrierID, record.decided else { throw UpgradeRefusal.stale }
@@ -99,7 +139,7 @@ extension MemberEntry {
     /// A solo session has no monitor to recover a dead coordinator. Shared
     /// admission excludes the deciding→placed interval. Recheck the running
     /// image after recovery, before opening any bundle resource.
-    static func recoverBeforeEntry(role: Role) {
+    static func recoverBeforeEntry(role: Role, settings: UpgradeCoordinator.Settings = .init()) {
         let solo = !CoordinationMode.active
         let paths = UpgradeBarrier.Paths.live
         let now = Int(Date().timeIntervalSince1970)
@@ -112,7 +152,6 @@ extension MemberEntry {
         if decision || orphaned || (solo && barrier?.isActive == true) {
             if case .success(let lock) = UpgradeCoordinator.acquire() {
                 defer { lock.release() }
-                let settings = UpgradeCoordinator.Settings()
                 if decision || barrier?.intentID != nil {
                     do { try UpgradeCoordinator.reconcileDecision(settings, now: now, running: running) }
                     catch { if barrier?.isActive == true { fail(UpgradeBarrier.stuckMessage, code: 75) } }
@@ -175,6 +214,13 @@ extension UpgradeCoordinator {
         if prior == nil, case .absent = UpgradeBarrier.journal(paths) {
             throw UpgradeJournal.Failure("No interrupted update was found.")
         }
+        let now = clock()
+        // Resolve conflicting evidence before retiring it. A matching gap
+        // remains pending until the signed replacement is recorded below.
+        if prior?.intentID != nil {
+            guard AssistantProfile.isDefault else { throw UpgradeRefusal.revoked }
+            try reconcileDecision(settings, now: now, running: nil, acceptingReplacement: true)
+        }
         let merged = try ReleaseTrustStore.store(sequence, domain: ReleasePolicy.effective.trustDomain)
         guard merged == sequence else { throw UpgradeJournal.Failure("The replacement is below the trust floor.") }
         let record = UpgradeBarrier.Installed(version: version, sequence: sequence, executable: exe.path,
@@ -188,6 +234,6 @@ extension UpgradeCoordinator {
             try UpgradeBarrier.writeBarrier(barrier, paths)
         }
         try UpgradeFiles.remove(paths.journal)
-        try reconcileDecision(settings, now: clock(), running: identity)
+        try reconcileDecision(settings, now: now, running: identity)
     }
 }

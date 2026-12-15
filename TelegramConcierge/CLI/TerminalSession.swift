@@ -503,6 +503,18 @@ final class TerminalSession {
 
     // MARK: - Input loop
 
+    private var terminalUpdates: [UUID: Task<Void, Never>] = [:]
+
+    // EOF and /quit join the reader's commands. The same atomic flag
+    // races the last placement check. Once it closes, let the swap finish.
+    func finishTerminalUpdates() async {
+        let pending = Array(terminalUpdates.values)
+        for task in pending { task.cancel() }
+        if manager.ordinaryUpgradeRunning { manager.upgradeCancelFlag.set() }
+        for task in pending { await task.value }
+        await manager.upgradeCoordinatorTask?.value
+    }
+
     private func inputLoop() async {
         for await line in Self.stdinLines() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -510,6 +522,7 @@ final class TerminalSession {
             if await dispatchUpgrade(trimmed) { continue }
             if await handleCommand(trimmed) { break }
         }
+        await finishTerminalUpdates()
     }
 
     // Captured replies remain attached to their own command. Keep reading
@@ -517,7 +530,7 @@ final class TerminalSession {
     func inputForTesting(_ line: String, on owner: ConversationManager) async {
         guard adaCLIVersion.hasSuffix("-dev") else { return }
         manager = owner
-        if !(await dispatchUpgrade(line)) { _ = await handleCommand(line) }
+        if !(await dispatchUpgrade(line)), await handleCommand(line) { await finishTerminalUpdates() }
     }
 
     func dispatchUpgrade(_ line: String) async -> Bool {
@@ -525,8 +538,11 @@ final class TerminalSession {
         // Give the handler its first main-actor turn before consuming a
         // second line, even when both were already buffered on stdin.
         await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
-            Task { @MainActor in
+            let id = UUID()
+            terminalUpdates[id] = Task { @MainActor in
+                defer { self.terminalUpdates[id] = nil }
                 started.resume()
+                guard !Task.isCancelled else { return }
                 _ = await self.handleCommand(line)
             }
         }

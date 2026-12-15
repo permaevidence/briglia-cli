@@ -1,5 +1,10 @@
 import Foundation
 import CoreFoundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// Registry actors as well as the main actor own work. Do not sample their
 /// activity on a timer: even a job entirely between polls breaks the span.
@@ -10,23 +15,59 @@ final class UpgradeWork: @unchecked Sendable {
     private var last = ProcessInfo.processInfo.systemUptime
     private var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
-    func changed() {
+    // Only enrolled assistant monitors join this clock. Its two words
+    // are ephemeral (every image resets the span), protected by work.lock
+    // through the decision write. No poll sampling or wall clock involved.
+    private var machine: URL?
+    private var dirty = false
+
+    func joinMachine(_ paths: UpgradeBarrier.Paths = .live) {
         lock.lock(); defer { lock.unlock() }
+        machine = paths.root.appendingPathComponent("work.lock")
+        increment()
+    }
+
+    private func increment() {
         generation &+= 1
         last = clock()
+        guard let machine else { return }
+        dirty = true
+        guard case .acquired(let held) = UpgradeFiles.take(machine, waitSeconds: 1) else { return }
+        defer { held.release() }
+        var words = [UInt64](repeating: 0, count: 2)
+        let count = words.withUnsafeMutableBytes { pread(held.fd, $0.baseAddress!, $0.count, 0) }
+        guard count >= 0 else { return }
+        words[0] &+= 1
+        words[1] = clock().bitPattern
+        dirty = !words.withUnsafeBytes { pwrite(held.fd, $0.baseAddress!, $0.count, 0) == $0.count }
+    }
+
+    func changed() {
+        lock.lock(); defer { lock.unlock() }
+        increment()
     }
 
     func useClockForTesting(_ read: @escaping () -> TimeInterval) {
         guard adaCLIVersion.hasSuffix("-dev") else { return }
         lock.lock(); defer { lock.unlock() }
         clock = read
-        generation &+= 1
-        last = clock()
+        if MemberEntry.current == nil { machine = nil; dirty = false }
+        increment()
     }
 
-    var free: UInt64? {
+    var free: UInt64? { withFree { $0 } }
+
+    func withFree<T>(_ body: (UInt64) throws -> T) rethrows -> T? {
         lock.lock(); defer { lock.unlock() }
-        return clock() - last >= 120 ? generation : nil
+        if dirty { increment(); return nil }
+        guard clock() - last >= 120 else { return nil }
+        guard let machine else { return try body(generation) }
+        guard case .acquired(let held) = UpgradeFiles.take(machine) else { return nil }
+        defer { held.release() }
+        var words = [UInt64](repeating: 0, count: 2)
+        guard words.withUnsafeMutableBytes({ pread(held.fd, $0.baseAddress!, $0.count, 0) == $0.count }),
+              clock() - Double(bitPattern: words[1]) >= 120 else { return nil }
+        return try body(words[0])
     }
 }
 
@@ -101,44 +142,49 @@ struct IntentPublication {
         return record.validity(for: .cli) { $0.validity() } == .valid
     }
 
-    func decide(installed: Int?, solo: Bool) -> String? {
-        guard solo != CoordinationMode.active, !HostExitPlan.closing else { return "busy_return" }
+    func decide(installed: Int?, solo: Bool) -> UpgradeCoordinator.Reason? {
+        guard solo != CoordinationMode.active, !HostExitPlan.closing else { return .busy }
         let executable = URL(fileURLWithPath: evidence.executable)
         guard let installed, installed < evidence.target.sequence,
               let old = UpgradeBarrier.identity(binary: executable, bundle: executable.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)),
               let barrier = UpgradeBarrier.current(), barrier.id == barrierID, barrier.intentID == id, barrier.state == .open,
-              case .absent = UpgradeBarrier.journal() else { return "trust_refused" }
+              case .absent = UpgradeBarrier.journal() else { return .trust }
         do {
-            return try ReleaseTrustStore.cli.merging(evidence.target.sequence, domain: ReleasePolicy.effective.trustDomain) { floor -> String? in
-                guard floor == evidence.target.sequence else { return "trust_refused" }
+            return try ReleaseTrustStore.cli.merging(evidence.target.sequence, domain: ReleasePolicy.effective.trustDomain) { floor -> UpgradeCoordinator.Reason? in
+                guard floor == evidence.target.sequence else { return .trust }
                 let now = clock()
-                return try UpgradeIntentStore.live.transaction(now: now) { files, view -> String? in
+                return try UpgradeIntentStore.live.transaction(now: now) { files, view -> UpgradeCoordinator.Reason? in
                     guard var record = view.active, record.id == id, record.generation == generation,
                           record.steps.first?.state == .accepted, !record.decided, record.evidence == evidence,
                           record.evidence?.target.contentDigest == evidence.target.contentDigest,
-                          record.selection.cli == evidence.target else { return "busy_return" }
+                          record.selection.cli == evidence.target else { return .busy }
                     UpgradeAuthority.publication.lock()
                     defer { UpgradeAuthority.publication.unlock() }
                     _ = try files.confirm(record, id: id)
-                    guard record.authorize(now: now) else { try files.save(record); return "busy_return" }
-                    if let why = UpgradeService.hostRefusal(manifest) { return why }
-                    guard manifest.expires.timeIntervalSince1970 > Double(now) else { return "manifest_invalid" }
-                    guard UpgradeWork.shared.free == work, !HostExitPlan.closing, !Task.isCancelled,
+                    guard record.authorize(now: now) else { try files.save(record); return .busy }
+                    if let why = UpgradeService.hostRefusal(manifest) { return UpgradeCoordinator.Reason(rawValue: why) ?? .invalid }
+                    guard manifest.expires.timeIntervalSince1970 > Double(now) else { return .invalid }
+                    guard !HostExitPlan.closing, !Task.isCancelled,
                           InstanceLease.isHeldInThisProcess,
                           solo || MemberEntry.current?.held == true,
-                          solo != CoordinationMode.active else { return "busy_return" }
-                    record.barrierID = barrierID
-                    record.previousPair = old
-                    record.steps[0].state = .deciding
-                    record.updated = now
-                    try files.save(record)
-                    UpgradeJournal.killPoint("decision")
+                          solo != CoordinationMode.active else { return .busy }
+                    let saved = try UpgradeWork.shared.withFree { current -> Bool in
+                        guard current == work else { return false }
+                        record.barrierID = barrierID
+                        record.previousPair = old
+                        record.steps[0].state = .deciding
+                        record.updated = now
+                        try files.save(record)
+                        UpgradeJournal.killPoint("decision")
+                        return true
+                    }
+                    guard saved == true else { return .busy }
                     return nil
                 }
             }
-        } catch UpgradeRefusal.busy { return "busy_return" }
-        catch is UpgradeIntentStore.Uncertain { return "busy_return" }
-        catch { return "trust_refused" }
+        } catch UpgradeRefusal.busy { return .busy }
+        catch is UpgradeIntentStore.Uncertain { return .recovery }
+        catch { return .trust }
     }
 
     private func advance(_ state: UpgradeIntent.State) throws {

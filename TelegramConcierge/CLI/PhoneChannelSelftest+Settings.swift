@@ -210,7 +210,7 @@ extension PhoneManagerLab {
                           bundle: URL(fileURLWithPath: "/nonexistent/bundle"), tempDirectory: nil)
         }
         let store = UpgradeIntentStore.live
-        enum Action: String, CaseIterable { case cancel, locked, named, stop, localStop, phoneStop, late }
+        enum Action: String, CaseIterable { case cancel, locked, named, stop, localStop, pausedLocalStop, phoneStop, late }
         for action in Action.allCases {
             let gate = LifeGate(), unpublished = TransportFlag()
             UpgradeCoordinator.runOverrideForTesting = { staged, settings, _ in
@@ -262,6 +262,8 @@ extension PhoneManagerLab {
                 reply = (await sgAwaitResult(phone, "sg-paused-stop"))?.lines.joined() ?? ""
                 manager.resumeAdmission()
             case .localStop:
+                _ = await manager.stopFromApp()
+            case .pausedLocalStop:
                 manager.pauseAdmission()
                 _ = await manager.stopFromApp()
                 manager.resumeAdmission()
@@ -291,9 +293,9 @@ extension PhoneManagerLab {
             case .named:
                 ok = !flagged && !unpublished.isOn && !reply.contains(confirmation)
                     && reply.contains(intent.id) && record?.steps.first?.outcome == "cancelled_user"
-            case .stop, .localStop, .phoneStop:
+            case .stop, .localStop, .pausedLocalStop, .phoneStop:
                 ok = prevented && record?.steps.first?.outcome == "cancelled_stop"
-                    && (action == .localStop || (reply.contains(confirmation) && reply.contains("waiting engine update was cancelled")))
+                    && (action == .localStop || action == .pausedLocalStop || (reply.contains(confirmation) && reply.contains("waiting engine update was cancelled")))
             case .late:
                 ok = flagged && !unpublished.isOn && !reply.contains(confirmation)
                     && reply.contains("couldn't confirm the running update") && reply.contains(intent.id)

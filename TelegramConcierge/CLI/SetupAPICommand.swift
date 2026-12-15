@@ -82,7 +82,11 @@ struct SetupAPI: AsyncParsableCommand {
         }
         switch verb {
         case "status":
-            respond(await SetupAPICore.status())
+            // Resolve legacy provider profiles in memory. Identification
+            // must not migrate settings or materialize either root.
+            let snapshot = SettingsCaptureBox(base: KeychainHelper.loadSnapshot())
+            let reply = await SettingsCapture.$current.withValue(snapshot) { await SetupAPICore.status() }
+            respond(reply)
         // Host contract: stored facts for a managing program, strictly
         // read-only (HostDiscover); and the Telegram pairing session, a
         // dialogue of JSON lines on stdin and stdout (TelegramPairSession).

@@ -1735,7 +1735,7 @@ extension ConversationManager {
         // (nil for the terminal, the app socket and Telegram: unchanged).
         let phoneValidity = Self.commandCapture?.validity
         let coordinated = CoordinationMode.active
-        guard stalledConfirmUpdateId == nil, !upgradeCancelFlag.value else {
+        guard stalledConfirmUpdateId == nil, !upgradeCancelFlag.value, !Task.isCancelled else {
             try? await sendText("Update cancelled or deferred until storage recovers.")
             return
         }
@@ -1758,7 +1758,7 @@ extension ConversationManager {
             } else if let why = UpgradeCoordinator.settlePrevious(.init()) {
                 try? await self.sendText(why, to: address)
             } else {
-                await self.standaloneUpgrade(phoneValidity: phoneValidity)
+                await self.standaloneUpgrade(address: address, phoneValidity: phoneValidity)
             }
             lock.release()
             self.upgradeCoordinatorTask = nil
@@ -1779,15 +1779,16 @@ extension ConversationManager {
         }
     }
 
-    private func standaloneUpgrade(phoneValidity: PhoneRequestValidity?) async {
+    private func standaloneUpgrade(address: ChannelAddress?, phoneValidity: PhoneRequestValidity?) async {
+        func say(_ text: String) async { try? await sendText(text, to: address) }
         // A restart needs working storage. Only the polling owner advances
         // the confirmed Telegram cursor.
         guard stalledConfirmUpdateId == nil else {
-            try? await sendText("✖ Briglia can't persist state to disk right now (writes failing — check disk space); /upgrade is deferred until storage recovers.")
+            await say("✖ Briglia can't persist state to disk right now (writes failing — check disk space); /upgrade is deferred until storage recovers.")
             return
         }
         guard !maintenanceActivities.contains(where: { $0.kind == .summarizingHistory }), archiveRecoveryTask == nil else {
-            try? await sendText("⏳ Memory archiving is in flight — send /upgrade again in a minute.")
+            await say("⏳ Memory archiving is in flight — send /upgrade again in a minute.")
             return
         }
         // Blocks a new archive across the check/download awaits; every path
@@ -1795,7 +1796,7 @@ extension ConversationManager {
         // BGPRUNE{ A-UPG
         if backgroundPruneEngaged {
             if backgroundPruneBlocksExit {
-                try? await sendText("⏳ A background prune is finishing — send /upgrade again in a minute, or /stop first.")
+                await say("⏳ A background prune is finishing — send /upgrade again in a minute, or /stop first.")
                 return
             }
         }
@@ -1809,47 +1810,47 @@ extension ConversationManager {
         var checkedManifest: ReleaseSigning.Manifest? = nil
         let checkResult = await UpgradeService.check(warn: { trustWarnings.append($0) },
                                                      onManifest: { checkedManifest = $0 })
-        if upgradeCancelFlag.value { try? await sendText("Update cancelled."); return }
+        if upgradeCancelFlag.value { await say("Update cancelled."); return }
         if let phoneValidity, !phoneValidity.isValid { return }
         for warning in trustWarnings {
-            try? await sendText(warning)
+            await say(warning)
         }
         // Display only (security plan v8 §5.6): security wording for an
         // available release; the lagging-GitHub line when this manifest is
         // lower than one the update notice already saw.
         if let note = Self.upgradeDisplayNote(manifest: checkedManifest, installed: adaCLIReleaseSequence,
                                               observed: Self.observedForUpgradeDisplay()) {
-            try? await sendText(note)
+            await say(note)
         }
         switch checkResult {
         case .rollbackRefused(let live, let floor):
-            try? await sendText("✖ The release channel serves signed metadata with sequence \(live), BELOW this install's trusted floor \(floor). This can be a stale mirror — or a rollback attack. Refusing; if it persists, check https://github.com/permaevidence/briglia-cli/releases directly.")
+            await say("✖ The release channel serves signed metadata with sequence \(live), BELOW this install's trusted floor \(floor). This can be a stale mirror — or a rollback attack. Refusing; if it persists, check https://github.com/permaevidence/briglia-cli/releases directly.")
         case .failed(let reason):
-            try? await sendText("✖ Update check failed: \(reason)")
+            await say("✖ Update check failed: \(reason)")
         case .unsupportedPlatform:
-            try? await sendText("✖ No prebuilt releases exist for this platform — update from source with git pull + install.sh.")
+            await say("✖ No prebuilt releases exist for this platform — update from source with git pull + install.sh.")
         case .noBuildForPlatform(let version, let platform):
-            try? await sendText("✖ Release \(version) has no \(platform) build yet — try again later (ARM builds trail by ~1 hour).")
+            await say("✖ Release \(version) has no \(platform) build yet — try again later (ARM builds trail by ~1 hour).")
         case .manifestOlder(let current, let manifest):
-            try? await sendText("⚠ The release feed currently serves \(manifest), which is older than the installed \(current) — a release is probably still publishing. Not downgrading; try again in a few minutes.")
+            await say("⚠ The release feed currently serves \(manifest), which is older than the installed \(current) — a release is probably still publishing. Not downgrading; try again in a few minutes.")
         case .upToDate(let version):
-            try? await sendText("✔ Already up to date (\(version)).")
+            await say("✔ Already up to date (\(version)).")
         case .available(let update):
             guard UpgradeService.installDirWritable() else {
-                try? await sendText("""
+                await say("""
                 ✖ Briglia is installed in \(UpgradeService.installDir.path), which needs sudo to replace — \
                 and a remote upgrade can't answer a password prompt. Run `briglia upgrade` in a terminal instead.
                 """)
                 return
             }
-            try? await sendText("⬇ Updating \(adaCLIVersion) → \(update.version)…")
+            await say("⬇ Updating \(adaCLIVersion) → \(update.version)…")
             guard !HostQuit.shared.accepted, !admissionPaused else { return }
             pauseAdmission()
             defer { resumeAdmission() }
             await drainUpgradeIngress()
             guard !upgradeCancelFlag.value, !HostQuit.shared.accepted,
                   await upgradeBusyReason(initiating: true) == nil else {
-                try? await sendText("Update cancelled or busy. Nothing was installed.")
+                await say("Update cancelled or busy. Nothing was installed.")
                 return
             }
             do {
@@ -1860,9 +1861,9 @@ extension ConversationManager {
                     if flag.value { throw UpgradeService.UpgradeError(message: "Update cancelled.") }
                     if let phoneValidity, !phoneValidity.isValid { throw UpgradeService.UpgradeError(message: Self.phoneUpgradeRevokedMessage) }
                 }) { _ in }
-                UpgradeService.writeRestartMarker(version: update.version, channel: restartCommandChannel)
+                UpgradeService.writeRestartMarker(version: update.version, channel: restartChannel(carrying: address))
                 saveConversation()
-                try? await sendText("✅ \(update.version) installed — restarting now. I'll confirm when I'm back online.")
+                await say("✅ \(update.version) installed — restarting now. I'll confirm when I'm back online.")
                 // Terminal-path /upgrade: the captured reply lines are normally
                 // printed after the handler returns, but this handler never
                 // returns — flush them to the screen before the exec.
@@ -1873,7 +1874,7 @@ extension ConversationManager {
                 await settlePhoneLinkBeforeExec()
                 UpgradeService.restartNow()
             } catch {
-                try? await sendText("✖ Update failed: \(error.localizedDescription)")
+                await say("✖ Update failed: \(error.localizedDescription)")
             }
         }
     }
@@ -1949,6 +1950,7 @@ extension ConversationManager {
         }
         switch outcome {
         case .committed: break
+        case .publicationFailed(let reason): await say("✖ " + reason.rawValue)
         case .cancelled(let why): await say("✖ Update cancelled: \(why)")
         case .refused(let why): await say("✖ \(why)")
         case .stuck(let why): await say("✖ \(why)\n\(UpgradeBarrier.stuckMessage)")

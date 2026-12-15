@@ -16,8 +16,11 @@ struct PendingUpgradeWipe: Codable {
     var phoneCommit: Commit = .unknown
     let noPhoneFiles: Bool
     let priorPairings: String?
+    // Generation repair can run before a phone commit is even attempted.
+    var generationRepairOnly: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case generationRepairOnly = "generation_repair_only"
         case oldGeneration = "old_generation", newGeneration = "new_generation"
         case phoneCommit = "phone_commit", noPhoneFiles = "no_phone_files", priorPairings = "prior_pairings"
     }
@@ -70,7 +73,8 @@ extension UpgradeIntentStore.Files {
             try write(initial, "generation")
             return initial
         }
-        let reset = try PendingUpgradeWipe(root: root, old: 0)
+        var reset = try PendingUpgradeWipe(root: root, old: 0)
+        reset.generationRepairOnly = true
         try write(reset, "pending-wipe")
         try resolveWipe(root: root)
         guard let fresh = try validGeneration() else { throw UpgradeRefusal.unreadable }
@@ -102,6 +106,8 @@ extension UpgradeIntentStore.Files {
         }
         // An earlier generation rename might still lack its directory sync.
         guard directory.flush() else { throw UpgradeIntentStore.Uncertain(operationID: nil) }
+        // Retry on startup while the commit witness still exists.
+        if pending.generationRepairOnly != true { try TelegramBotService.clearBacklog(in: root) }
         for name in try names(cleanTemporary: true, wiping: true) { try intents.remove(name) }
         guard intents.flush() else { throw UpgradeRefusal.unreadable }
         do { try directory.remove("check.json") }

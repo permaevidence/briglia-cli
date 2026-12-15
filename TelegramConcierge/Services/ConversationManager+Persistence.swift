@@ -656,6 +656,8 @@ extension ConversationManager {
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why) — nothing was deleted"]
         case .notKnown(let why, let canRetry):
+            telegramBacklogEpoch &+= 1
+            await telegramService.forgetBacklog()
             // No restamp: the phone wipe may have committed (its save failed
             // and could not be read back), so the waiting files stay of the
             // earlier epoch and never become messages or join a later text
@@ -663,6 +665,12 @@ extension ConversationManager {
             await restartEmailPollingAfterAbortedWipe()
             let retry = canRetry ? "; run /deleteuserdata again" : ""
             return ["ABORTED: \(why). Nothing else was deleted\(retry)"]
+        }
+        telegramBacklogEpoch &+= 1
+        await telegramService.forgetBacklog()
+        if !AssistantProfile.isDefault {
+            do { try TelegramBotService.clearBacklog(in: StoragePaths.dataRoot) }
+            catch { failures.append("Could not clear the Telegram backlog.") }
         }
         if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }
 

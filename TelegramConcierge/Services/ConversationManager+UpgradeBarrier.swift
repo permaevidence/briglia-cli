@@ -79,13 +79,28 @@ extension ConversationManager {
         var keep: [TelegramUpdate] = []
         for item in batch {
             guard let update = item.update else { continue }
-            guard update.callbackQuery == nil, let message = update.message,
-                  let line = message.text, Self.pausedControl(line) else {
+            if let query = update.callbackQuery {
+                guard update.message == nil, !query.from.isBot, let menu = query.message,
+                      TelegramPairing.acceptsPolledMessage(chatId: menu.chat.id, chatType: menu.chat.type,
+                          fromId: query.from.id, pairedChatId: pairedChatId),
+                      !menu.containsSignInPaste, !CallbackPaste.looksLikeCallback(query.data ?? "") else { continue }
                 keep.append(update)
                 continue
             }
-            guard TelegramPairing.acceptsPolledMessage(chatId: message.chat.id, chatType: message.chat.type,
-                    fromId: message.from?.id, pairedChatId: pairedChatId), message.from?.isBot != true else { continue }
+            guard let message = update.message,
+                  TelegramPairing.acceptsPolledMessage(chatId: message.chat.id, chatType: message.chat.type,
+                      fromId: message.from?.id, pairedChatId: pairedChatId), message.from?.isBot != true else { continue }
+            if let paste = message.signInPaste {
+                await inTelegramReplyScope {
+                    await self.interceptSIWCPaste(paste, chatId: message.chat.id, messageId: message.messageId)
+                }
+                continue
+            }
+            guard !message.containsSignInPaste else { continue }
+            guard let line = message.text, Self.pausedControl(line) else {
+                keep.append(update)
+                continue
+            }
             await inTelegramReplyScope { _ = await self.handleControlCommandIfNeeded(line) }
         }
         try await telegramService.retainPaused(keep, through: last.updateId)
@@ -119,6 +134,7 @@ extension ConversationManager {
     func startUpgradeMonitor(poll: TimeInterval = 2) {
         guard CoordinationMode.active, let lease = MemberEntry.current, lease.sidecar.role == "assistant",
               upgradeMonitorTask == nil else { return }
+        UpgradeWork.shared.joinMachine()
         upgradeMonitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(poll * 1_000_000_000))
@@ -161,10 +177,16 @@ extension ConversationManager {
         }
         switch barrier.state {
         case .open:
+            func readiness(initiating: Bool) async -> String? {
+                guard barrier.intentID != nil else { return await upgradeBusyReason(initiating: initiating) }
+                guard let work = UpgradeWork.shared.free else { return "waiting for 120 idle seconds" }
+                if let why = await upgradeBusyReason(initiating: true, free: true) { return why }
+                return UpgradeWork.shared.free == work ? nil : "work changed"
+            }
             if upgradeParkedFor == barrier.id {
                 // Re-evaluated every tick: `parked` must stay true, not cached
                 // (Codex stage-2 R2). Admission stays closed either way.
-                if let reason = await upgradeBusyReason(initiating: true) {
+                if let reason = await readiness(initiating: true) {
                     ackUpgrade(barrier, lease: lease, state: .busy, reason: reason, paths: paths)
                 } else {
                     ackUpgrade(barrier, lease: lease, state: .parked, reason: nil, paths: paths)
@@ -180,7 +202,7 @@ extension ConversationManager {
             // Before pausing, a poll tick in progress is normal (the loop is
             // always inside one): only work counts. Ingress is checked after
             // the pause, once the current tick drained.
-            if let reason = await upgradeBusyReason(initiating: true) {
+            if let reason = await readiness(initiating: true) {
                 ackUpgrade(barrier, lease: lease, state: .busy, reason: reason, paths: paths)
                 return
             }
@@ -190,7 +212,7 @@ extension ConversationManager {
                 // paused path, so it need not hold up the park.
                 await drainUpgradeIngress()
             }
-            if let reason = await upgradeBusyReason(initiating: initiating) {
+            if let reason = await readiness(initiating: initiating) {
                 resumeAdmission()
                 ackUpgrade(barrier, lease: lease, state: .busy, reason: reason, paths: paths)
                 return

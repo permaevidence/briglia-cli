@@ -76,11 +76,43 @@ actor TelegramBotService {
         return 7 * 24 * 3600
     }()
 
-    private func loadOffsetStateIfNeeded() {
+    private nonisolated static func readOffset(_ url: URL) throws -> OffsetState? {
+        switch HostFiles.read(url) {
+        case .absent: return nil
+        case .notKnown: throw TelegramError.apiError("Cannot read the Telegram backlog.")
+        case .value(let data):
+            guard let state = try? JSONDecoder().decode(OffsetState.self, from: data),
+                  state.lastUpdateId >= 0, state.lastUpdateId < Int.max else {
+                throw TelegramError.apiError("Cannot decode the Telegram backlog.")
+            }
+            return state
+        }
+    }
+
+    nonisolated static func clearBacklog(in root: URL) throws {
+        let url = root.appendingPathComponent("telegram_offset.json")
+        guard var state = try readOffset(url), state.retained != nil else { return }
+        state.retained = nil
+        try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: url)
+    }
+
+    func forgetBacklog() {
+        retained.removeAll()
+        offsetStateLoaded = false
+        fetchedThroughId = lastUpdateId
+    }
+
+    func requireReadableCursor() throws {
         guard !offsetStateLoaded else { return }
+        if AssistantProfile.isDefault {
+            let pending = StoragePaths.dataRoot.appendingPathComponent("upgrade/pending-wipe")
+            guard case .absent = HostFiles.read(pending) else {
+                throw TelegramError.apiError("Waiting for the memory wipe to finish.")
+            }
+        }
+        let decoded = try Self.readOffset(offsetStateURL)
         offsetStateLoaded = true
-        guard let data = try? Data(contentsOf: offsetStateURL),
-              let state = try? JSONDecoder().decode(OffsetState.self, from: data) else { return }
+        guard let state = decoded else { return }
         guard state.tokenHash == currentTokenHash else {
             print("[TelegramBotService] Stored offset state belongs to a different bot token — starting fresh")
             return
@@ -92,7 +124,7 @@ actor TelegramBotService {
 
     /// Persist the current offset state to disk.
     func persistOffsetNow() {
-        loadOffsetStateIfNeeded()
+        guard !botToken.isEmpty, (try? requireReadableCursor()) != nil else { return }
         let state = OffsetState(retained: retained.isEmpty ? nil : retained, lastUpdateId: lastUpdateId, lastUpdateAt: lastUpdateAt,
                                 tokenHash: currentTokenHash)
         if let data = try? JSONEncoder().encode(state) {
@@ -103,7 +135,7 @@ actor TelegramBotService {
     /// One durable replacement covers both the paused backlog and its
     /// confirmed cursor. Failure leaves the previous offset on the wire.
     func retainPaused(_ updates: [TelegramUpdate], through id: Int) throws {
-        loadOffsetStateIfNeeded()
+        try requireReadableCursor()
         let next = retained + updates
         let now = Date()
         let state = OffsetState(retained: next.isEmpty ? nil : next, lastUpdateId: id,
@@ -120,7 +152,7 @@ actor TelegramBotService {
     }
 
     func retainedHead() -> TelegramUpdate? {
-        loadOffsetStateIfNeeded()
+        guard (try? requireReadableCursor()) != nil else { return nil }
         return retained.first
     }
 
@@ -133,7 +165,7 @@ actor TelegramBotService {
     /// and is repeated by recovery from the intent — so a restart before
     /// registration or a crash between the two writes never resumes from 0.
     func confirmedCursor() -> (lastUpdateId: Int, lastUpdateAt: Date?) {
-        loadOffsetStateIfNeeded()
+        try? requireReadableCursor()
         return (lastUpdateId, lastUpdateAt)
     }
 
@@ -142,8 +174,8 @@ actor TelegramBotService {
     }
 
     nonisolated static func writeOffsetState(forToken token: String, lastUpdateId: Int, lastUpdateAt: Date?) throws {
-        let prior = try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
-        let kept = prior.flatMap { try? JSONDecoder().decode(OffsetState.self, from: $0) }?.retained
+        let prior = try readOffset(StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
+        let kept = prior?.retained
         let state = OffsetState(retained: kept, lastUpdateId: max(lastUpdateId, 0), lastUpdateAt: lastUpdateAt, tokenHash: tokenFingerprint(token))
         try PrivateStorage.writeAtomically(try JSONEncoder().encode(state),
                                            to: StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
@@ -164,7 +196,7 @@ actor TelegramBotService {
     /// at-least-once, the survivable direction. Updates after N in the same
     /// batch were never confirmed, so Telegram re-serves them too.
     func confirmProcessed(updateId: Int) {
-        loadOffsetStateIfNeeded()
+        guard (try? requireReadableCursor()) != nil else { return }
         if retained.first?.updateId == updateId {
             retained.removeFirst()
             persistOffsetNow()
@@ -300,7 +332,7 @@ actor TelegramBotService {
         guard !botToken.isEmpty else {
             throw TelegramError.notConfigured
         }
-        loadOffsetStateIfNeeded()
+        try requireReadableCursor()
 
         var urlComponents = URLComponents(string: "\(baseURL)\(botToken)/getUpdates")!
         urlComponents.queryItems = [

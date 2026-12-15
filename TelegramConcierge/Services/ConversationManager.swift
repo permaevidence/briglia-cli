@@ -1660,6 +1660,9 @@ class ConversationManager: ObservableObject {
     var upgradeIngress = 0 { didSet { UpgradeWork.shared.changed() } }
     var upgradeQueryIngress = 0
     var upgradePollingProducers = false
+    var replayForTesting: ((TelegramUpdate) -> Void)?
+    var telegramBacklogEpoch: UInt64 = 0
+    var upgradeRepairTask: Task<Void, Never>?
     var upgradeExecution: Task<Void, Never>?
     var upgradeDelivery: Task<Void, Never>?
     var upgradeDeliveryAgain = false

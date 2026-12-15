@@ -102,6 +102,7 @@ enum UpgradeService {
 
     struct UpgradeError: LocalizedError {
         let message: String
+        var placementBusy = false
         var errorDescription: String? { message }
     }
 
@@ -147,7 +148,7 @@ enum UpgradeService {
         if adaCLIVersion.hasSuffix("-dev"), noPlacementLockForTesting { return nil }
         do {
             guard let lock = try InstallPlacementLock.acquire(in: dir, timeout: timeout) else {
-                throw UpgradeError(message: placementBusyMessage(dir))
+                throw UpgradeError(message: placementBusyMessage(dir), placementBusy: true)
             }
             return lock
         } catch let failure as InstallPlacementLock.Failure where failure.lockingUnsupported {
@@ -283,6 +284,7 @@ enum UpgradeService {
     /// begins; then the swap is counted (stage S8, Codex round 2, C2).
     nonisolated(unsafe) static var swapStartedForTesting: (() async -> Void)?
     nonisolated(unsafe) static var swapsForTesting = 0
+    nonisolated(unsafe) static var standalonePairForTesting: (StagedUpgrade, URL)?
     /// Selftests (development builds only): runs instead of the exec, then
     /// the process exits 0 (the restart never returns).
     nonisolated(unsafe) static var restartInterceptForTesting: (@MainActor () -> Void)?
@@ -339,6 +341,12 @@ enum UpgradeService {
         proceed: () throws -> Void = {},
         progress: (String) -> Void
     ) async throws {
+        if adaCLIVersion.hasSuffix("-dev"), let (pair, exe) = standalonePairForTesting {
+            try installVerified(newBinary: pair.binary, newBundle: pair.bundle, executable: exe,
+                                installedBundle: exe.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName),
+                                allowSudo: false, proceed: proceed, publication: publication, progress: progress)
+            return
+        }
         if adaCLIVersion.hasSuffix("-dev"), let override = installOverrideForTesting {
             // (The override stands for the download and its verification;
             // what follows it, for the swap.)
@@ -443,12 +451,12 @@ enum UpgradeService {
         let stagedBundle = dir.appendingPathComponent(".briglia-upgrade-staged-bundle-\(token)")
         let oldBinary = dir.appendingPathComponent(".briglia-upgrade-old-bin-\(token)")
         let oldBundle = dir.appendingPathComponent(".briglia-upgrade-old-bundle-\(token)")
-        try fm.copyItem(at: newBinary, to: stagedBinary)
-        try fm.copyItem(at: newBundle, to: stagedBundle)
         defer {
             try? fm.removeItem(at: stagedBinary)
             try? fm.removeItem(at: stagedBundle)
         }
+        try fm.copyItem(at: newBinary, to: stagedBinary)
+        try fm.copyItem(at: newBundle, to: stagedBundle)
         swapHook("staged", newBinary)
         // The shared placement lock (the Mac app's install and the installer
         // script take it too), held around the renames below only.

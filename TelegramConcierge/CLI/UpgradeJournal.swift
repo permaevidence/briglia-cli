@@ -43,7 +43,14 @@ struct StagedUpgrade {
 /// (§6.5). Every journal transition is an atomic write with file and parent
 /// fsync; backups of the old pair are KEPT until the barrier closes.
 enum UpgradeJournal {
-    struct Failure: Error, CustomStringConvertible { let description: String; init(_ d: String) { description = d } }
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        let reason: UpgradeCoordinator.Reason
+        init(_ text: String, reason: UpgradeCoordinator.Reason = .unwritable) {
+            description = text
+            self.reason = reason
+        }
+    }
 
     /// Dev-only kill points (`BRIGLIA_UPGRADE_KILL=<point>`): the process
     /// exits at once, like a crash, so recovery can be tested.
@@ -85,7 +92,11 @@ enum UpgradeJournal {
     /// busy, the check under it refused, or the installed pair could not be
     /// read. No journal was written and the staged copies are gone, so the
     /// caller cancels plainly (no recovery is needed).
-    struct NothingMoved: Error, CustomStringConvertible { let description: String }
+    struct NothingMoved: Error, CustomStringConvertible {
+        let description: String
+        let reason: UpgradeCoordinator.Reason
+    }
+    nonisolated(unsafe) static var failSecondCopyForTesting = false
 
     /// prepared → moving → placed → verified. The caller then writes
     /// `installed.json`, commits the journal and the barrier (§6.3 step 8).
@@ -108,17 +119,27 @@ enum UpgradeJournal {
         for leftover in [n.stagedBinary, n.stagedBundle] { try? fm.removeItem(at: leftover) }
         // Stage in the install directory under this barrier's own names
         // (same-volume renames below).
-        try fm.copyItem(at: staged.binary, to: n.stagedBinary)
-        try fm.copyItem(at: staged.bundle, to: n.stagedBundle)
-        func nothingMoved(_ why: String) -> NothingMoved {
-            for p in [n.stagedBinary, n.stagedBundle] { try? fm.removeItem(at: p) }
-            return NothingMoved(description: why)
+        var journaled = false
+        defer {
+            if !journaled {
+                for p in [n.stagedBinary, n.stagedBundle] { try? fm.removeItem(at: p) }
+            }
         }
+        func nothingMoved(_ why: String, _ reason: UpgradeCoordinator.Reason = .trust) -> NothingMoved {
+            NothingMoved(description: why, reason: reason)
+        }
+        do {
+            try fm.copyItem(at: staged.binary, to: n.stagedBinary)
+            if adaCLIVersion.hasSuffix("-dev"), failSecondCopyForTesting { throw POSIXError(.ENOSPC) }
+            try fm.copyItem(at: staged.bundle, to: n.stagedBundle)
+        } catch { throw nothingMoved(error.localizedDescription, .unwritable) }
         UpgradeService.swapHook("staged", staged.binary)
         // The shared placement lock, after the upgrade lock the caller holds,
         // and before the installed pair is read or anything is journaled.
         let placement: InstallPlacementLock?
-        do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw nothingMoved(error.localizedDescription) }
+        do { placement = try UpgradeService.placementLock(in: installDir) } catch {
+            throw nothingMoved(error.localizedDescription, (error as? UpgradeService.UpgradeError)?.placementBusy == true ? .busy : .unwritable)
+        }
         defer { placement?.release() }
         UpgradeService.swapHook("locked", staged.binary)
         if let expected {
@@ -148,6 +169,7 @@ enum UpgradeJournal {
         j.stagedInode = UInt64(stagedInfo.st_ino)
         if expected != nil { j.intentID = UpgradeBarrier.current(paths)?.intentID }
         try UpgradeBarrier.writeJournal(j, paths)
+        journaled = true
         killPoint("prepared")
         try afterJournal()
         UpgradeService.swapHook("installing", staged.binary)
@@ -213,7 +235,7 @@ enum UpgradeJournal {
         if fm.fileExists(atPath: exe.path) {
             guard let disk = UpgradeBarrier.sha256(file: exe),
                   disk == j.old.binarySHA256 || disk == j.new.binarySHA256 else { return false }
-            if j.phase == .moving, fm.fileExists(atPath: backupBin.path) {
+            if fm.fileExists(atPath: backupBin.path) {
                 var info = stat()
                 guard !fm.fileExists(atPath: j.stagedBinary), lstat(exe.path, &info) == 0,
                       j.stagedDevice == UInt64(truncatingIfNeeded: info.st_dev),
@@ -274,6 +296,8 @@ enum UpgradeJournal {
 
     // MARK: Recovery (§6.5)
 
+    nonisolated(unsafe) static var failRollbackUnlinkForTesting = false
+
     enum RecoveryOutcome: Equatable {
         case nothing(String)
         case cancelled(String)
@@ -325,17 +349,27 @@ enum UpgradeJournal {
                 barrier.committedBinarySHA256 = nil
                 barrier.rolledBack = j.old
                 guard write(.cancelled, "rolled back after an interrupted update") else { return .stuck("could not record rollback") }
-                try? UpgradeFiles.remove(paths.journal)
-                return .cancelled("the interrupted update was undone; the previous version is installed")
+                killPoint("rollback-recorded")
+                return retireRollback(j)
             }
             _ = write(.stuck, "restoring the previous version failed")
             return .stuck("restoring the previous version failed; restore \(j.executable) from \(j.backupBinary) and \(j.bundle) from \(j.backupBundle)")
+        }
+        func retireRollback(_ j: UpgradeBarrier.Journal) -> RecoveryOutcome {
+            guard barrier.rolledBack == j.old, barrier.committedBinarySHA256 == nil,
+                  verifyPair(j, expect: j.old) else { return .malformed(evidenceConflict) }
+            do {
+                if adaCLIVersion.hasSuffix("-dev"), failRollbackUnlinkForTesting { throw UpgradeRefusal.unreadable }
+                try UpgradeFiles.remove(paths.journal)
+                return .cancelled("the interrupted update was undone; the previous version is installed")
+            } catch { return .stuck("The rollback was verified but its journal could not be retired. Run briglia upgrade --recover.") }
         }
         switch barrier.state {
         case .closed:
             cleanup(paths)
             return .closedCleanup
         case .cancelled:
+            if let journal { return retireRollback(journal) }
             return .nothing("no update is in progress")
         case .stuck where !allowStuck:
             return .stuck(UpgradeBarrier.stuckMessage)

@@ -392,7 +392,7 @@ extension PhoneManagerLab {
 
     // MARK: manager-upgrade-revoked (C2)
 
-    private enum XRHold { case check, download, stage, readiness, swap }
+    private enum XRHold { case check, download, stage, readiness, locked, swap }
 
     func s8UpgradeRevoked() async {
         ConversationManager.phoneSecurityNoticesMutedForTesting = true
@@ -422,6 +422,8 @@ extension PhoneManagerLab {
         if r2Want("XR3") { await xrRun("XR3", coordinated: true, hold: .check, exec: exec) }
         if r2Want("XR4") { await xrRun("XR4", coordinated: true, hold: .stage, exec: exec) }
         if r2Want("XR5") { await xrRun("XR5", coordinated: true, hold: .readiness, exec: exec) }
+        if r2Want("XR8") { await xrRun("XR8", coordinated: false, hold: .locked, exec: exec) }
+        if r2Want("XR9") { await xrRun("XR9", coordinated: true, hold: .locked, exec: exec) }
         // (Codex round 3 note: the real path's decision before the swap.)
         if r2Want("XR7") { xrRealSwapGuard() }
         // Last: it reaches the exec (held for good).
@@ -443,7 +445,19 @@ extension PhoneManagerLab {
             return
         }
         defer { fixture.finish() }
-        final class Steps: @unchecked Sendable { var downloads = 0; var stages = 0; var probing = false; var ran = false }
+        final class Steps: @unchecked Sendable {
+            var downloads = 0, stages = 0
+            var probing = false
+            private let lock = NSLock()
+            private var entries = 0, installs = 0
+            func observe(_ event: String) {
+                lock.lock(); defer { lock.unlock() }
+                if event == "coordinator" { entries += 1 }
+                if event == "installing" { installs += 1 }
+            }
+            var ran: Bool { lock.lock(); defer { lock.unlock() }; return entries > 0 }
+            var publications: Int { lock.lock(); defer { lock.unlock() }; return installs }
+        }
         let steps = Steps()
         ConversationManager.upgradeFetchForTesting = {
             if hold == .check { await gate.wait() }
@@ -460,13 +474,13 @@ extension PhoneManagerLab {
         manager.upgradeEventForTesting = { event in
             if event == "probe" { steps.probing = true }
             if event == "ready" {
-                steps.ran = true
                 if hold == .readiness { await gate.wait() }
             }
         }
         let installed = DispatchSemaphore(value: 0)
         UpgradeService.swapHookForTesting = { event, _ in
-            if event == "installing", hold == .swap {
+            steps.observe(event)
+            if (event == "installing" && hold == .swap) || (event == "locked" && hold == .locked) {
                 Task { await gate.wait(); installed.signal() }
                 _ = installed.wait(timeout: .now() + 15)
             }
@@ -482,14 +496,29 @@ extension PhoneManagerLab {
                     && steps.downloads == 0 && steps.stages == 0 && !gate.hasEntered)
         fixture.start()
         let held = await transportEventually(15) { gate.hasEntered }
-        let removed = service.pairedPhones()?.first.map { service.unpair($0.key) == .taken } ?? false
+        let removed: Bool
+        if manager.admissionPaused {
+            // The management surface is closed. Drive persisted revocation
+            // directly while the real placement lock is held.
+            removed = service.pairedPhones()?.first.map { service.unpair($0.key) == .taken } ?? false
+        } else {
+            removed = manager.pairedPhoneEntries()?.first.map { manager.removePhone($0.id, erase: false).ok } ?? false
+        }
         gate.release()
         let finished = await transportEventually(12) {
             guard let view = UpgradeIntentStore.live.read(now: clock.now).value else { return false }
             return view.active == nil || execCount() > exec0
         }
-        let swaps = fixture.installed == fixture.old ? 0 : 1
-        let committed = UpgradeBarrier.current()?.state == .committed
+        let swaps = steps.publications
+        let barrier = UpgradeBarrier.current()
+        let committed = barrier?.state == .committed
+        let expected = UpgradeBarrier.identity(binary: staged.binary, bundle: staged.bundle)
+        let active = UpgradeIntentStore.live.read(now: clock.now).value?.active
+        let exactCommit = expected != nil && fixture.installed == expected && active?.evidence?.pair == expected
+            && active?.evidence?.executable == fixture.executable.path && active?.steps.first?.state == .restartPending
+            && committed && barrier?.id == active?.barrierID && barrier?.intentID == active?.id
+            && barrier?.committedBinarySHA256 == expected?.binarySHA256
+            && UpgradeBarrier.validatedInstalled(executable: fixture.executable)?.sequence == staged.sequence
         let execs = execCount() - exec0
         let markerWritten = FileManager.default.fileExists(atPath: marker.path)
         let where_ = ["XR1": "while the update is checked", "XR2": "while it is downloaded", "XR3": "while the update is checked",
@@ -497,7 +526,8 @@ extension PhoneManagerLab {
         let path = coordinated ? "`/upgrade` coordinated" : "`/upgrade` on one assistant"
         if hold == .swap {
             log.check("\(label) (control) a phone's \(path) whose phone is removed \(where_) finishes as it began: the swap completes, the restart marker is written and the exec is reached",
-                      isCoordinated == coordinated && held && removed && swaps == 1 && markerWritten && execs == 1,
+                      isCoordinated == coordinated && held && removed && finished && swaps == 1 && exactCommit && markerWritten && execs == 1
+                        && auResults(phone, id).count == 1,
                       "coordinated \(isCoordinated) held \(held) removed \(removed) swaps \(swaps) marker \(markerWritten) execs \(execs)")
         } else {
             // What follows the wait it was removed in does not start: no
@@ -514,7 +544,7 @@ extension PhoneManagerLab {
             default: after = steps.ran && !committed; afterText = "the coordinator commits nothing"
             }
             log.check("\(label) a phone's \(path) whose phone is removed \(where_) installs nothing and restarts nothing: \(afterText), no swap, no restart marker, no exec, and no second result is shown",
-                      isCoordinated == coordinated && held && removed && finished && after && swaps == 0 && !committed && !markerWritten && execs == 0
+                      isCoordinated == coordinated && held && removed && finished && after && fixture.installed == fixture.old && swaps == 0 && !committed && !markerWritten && execs == 0
                         && auResults(phone, id).count == 1,
                       "coordinated \(isCoordinated) held \(held) removed \(removed) downloads \(steps.downloads) stages \(steps.stages) swaps \(swaps) coordinator ran \(steps.ran) committed \(committed) marker \(markerWritten) execs \(execs) results \(auResults(phone, id))")
         }

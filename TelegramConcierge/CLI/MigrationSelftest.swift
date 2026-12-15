@@ -1940,6 +1940,7 @@ struct MigrationSelftest: AsyncParsableCommand {
                     }
                     let oldAny = combo.oc || combo.od, newAny = combo.nc || combo.nd
                     let expectedCode: Int32 = oldAny ? (newAny ? 4 : 3) : 0
+                    let identification = snapshot([cCfg, cData, cState, cHome])
                     let st = runC(["migrate", "--status"])
                     check("\(label): `migrate --status` exits \(expectedCode)"
                           + (expectedCode == 4 ? " and says CONFLICT" : expectedCode == 3 ? " and says PENDING" : ""),
@@ -1958,6 +1959,7 @@ struct MigrationSelftest: AsyncParsableCommand {
                         check("\(label): setup-api status parses", false, api.tail)
                     }
                     let watchedC = [cCfg, cData, cState, cHome]
+                    check("\(label): identification writes nothing", snapshotDiff(identification, snapshot(watchedC)).isEmpty)
                     // The health probe must fail on ANY remaining old root —
                     // with or without a new root beside it (Codex round 2) —
                     // and pass only when the new identity serves something.

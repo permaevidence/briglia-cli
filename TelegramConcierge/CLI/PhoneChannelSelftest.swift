@@ -98,7 +98,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
 
     /// (Stage S8, Codex round 1, R1.) Each ends its process at the exec, as
     /// `manager-restart` does: each runs in a child of its own.
-    static let execGroups = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated"]
+    static let execGroups = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated", "manager-exec-ordinary"]
     /// (PHONE_MENU_DEFAULT_ON_PLAN §4.1) Run in a child with
     /// `BRIGLIA_EXPERIMENTAL_PHONE` unset: the switch is the setting.
     static let defaultGroups = ["manager-phoneswitch"]
