@@ -99,6 +99,62 @@ enum HostStoredState {
         return nonEmpty(store, KeychainHelper.llmProviderKey) == nil ? .absent : .notKnown
     }
 
+    /// Validate the active runtime against the profile on one snapshot.
+    /// Both the picker and host display use this after checking the profile.
+    /// Never re-read login files, reconcile servers or probe an endpoint here.
+    static func effectiveModel(_ profile: ProviderProfiles.Profile, _ store: [String: String],
+                               server: ProviderServers.Server? = nil) -> String? {
+        let raw = store[KeychainHelper.llmProviderKey]
+        let model: String
+        switch profile {
+        case .openrouter:
+            // Older stored installs can name just the native profile. Its
+            // single model slot is unambiguous absent a competing runtime.
+            guard LLMProvider.fromStoredValue(raw) == .openRouter ||
+                    (raw == nil && nonEmpty(store, KeychainHelper.lmStudioModelKey) == nil),
+                  nonEmpty(store, KeychainHelper.openRouterApiKeyKey) != nil else { return nil }
+            model = store[KeychainHelper.openRouterModelKey] ?? OpenRouterPinMap.implicitDefaultModel
+            guard OpenRouterPinMap.isValidModelID(model) else { return nil }
+        case .local:
+            guard LLMProvider.fromStoredValue(raw) == .lmStudio, let local = store[KeychainHelper.lmStudioModelKey] else { return nil }
+            model = local
+        case .openai, .opencode, .custom, .chatgpt:
+            guard raw == LLMProvider.openAICompatible.rawValue, ProviderReadiness.isReady(store),
+                  let runtime = store[KeychainHelper.openAICompatibleModelKey],
+                  let base = store[KeychainHelper.openAICompatibleBaseURLKey].flatMap(ProviderServers.normalizeBase)
+            else { return nil }
+            model = runtime
+            let expected: String
+            let responses: Bool
+            switch profile {
+            case .custom:
+                guard let carrier = server ?? ProviderServers.carrierState(.custom, store) else { return nil }
+                expected = carrier.baseURL
+                responses = carrier.responses
+            case .chatgpt:
+                if SIWCSelection.selectsSIWC(store) {
+                    guard case .siwc = ChatGPTRoute.resolve(stored: store) else { return nil }
+                    expected = SIWCEndpoint.apiBase
+                } else {
+                    guard store[ChatGPTRoute.routeKey] == nil,
+                          store[KeychainHelper.openAICompatibleApiKeyKey] == store[ProviderProfiles.subscriptionGenerationKey]
+                    else { return nil }
+                    expected = SubscriptionEndpoint.inference
+                }
+                responses = true
+            case .opencode, .openai:
+                expected = profile == .opencode ? OpenCodeGo.baseURL : "https://api.openai.com/v1"
+                responses = ProviderProfiles.wireProtocol(profile, model: runtime) == .responses
+            default: return nil
+            }
+            let wire = ProviderProfiles.runtimeProtocolValue(stored: store, model: nil)
+            guard base == ProviderServers.normalizeBase(expected),
+                  responses ? wire == "responses" : (wire == nil || wire == "" || wire == "chatCompletions")
+            else { return nil }
+        }
+        return RoutePicker.validID(model) ? model : nil
+    }
+
     /// The model's name as the menu shows it (the same catalogs the menu's
     /// own label reads).
     static func modelLabel(_ profile: ProviderProfiles.Profile, _ id: String) -> String {
@@ -191,7 +247,7 @@ enum HostStoredState {
         switch decided ?? provider(store) {
         case .value(let profile):
             out["provider"] = profile.displayName
-            out["model"] = ProviderProfiles.configuredModel(profile, value: { nonEmpty(store, $0) }).map { modelLabel(profile, $0) } ?? notKnown
+            out["model"] = effectiveModel(profile, store).map { modelLabel(profile, $0) } ?? notKnown
         case .absent:
             out["provider"] = NSNull()
             out["model"] = NSNull()

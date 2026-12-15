@@ -54,7 +54,7 @@ struct SubscriptionCommand: AsyncParsableCommand {
             case .failure: print("✖ Stop this assistant before changing its ChatGPT login."); throw ExitCode(1)
             }
             defer { lease.release() }
-            do { try SettingsRecovery.run() } catch { print("✖ \(error)"); throw ExitCode(1) }
+            do { try await SettingsRecovery.run() } catch { print("✖ \(error)"); throw ExitCode(1) }
             do { print(try await SubscriptionSharing.changeScope(to: target)) } catch {
                 print("✖ \(error.localizedDescription)"); throw ExitCode(1)
             }

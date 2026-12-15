@@ -58,7 +58,7 @@ enum RoutePicker {
         return true
     }
 
-    private static func validID(_ value: String) -> Bool {
+    nonisolated static func validID(_ value: String) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !value.contains("://")
             && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
     }
@@ -169,30 +169,17 @@ enum RoutePicker {
         var model = savedModel
         var raw = saved
         if id == active {
-            let provider = LLMProvider.fromStoredValue(stored[KeychainHelper.llmProviderKey])
-            guard ProviderReadiness.isReady(stored) else { return nil }
+            // A displayable native profile on an old install may still
+            // lack the runtime selection required for an effort-only edit.
+            guard ProviderReadiness.isReady(stored),
+                  let running = HostStoredState.effectiveModel(profile, stored, server: server) else { return nil }
+            model = running
             switch profile {
             case .openrouter:
-                guard provider == .openRouter else { return nil }
-                model = stored[KeychainHelper.openRouterModelKey] ?? OpenRouterPinMap.implicitDefaultModel
                 raw = HostStoredState.nonEmpty(stored, KeychainHelper.openRouterReasoningEffortKey)
-            case .local:
-                guard provider == .lmStudio else { return nil }
+            case .local: break
             default:
-                guard stored[KeychainHelper.llmProviderKey] == LLMProvider.openAICompatible.rawValue,
-                      let runtime = stored[KeychainHelper.openAICompatibleModelKey],
-                      let base = stored[KeychainHelper.openAICompatibleBaseURLKey],
-                      let expected = server?.baseURL ?? ProviderProfiles.configuredEndpoint(profile),
-                      ProviderServers.normalizeBase(base) == ProviderServers.normalizeBase(expected) else { return nil }
-                model = runtime
                 raw = stored[KeychainHelper.openAICompatibleReasoningEffortKey]
-                let wire = ProviderProfiles.runtimeProtocolValue(stored: stored, model: nil)
-                let responses = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: model) == .responses)
-                guard responses ? wire == "responses" : (wire == nil || wire == "" || wire == "chatCompletions") else { return nil }
-                if profile == .chatgpt, !SIWCSelection.selectsSIWC(stored),
-                   stored[KeychainHelper.openAICompatibleApiKeyKey] != stored[ProviderProfiles.subscriptionGenerationKey] {
-                    return nil
-                }
             }
         }
         guard validID(model), raw != "default" else { return nil }
@@ -215,7 +202,7 @@ enum RoutePicker {
         return Row(id: id, model: model, effort: current, models: models, profileModel: savedModel, profileEffort: saved)
     }
 
-    static func snapshot(_ stored: [String: String]) -> Snapshot {
+    static func snapshot(_ stored: [String: String], migratingFrom base: [String: String]? = nil) -> Snapshot {
         SettingsCapture.evaluate(store: stored) {
             var result = Snapshot()
             var routing: Object = [:]
@@ -227,6 +214,12 @@ enum RoutePicker {
                 let textOnly = official ? stored[ChatGPTRoute.siwcTextOnlyKey] == "true" : ProviderProfiles.textOnly(profile)
                 if profile == .chatgpt {
                     if official {
+                        // Capture writes only net additions/changes. Inferred
+                        // credentials cannot be carried by a SIWC operation.
+                        // Removing the previous runtime key is allowed.
+                        if let base, stored.contains(where: { key, value in
+                            base[key] != value && SettingsKeyRoles.role(key) == .credential
+                        }) { continue }
                         guard let op = SIWCSettingsOp.reactivation(stored: stored) else { continue }
                         result.official = op
                         routing["official"] = [op.registrationFingerprint, op.identityFingerprint, op.projectedGeneration]
@@ -323,7 +316,7 @@ enum RoutePicker {
         else { throw invalid }
         let base = KeychainHelper.loadSnapshot()
         let stored = projectedStore(base)
-        let current = snapshot(stored)
+        let current = snapshot(stored, migratingFrom: base)
         guard basis == current.basis else { throw stale }
         guard let row = current.rows.first(where: { $0.id.utf8.elementsEqual(provider.utf8) }),
               let selected = row.models.first(where: { $0.id.utf8.elementsEqual(model.utf8) }),

@@ -71,10 +71,21 @@ enum SettingsRecovery {
         }
     }
 
+    /// Startup (before installing the owner), or a serialized standalone
+    /// owner under the instance lease. A lease borrowed in this process
+    /// alone doesn't prove that its writer has finished.
+    @MainActor @discardableResult
+    static func run() throws -> Report {
+        guard SettingsClient.inProcessWriter?.gate.isHeld != true, !OfflineOwner.writer.gate.isHeld else {
+            throw RecoveryDeferred(reason: "a settings operation is still running")
+        }
+        return try run(secrets: nil, exclusive: InstanceLease.isHeldInThisProcess)
+    }
+
     /// Recovers every journaled attempt and every claimed-but-not-started
     /// pending apply. `secrets`: the current store (markers).
     @discardableResult
-    static func run(secrets provided: [String: String]? = nil,
+    static func run(secrets provided: [String: String]?, exclusive: Bool = false,
                     read: (String) throws -> SubscriptionAuthState? = { try SettingsWriter.authStore($0).read() }) throws -> Report {
         guard try SettingsPendingStore.presence() else { return Report() }
         // The markers are evidence: an unreadable store is UNKNOWN, never
@@ -88,6 +99,9 @@ enum SettingsRecovery {
         return try SettingsPendingStore.update { doc -> Report in
             var report = Report()
             guard doc.attempts.isEmpty || secrets != nil else { throw RecoveryDeferred(reason: "an attempt appeared while recovering") }
+            // Preserve any surviving result before appending journal
+            // outcomes can evict it. Journaled attempts settle below.
+            if exclusive { SettingsCallerRequests.recoverAdmissions(&doc) }
             let secrets = secrets ?? [:]
             for (id, record) in doc.attempts.sorted(by: { $0.value.startedAt < $1.value.startedAt }) {
                 let evidence = authEvidence(record, read: read)

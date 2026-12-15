@@ -114,14 +114,21 @@ extension SetupAPICore {
             return errorResponse(code: "invalid_value",
                                  message: "request_id must be 8–64 characters of A–Z, a–z, 0–9, '.', '_' or '-'")
         }
+        // Sample before reading. If time has closed admission, serialize
+        // behind any owner that saw it open but hasn't recorded the ID yet.
+        let closed = SelectorAdmission(id)?.closed() == true
         let doc: SettingsPendingStore.Document
-        do { doc = try SettingsPendingStore.read() } catch {
+        do { doc = try closed ? SettingsPendingStore.serializedRead() : SettingsPendingStore.read() } catch {
             return errorResponse(code: "settings_unreadable", message: "\(error)")
         }
         let found = SettingsCallerRequests.lookup(id, in: doc)
         var payload = okPayload()
         payload["request_id"] = id
         payload["state"] = found.state
+        if closed, found.state == "unknown", found.digest == nil,
+           !doc.attempts.values.contains(where: { $0.clientRequestId == id }) {
+            payload["admission_closed"] = true
+        }
         if found.state == "uncertain" {
             payload["in_flight"] = doc.callerRequests?.last(where: { $0.id == id })?.state == "in_flight"
         }
@@ -250,6 +257,7 @@ extension SettingsClient {
         }
     }
 
+    @MainActor
     static func cancelLocally(_ ticket: String) -> SettingsCancelOutcome {
         // A claim left by an owner that is gone is put back first (as a
         // local commit does), so it is never "already applying" when

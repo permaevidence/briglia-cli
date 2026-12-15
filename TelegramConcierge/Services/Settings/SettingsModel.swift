@@ -147,7 +147,29 @@ struct SettingsSubscriptionExpectation: Codable, Equatable {
 }
 
 struct PreparedChange: Codable {
-    var version = 1
+    // The pre-selector decoder requires an Int even when decoding a
+    // nested staged/claimed change without calling PreparedChange.decode.
+    // A different integer or another optional field would be ignored.
+    enum Format: Codable {
+        case ordinary, routePicker
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if (try? value.decode(Int.self)) == 1 { self = .ordinary }
+            else if (try? value.decode(String.self)) == "route_picker_v1" { self = .routePicker }
+            else { throw DecodingError.dataCorruptedError(in: value, debugDescription: "Unknown settings change format") }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var value = encoder.singleValueContainer()
+            switch self {
+            case .ordinary: try value.encode(1)
+            case .routePicker: try value.encode("route_picker_v1")
+            }
+        }
+    }
+
+    var version: Format = .ordinary
     /// The client request id (also the default attempt id).
     var id: String = UUID().uuidString
     /// "menu", "setup-api", "wizard", "subscription", "telegram", "agent-edit", …
@@ -198,8 +220,19 @@ struct PreparedChange: Codable {
 
     /// Also travels with a waiting change, so the owner checks the same
     /// preconditions again at idle. Forwarding requires a distinct verb.
-    var routePickerProvider: String?
+    var routePickerProvider: String? {
+        didSet { version = routePickerProvider == nil ? .ordinary : .routePicker }
+    }
     static let routePickerVerb = "settings_commit_route_picker_v1"
+
+    var validFormat: Bool {
+        switch version {
+        case .routePicker: return validRoutePickerChange
+        case .ordinary:
+            return routePickerProvider == nil && siwc?.kind != .reactivate
+                && !subscriptionExpectations.contains { $0.accountFingerprint != nil }
+        }
+    }
 
     var validRoutePickerChange: Bool {
         guard let provider = routePickerProvider, !provider.isEmpty, origin == "setup-api",
@@ -243,7 +276,7 @@ struct PreparedChange: Codable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let change = try decoder.decode(PreparedChange.self, from: data)
-        guard change.version == 1, change.writes.count + change.deletes.count <= 4096,
+        guard change.validFormat, change.writes.count + change.deletes.count <= 4096,
               ["ai", "email"].contains(change.category) else {
             throw SettingsCommitError.refused("malformed settings change")
         }

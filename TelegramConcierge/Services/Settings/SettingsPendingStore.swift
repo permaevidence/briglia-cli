@@ -107,6 +107,9 @@ enum SettingsPendingStore {
     struct CallerRecord: Codable, Equatable {
         var id: String
         var digest: String
+        /// Only time-limited selector admissions need protection past the
+        /// ordinary replay window while the ID is still admissible.
+        var timedSelector: Bool?
         /// "in_flight", then applied | pending | busy | refused | partial | uncertain.
         var state: String
         var code: String?
@@ -189,22 +192,34 @@ enum SettingsPendingStore {
         return doc
     }
 
-    /// Read-modify-write under the in-process lock and the cross-process
-    /// flock. An unchanged document is not written; an empty one is removed.
-    @discardableResult
-    static func update<T>(_ body: (inout Document) throws -> T) throws -> T {
+    private static func withStoreLock<T>(_ body: () throws -> T) throws -> T {
         processLock.lock(); defer { processLock.unlock() }
         try PrivateStorage.ensureDirectory(StoragePaths.configRoot)
         let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Damaged(description: "cannot open \(lockURL.path)") }
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw Damaged(description: "cannot lock \(lockURL.path)") }
-        var doc = try readUnlocked()
-        let before = try encode(doc)
-        let value = try body(&doc)
-        let after = try encode(doc)
-        if after != before { try write(doc, data: after) }
-        return value
+        return try body()
+    }
+
+    /// Wait out even a writer paused between its admission check and rename.
+    /// Do not encode, normalize or write the settings document on a lookup.
+    static func serializedRead() throws -> Document {
+        try withStoreLock { try readUnlocked() }
+    }
+
+    /// Read-modify-write under the in-process lock and the cross-process
+    /// flock. An unchanged document is not written; an empty one is removed.
+    @discardableResult
+    static func update<T>(_ body: (inout Document) throws -> T) throws -> T {
+        try withStoreLock {
+            var doc = try readUnlocked()
+            let before = try encode(doc)
+            let value = try body(&doc)
+            let after = try encode(doc)
+            if after != before { try write(doc, data: after) }
+            return value
+        }
     }
 
     private static func encode(_ doc: Document) throws -> Data {

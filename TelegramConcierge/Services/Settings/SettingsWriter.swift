@@ -268,6 +268,7 @@ final class SettingsWriter {
     /// client gets "replaced" in the results); an active attempt is never
     /// replaced.
     nonisolated static func stage(_ change: PreparedChange) throws -> String {
+        guard change.validFormat else { throw SettingsCommitError.refused("Malformed settings change.") }
         if let why = SIWCTypeBoundary.violation(change) { throw SettingsCommitError.refused(why) }
         let ticket = UUID().uuidString
         try SettingsPendingStore.update { doc in
@@ -691,8 +692,8 @@ final class SettingsWriter {
             guard epoch == change.epoch else { return .refused(epochMessage, code: "epoch") }
             if let why = admission() { return .refused(why, code: "admission") }
             let current = holding.store
+            guard change.validFormat else { return .refused("Malformed settings change.", code: "conflict") }
             if let provider = change.routePickerProvider {
-                guard change.validRoutePickerChange else { return .refused("Malformed route selection.", code: "conflict") }
                 let doc = try SettingsPendingStore.read()
                 if let pending {
                     guard let claim = doc.slots[pending.category]?.active, claim.ticket == pending.ticket,

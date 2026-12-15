@@ -28,7 +28,7 @@ struct SIWCWriterAccess {
         if let writer = SettingsClient.inProcessWriter { await body(writer); return nil }
         await OfflineCommitQueue.acquire()
         defer { OfflineCommitQueue.release() }
-        func local() async -> String? {
+        @MainActor func local() async -> String? {
             do { try SettingsRecovery.run() } catch { return "The waiting settings changes can't be read (\(error)); nothing was saved." }
             let installed = KeychainHelper.writeObserver == nil
             if installed { SettingsSupersede.install() }

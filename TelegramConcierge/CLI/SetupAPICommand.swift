@@ -393,13 +393,14 @@ enum SetupAPICore {
     }
 
     static func status() async -> [String: Any] {
-        let projected = RoutePicker.projectedStore(KeychainHelper.loadSnapshot())
+        let base = KeychainHelper.loadSnapshot()
+        let projected = RoutePicker.projectedStore(base)
         return await SettingsCapture.$current.withValue(SettingsCaptureBox(base: projected)) {
-            await projectedStatus()
+            await projectedStatus(migratingFrom: base)
         }
     }
 
-    private static func projectedStatus() async -> [String: Any] {
+    private static func projectedStatus(migratingFrom original: [String: String]) async -> [String: Any] {
         var payload = base(ok: true)
         payload["version"] = adaCLIVersion
         // Provider operations for a managing program (Mac app plan H11, F10).
@@ -455,7 +456,7 @@ enum SetupAPICore {
         // Named servers: the local-server / custom-endpoint profiles above
         // are the carriers of whichever servers are bound to them.
         let serverStore = KeychainHelper.loadSnapshot()
-        payload["route_picker"] = await RoutePicker.snapshot(serverStore).json
+        payload["route_picker"] = await RoutePicker.snapshot(serverStore, migratingFrom: original).json
         if let servers = ProviderServers.list(serverStore) {
             let activeServer = ProviderServers.activeServer(serverStore)?.id
             providers["servers"] = servers.map { server -> [String: Any] in
