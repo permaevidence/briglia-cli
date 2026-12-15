@@ -76,6 +76,8 @@ extension ConversationManager {
     /// update in poll order in the same durable record as the cursor.
     func retainDuringUpgrade(_ batch: [TelegramBotService.PolledUpdate]) async throws {
         guard let last = batch.last else { return }
+        telegramIngress += 1
+        defer { telegramIngress -= 1 }
         var keep: [TelegramUpdate] = []
         for item in batch {
             guard let update = item.update else { continue }
@@ -84,6 +86,10 @@ extension ConversationManager {
                       TelegramPairing.acceptsPolledMessage(chatId: menu.chat.id, chatType: menu.chat.type,
                           fromId: query.from.id, pairedChatId: pairedChatId),
                       !menu.containsSignInPaste, !CallbackPaste.looksLikeCallback(query.data ?? "") else { continue }
+                if menu.containsBotCredential || TelegramMessage.botCredential(query.data) {
+                    await declinePausedCredential()
+                    continue
+                }
                 keep.append(update)
                 continue
             }
@@ -97,6 +103,10 @@ extension ConversationManager {
                 continue
             }
             guard !message.containsSignInPaste else { continue }
+            if message.containsBotCredential {
+                await declinePausedCredential()
+                continue
+            }
             guard let line = message.text, Self.pausedControl(line) else {
                 keep.append(update)
                 continue
@@ -104,6 +114,12 @@ extension ConversationManager {
             await inTelegramReplyScope { _ = await self.handleControlCommandIfNeeded(line) }
         }
         try await telegramService.retainPaused(keep, through: last.updateId)
+    }
+
+    private func declinePausedCredential() async {
+        await inTelegramReplyScope {
+            try? await self.sendText("I couldn't save that message during the update. Please retry /switchbot after the update, without quoting a token.", to: self.telegramAddress)
+        }
     }
 
     func drainUpgradeIngress() async {
@@ -146,7 +162,23 @@ extension ConversationManager {
 
     func upgradeMonitorTick(lease: MemberLease, paths: UpgradeBarrier.Paths = .live) async {
         guard let barrier = UpgradeBarrier.current(paths), barrier.isActive else {
-            if upgradeParkedFor != nil { upgradeParkedFor = nil; resumeAdmission() }
+            if let parked = upgradeParkedFor {
+                let settled = UpgradeBarrier.current(paths)
+                guard settled?.isActive != true else { return }
+                if settled?.state == .closed {
+                    var settings = UpgradeCoordinator.Settings(paths: paths)
+                    if adaCLIVersion.hasSuffix("-dev"), let exe = upgradeExecutableForTesting { settings.executable = exe }
+                    await observeUpgradeRepair(settings, blockedID: settled?.replacement == nil ? parked : settled?.id)
+                    return
+                }
+                // A vanished barrier without any journal is a plain
+                // release. An orphan journal still needs signed repair.
+                if settled == nil {
+                    guard case .absent = UpgradeBarrier.journal(paths) else { return }
+                }
+                upgradeParkedFor = nil
+                resumeAdmission()
+            }
             // An assistant that did not come back after the update: one
             // notice per closed barrier (after the grace, re-checked).
             if let notice = MissedRestartNotices.pending(me: AssistantProfile.selectedName, paths: paths) {

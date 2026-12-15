@@ -89,7 +89,10 @@ actor TelegramBotService {
         }
     }
 
+    nonisolated(unsafe) static var failBacklogClearForTesting = false
+
     nonisolated static func clearBacklog(in root: URL) throws {
+        if adaCLIVersion.hasSuffix("-dev"), failBacklogClearForTesting { throw UpgradeRefusal.unreadable }
         let url = root.appendingPathComponent("telegram_offset.json")
         guard var state = try readOffset(url), state.retained != nil else { return }
         state.retained = nil
@@ -103,6 +106,14 @@ actor TelegramBotService {
     }
 
     func requireReadableCursor() throws {
+        if AssistantProfile.isExtra, ExtraBacklogWipe.pending {
+            forgetBacklog()
+            guard case .acquired(let lock) = MemoryReplacementLock.tryExclusive() else {
+                throw TelegramError.apiError("Waiting for the memory wipe to finish.")
+            }
+            defer { lock.release() }
+            try ExtraBacklogWipe.resolve()
+        }
         guard !offsetStateLoaded else { return }
         if AssistantProfile.isDefault {
             let pending = StoragePaths.dataRoot.appendingPathComponent("upgrade/pending-wipe")
@@ -174,6 +185,7 @@ actor TelegramBotService {
     }
 
     nonisolated static func writeOffsetState(forToken token: String, lastUpdateId: Int, lastUpdateAt: Date?) throws {
+        if AssistantProfile.isExtra, ExtraBacklogWipe.pending { throw UpgradeRefusal.unreadable }
         let prior = try readOffset(StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
         let kept = prior?.retained
         let state = OffsetState(retained: kept, lastUpdateId: max(lastUpdateId, 0), lastUpdateAt: lastUpdateAt, tokenHash: tokenFingerprint(token))

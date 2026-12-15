@@ -97,6 +97,11 @@ enum UpgradeCoordinator {
     /// new one opens. nil = clear to proceed.
     static func settlePrevious(_ settings: Settings) -> String? {
         let previous = UpgradeBarrier.current(settings.paths)
+        if let previous, previous.state == .closed, previous.reason == UpgradeJournal.repairReason {
+            if case .absent = UpgradeBarrier.journal(settings.paths) { return nil }
+            do { try UpgradeJournal.finishRepair(previous, settings.paths); return nil }
+            catch { return UpgradeBarrier.stuckMessage }
+        }
         switch UpgradeBarrier.journal(settings.paths) {
         case .absent: break
         case .malformed: return UpgradeBarrier.stuckMessage
@@ -167,6 +172,13 @@ enum UpgradeCoordinator {
         return profile == AssistantProfile.defaultName ? (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "Bree") : profile
     }
 
+    private static func instanceFailure(_ findings: [UnleasedInstances.Finding]) -> Reason {
+        for finding in findings {
+            if case .uncheckable = finding.kind { return .trust }
+        }
+        return .busy
+    }
+
     // MARK: Run (steps 3–10)
 
     /// Selftests (development builds only): replaces the barrier protocol;
@@ -191,7 +203,9 @@ enum UpgradeCoordinator {
         // Every running Briglia must be a member (R1): one without a lease
         // would never park.
         let unleased = settings.unleased()
-        if !unleased.isEmpty { return settings.publication == nil ? .refused(UnleasedInstances.describe(unleased)) : .publicationFailed(.busy) }
+        if !unleased.isEmpty {
+            return settings.publication == nil ? .refused(UnleasedInstances.describe(unleased)) : .publicationFailed(instanceFailure(unleased))
+        }
         do {
             if AssistantRegistry.exists(settings.registryPaths) {
                 try AssistantRegistry.withLock(settings.registryPaths) { doc in
@@ -309,7 +323,7 @@ enum UpgradeCoordinator {
         if settings.solo && CoordinationMode.active { return cancel("busy_return") }
         // 6. Pre-publication checks with everyone parked.
         let lateUnleased = settings.unleased()
-        if !lateUnleased.isEmpty { return cancel(UnleasedInstances.describe(lateUnleased)) }
+        if !lateUnleased.isEmpty { return cancel(UnleasedInstances.describe(lateUnleased), instanceFailure(lateUnleased)) }
         for root in settings.checkpointRoots() {
             do { try TurnCheckpointStore.refuseReplacementWithUnfinishedEnvelope(dataRoot: root) } catch {
                 return cancel("\(error)", .recovery)

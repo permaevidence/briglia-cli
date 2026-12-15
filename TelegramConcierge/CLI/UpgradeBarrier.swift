@@ -67,6 +67,10 @@ enum UpgradeBarrier {
         var executable: String?
         var intentID: String?
         var rolledBack: Identity?
+        /// Signed reinstall receipt, independent of any surviving journal.
+        var replacement: Installed?
+        /// Only the journal present at verification can be retired on retry.
+        var replacementJournalSHA256: String?
 
         /// A barrier that still holds admission (or blocks sessions).
         var isActive: Bool { state == .open || state == .committed || state == .stuck }
@@ -107,6 +111,8 @@ enum UpgradeBarrier {
         var bundleExisted: Bool
         var stagedDevice: UInt64?
         var stagedInode: UInt64?
+        var originalDevice: UInt64?
+        var originalInode: UInt64?
         var intentID: String?
     }
 

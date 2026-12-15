@@ -132,11 +132,12 @@ struct IntentPublication {
     let work: UInt64
     let evidence: UpgradeIntent.Evidence
     let manifest: ReleaseSigning.Manifest
+    let cancellation: UpgradeCancelFlag
     let barrierID = UUID().uuidString.lowercased()
     let clock: () -> Int
 
     var mayContinue: Bool {
-        guard UpgradeWork.shared.free == work, !HostExitPlan.closing,
+        guard !cancellation.value, UpgradeWork.shared.free == work, !HostExitPlan.closing,
               let record = UpgradeIntentStore.live.read(now: clock()).value?.active,
               record.id == id, record.generation == generation, !record.decided else { return false }
         return record.validity(for: .cli) { $0.validity() } == .valid
@@ -169,7 +170,7 @@ struct IntentPublication {
                           solo || MemberEntry.current?.held == true,
                           solo != CoordinationMode.active else { return .busy }
                     let saved = try UpgradeWork.shared.withFree { current -> Bool in
-                        guard current == work else { return false }
+                        guard current == work, cancellation.closeCancellation() else { return false }
                         record.barrierID = barrierID
                         record.previousPair = old
                         record.steps[0].state = .deciding

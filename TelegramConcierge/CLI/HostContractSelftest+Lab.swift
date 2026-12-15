@@ -1049,6 +1049,34 @@ enum HostContractDaemon {
                   && record?["nonce"] as? String == "lab-nonce-11",
                   "status=\(failed.status) \(String(describing: record)) \(failed.text.suffix(300))")
         unlink(HostFiles.exit.path)
+
+        // Exercise the default executable argument from a real disposable
+        // launch as well as the explicit-path checks above.
+        let dir = StoragePaths.dataRoot.appendingPathComponent("disposable-launch")
+        let source = UpgradeService.executableURL
+        let binary = dir.appendingPathComponent(source.lastPathComponent)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            if link(source.path, binary.path) != 0 { try FileManager.default.copyItem(at: source, to: binary) }
+            try FileManager.default.copyItem(at: SelftestBundle.resolved(beside: source).resolvingSymlinksInPath(),
+                                             to: dir.appendingPathComponent(BundleCheck.bundleName))
+        } catch { log.check("DU3 disposable installation", false, String(describing: error)); return }
+        for mode in ["ok", "fail"] {
+            unlink(HostFiles.exit.path)
+            var environment = HostContractLab.childEnvironment()
+            environment[HostContext.hostKey] = "mac-app/1"
+            environment[HostContext.nonceKey] = "lab-nonce-11"
+            let result = HostContractLab.run([binary.path, "__host-contract-selftest", "--role", "update-default",
+                                               mode, binary.resolvingSymlinksInPath().path], environment: environment, timeout: 60)
+            let resultRecord = exitRecord()
+            log.check(mode == "ok" ? "DU3 hosted launch selects its own executable by default" : "DU4 default exec failure records a refused start",
+                      result.status == (mode == "ok" ? 0 : 75)
+                      && resultRecord?["reason"] as? String == (mode == "ok" ? "reexec" : "start_failed")
+                      && (mode == "ok" || resultRecord?["detail"] as? String == "update exec")
+                      && resultRecord?["nonce"] as? String == "lab-nonce-11", result.output)
+        }
+        unlink(HostFiles.exit.path)
     }
 
     private static func leases(_ log: HostCheckLog) {
@@ -1282,6 +1310,25 @@ enum HostContractRoles {
         switch role {
         case "assistant": assistant(arguments.first ?? "restart")
         case "update-exec": updateExec(arguments.first ?? "ok")
+        case "update-default":
+            HostContext.adopt(headless: true)
+            let exe = UpgradeService.executableURL
+            let paths = UpgradeBarrier.Paths(root: exe.deletingLastPathComponent())
+            guard arguments.count == 2, arguments[1] == exe.path, HostContext.isHosted,
+                  paths.root.path == StoragePaths.dataRoot.appendingPathComponent("disposable-launch").resolvingSymlinksInPath().path,
+                  let pair = UpgradeBarrier.identity(binary: exe, bundle: paths.root.appendingPathComponent(BundleCheck.bundleName)),
+                  pair.bundleHash != "absent" else { Foundation.exit(2) }
+            let installed = UpgradeBarrier.Installed(version: "9.9.9", sequence: ReleaseSequence.compiled + 1,
+                executable: exe.path, binarySHA256: pair.binarySHA256, bundleHash: pair.bundleHash)
+            do { try UpgradeBarrier.writeFile(installed, to: paths.installed) } catch { Foundation.exit(2) }
+            let before = HostContext.instanceID
+            UpgradeBarrier.reexecIfOlder(paths) { path, _ in
+                guard path == arguments[1] else { Foundation.exit(3) }
+                guard arguments[0] == "ok" else { errno = ENOENT; return }
+                let next = HostContext.read(environment: ProcessInfo.processInfo.environment, pid: getpid(), headless: true)
+                Foundation.exit(next.instanceID == before && next.image == 2 && next.hostValue != nil ? 0 : 3)
+            }
+            Foundation.exit(3)
         case "cdhash": HostContractResponder.childRole()
         #if os(macOS)
         case "developer-tools": await HostContractDeveloperTools.childRole()

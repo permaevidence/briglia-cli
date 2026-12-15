@@ -506,6 +506,21 @@ extension ConversationManager {
             return ["ABORTED: a turn or memory maintenance became active — nothing was deleted; try again"]
         }
         defer { endMindRestore() }
+        // Paused polling can still be returning from a control reply,
+        // and a replay can be suspended in a download before a turn exists.
+        // Drain both even on solo installs. Only this poll's own wipe is
+        // exempt, never a concurrent terminal or app command.
+        let ownIngress = Self.telegramWipeOwner == ObjectIdentifier(self) ? 1 : 0
+        let deadline = ProcessInfo.processInfo.systemUptime + (Self.admissionDrainSecondsForTesting ?? 35)
+        while telegramIngress > ownIngress {
+            guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else {
+                return ["ABORTED: a Telegram message is still being received — nothing was deleted"]
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard !isTurnActive, activeProcessingTask == nil, stalledConfirmUpdateId == nil else {
+            return ["ABORTED: a reply or message save is in progress — nothing was deleted"]
+        }
         // The gate is up: a phone's text is not stored from here on. One
         // that was already inside the assistant is waited for (bounded);
         // the wipe does not go on over it.
@@ -668,10 +683,6 @@ extension ConversationManager {
         }
         telegramBacklogEpoch &+= 1
         await telegramService.forgetBacklog()
-        if !AssistantProfile.isDefault {
-            do { try TelegramBotService.clearBacklog(in: StoragePaths.dataRoot) }
-            catch { failures.append("Could not clear the Telegram backlog.") }
-        }
         if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }
 
         // Past the last abort point: only now discard the cancelled

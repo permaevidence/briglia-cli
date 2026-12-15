@@ -120,8 +120,13 @@ extension UpgradeIntentStore {
     /// Resolve only a pre-existing witness before phone recovery changes
     /// the evidence. The owner retries under the same locks at activation.
     func reconcileBeforePhoneRecovery() {
-        guard AssistantProfile.isDefault,
-              case .admitted(let replacement) = MemoryReplacementLock.shared(waitSeconds: 0) else { return }
+        if AssistantProfile.isExtra {
+            guard ExtraBacklogWipe.pending, case .acquired(let lock) = MemoryReplacementLock.tryExclusive() else { return }
+            defer { lock.release() }
+            try? ExtraBacklogWipe.resolve()
+            return
+        }
+        guard case .admitted(let replacement) = MemoryReplacementLock.shared(waitSeconds: 0) else { return }
         defer { replacement.release() }
         try? withFiles { try $0.resolveWipe(root: root) }
     }
@@ -137,7 +142,9 @@ extension UpgradeIntentStore {
     /// Called only with the replacement exclusion held, synchronously from
     /// preparation through the durable decision. Do not mask a phone abort.
     func wipe(isDefault: Bool, phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
-        guard isDefault else { return phone() }
+        guard isDefault else {
+            return AssistantProfile.isExtra ? ExtraBacklogWipe.commit(phone) : phone()
+        }
         let changed = ConversationManager.PhoneWipeCommit.refused("Briglia's data folder changed while it was running. Restart Briglia, then try again.")
         guard sameDataRoot else { return changed }
         var result: ConversationManager.PhoneWipeCommit?
@@ -170,6 +177,60 @@ extension UpgradeIntentStore {
             let repair = "Repair the update store at \(path) before deleting again. Its folders must be writable and its records must be valid, plain files without links"
             if result != nil { return .notKnown("could not confirm the update generation after the phone wipe. " + repair, retry: false) }
             return .refused("the update wipe record could not be saved. " + repair)
+        }
+    }
+}
+
+/// Extras have no intents or upgrade generation. Keep the witness beside
+/// their own cursor. The replacement exclusion spans preparation, phone
+/// decision and retirement, just as on the default path.
+enum ExtraBacklogWipe {
+    static var marker: URL { StoragePaths.dataRoot.appendingPathComponent("telegram-pending-wipe") }
+
+    static var pending: Bool {
+        if case .absent = HostFiles.read(marker) { return false }
+        return true
+    }
+
+    static func resolve() throws {
+        let root = StoragePaths.dataRoot
+        let pending: PendingUpgradeWipe
+        switch HostFiles.read(marker) {
+        case .absent: return
+        case .notKnown: throw UpgradeRefusal.unreadable
+        case .value(let data): pending = try JSONDecoder().decode(PendingUpgradeWipe.self, from: data)
+        }
+        let unchanged = pending.priorPairings != nil && PendingUpgradeWipe.witness(root) == pending.priorPairings
+        if pending.phoneCommit == .committed ||
+            (pending.phoneCommit == .unknown && !pending.noPhoneFiles && !unchanged) {
+            try TelegramBotService.clearBacklog(in: root)
+        }
+        try FileManager.default.removeItem(at: marker)
+        try PrivateStorage.fsyncDirectory(root.path)
+    }
+
+    static func commit(_ phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
+        var decision: ConversationManager.PhoneWipeCommit?
+        do {
+            try resolve()
+            var pending = try PendingUpgradeWipe(root: StoragePaths.dataRoot, old: 0)
+            try PrivateStorage.writeAtomically(try JSONEncoder().encode(pending), to: marker)
+            let result = phone()
+            decision = result
+            switch result {
+            case .refused: pending.phoneCommit = .refused
+            case .done, .notKnown: pending.phoneCommit = .committed
+            }
+            try PrivateStorage.writeAtomically(try JSONEncoder().encode(pending), to: marker)
+            if pending.phoneCommit == .committed { UpgradeJournal.killPoint("extra-wipe-committed") }
+            try resolve()
+            return result
+        } catch {
+            if let decision {
+                if case .refused = decision { return decision }
+                return .notKnown("could not finish deleting the Telegram backlog", retry: true)
+            }
+            return .refused("the Telegram wipe record could not be saved")
         }
     }
 }

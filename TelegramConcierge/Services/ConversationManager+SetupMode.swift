@@ -174,8 +174,12 @@ extension ConversationManager {
         Self.setupRepliesForTesting += 1
         statusMessage = "No AI provider set up (setup mode)"
         guard let address = userMessage.originChannel ?? replyAddress, address.kind != .app else { return }
+        // A retained text can finish processing before this reply runs.
+        // Keep its old credentials until the send has settled.
+        if address.kind == .telegram { telegramIngress += 1 }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { if address.kind == .telegram { self.telegramIngress -= 1 } }
             if address.kind == .phone {
                 try? await PhoneDelivery.$answeringPhone.withValue(true) { try await self.sendText(text, to: address) }
             } else {

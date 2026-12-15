@@ -1113,7 +1113,7 @@ BREAKS = [
     ('N120F solo publication skips the final authority check', 'XR8', S + 'UpgradePublication.swift',
      '                    guard record.authorize(now: now) else { try files.save(record); return .busy }\n',
      '                    guard solo || record.authorize(now: now) else { try files.save(record); return .busy }\n', 'manager-upgrade-revoked'),
-    ('N122F coordinated publication skips the final authority check', 'XR5', S + 'UpgradePublication.swift',
+    ('N122F coordinated publication skips the final authority check', 'XR9', S + 'UpgradePublication.swift',
      '                    guard record.authorize(now: now) else { try files.save(record); return .busy }\n',
      '                    guard !solo || record.authorize(now: now) else { try files.save(record); return .busy }\n', 'manager-upgrade-revoked'),
     ('N123 decision ignores revoked authority under the intent lock', 'XR5', S + 'UpgradePublication.swift',

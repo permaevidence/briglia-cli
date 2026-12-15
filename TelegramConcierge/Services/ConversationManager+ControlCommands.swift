@@ -1469,11 +1469,27 @@ extension ConversationManager {
         guard beginSwitchSensitive() else { return }
         defer { endSwitchSensitive() }
         await expireUnconfirmedBotSwitchIfDue()
+        // The server already acknowledged the entire retained batch.
+        // Deliver every tail item through the old bot before changing owner.
+        guard pendingBotSwitch?.readyForCutover == true,
+              (try? await telegramService.requireReadableCursor()) != nil,
+              await telegramService.retainedHead() == nil,
+              telegramIngress == 0, stalledConfirmUpdateId == nil, !admissionPaused, !isRestoringMind else { return }
         guard let pending = pendingBotSwitch, pending.readyForCutover,
               let discovered = pending.discovered else { return }
         // The confirm was idle-guarded; if a turn slipped in since (app,
         // ambient), wait for a later tick instead of re-routing under it.
         guard activeRunId == nil, activeProcessingTask == nil else { return }
+        // Captionless media is still waiting for its owner's next text.
+        // A new owner's first message must never pick it up.
+        guard pendingImages.isEmpty, pendingDocuments.isEmpty, pendingReferencedImages.isEmpty,
+              pendingReferencedDocuments.isEmpty, pendingAttachmentNotes.isEmpty,
+              pendingForwardContext == nil, pendingReplyContext == nil, setupDeferredInbound == nil,
+              !pendingMidTurnMessages.contains(where: { $0.originChannel?.kind == .telegram }) else {
+            pendingBotSwitch?.readyForCutover = false
+            await notifyBotSwitchProgress("Finish the waiting Telegram messages and attachments, then send /switchbot confirm again.")
+            return
+        }
         if let refusal = AssistantRegistry.telegramDiscoveryRefusal(token: pending.newToken) {
             pendingBotSwitch = nil
             await notifyBotSwitchProgress("✖ \(refusal) The switch did NOT happen and the current bot is unchanged.")

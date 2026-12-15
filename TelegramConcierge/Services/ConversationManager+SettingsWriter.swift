@@ -160,8 +160,11 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         // asked for it has returned (and closed its reply scope); it gets
         // one of its own. Never true without a phone link.
         let fromTelegram = Self.telegramReplyScope?.isOpen == true
+        let polled = Self.telegramWipeOwner == ObjectIdentifier(self)
+        if polled { telegramIngress += 1 }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { if polled { self.telegramIngress -= 1 } }
             await self.inTelegramReplyScope(fromTelegram) { await self.runSettingsCommandBody(body, writer: writer) }
         }
         settingsCommandTaskForTesting?(task)

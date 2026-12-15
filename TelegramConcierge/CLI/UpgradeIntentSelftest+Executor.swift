@@ -87,13 +87,18 @@ extension UpgradeIntentSelftest {
 extension UpgradeIntentSelftest {
     func crashMatrix(binary: URL) throws {
         var failures: [String] = []
-        for point in ["waiting", "checking", "accepted", "decision", "prepared", "installing", "moved-binary-aside",
+        let original = ["waiting", "checking", "accepted", "decision", "prepared", "installing", "moved-binary-aside",
                       "moved-bundle-aside", "moved-binary-in", "moved-bundle-in", "placed", "verified",
                       "installed", "journal-committed", "barrier-committed", "restart_pending", "closed",
                       "done", "cancelled", "failed", "revoked", "mixed", "missing", "corrupt", "foreign",
                       "journal-link", "different-image", "no-journal", "replacement", "replacement-placed",
                       "rollback-recorded", "unlink", "extra", "live-repair", "foreign-entry", "remote-work", "eof-before", "eof-after", "quit-before", "quit-after",
-                      "poll-wire", "wipe-backlog", "delivery"] {
+                      "poll-wire", "wipe-backlog", "delivery"]
+        let additional = ["rollback-reinstall", "repair-closed", "repair-unlink", "repair-orphan", "repair-parked",
+                          "repair-member", "worker-eof-before", "worker-eof-after", "worker-quit-before", "worker-quit-after",
+                          "wipe-retain", "wipe-replay", "wipe-own", "extra-wipe-committed", "extra-wipe-failed",
+                          "cutover", "privacy"]
+        for point in original + additional {
             let home = binary.deletingLastPathComponent().appendingPathComponent(point).appendingPathComponent(binary.lastPathComponent)
             var env = HostContractLab.cleanEnvironment(root: home.path)
             env["CFFIXED_USER_HOME"] = home.path
@@ -103,7 +108,10 @@ extension UpgradeIntentSelftest {
                              "different-image": "restart_pending", "no-journal": "moved-binary-in", "replacement": "moved-bundle-in",
                              "replacement-placed": "placed", "rollback-recorded": "placed", "unlink": "placed",
                              "extra": "barrier-committed", "live-repair": "moved-binary-aside", "foreign-entry": "closed"]
-            env["BRIGLIA_UPGRADE_KILL"] = interrupt[point] ?? point
+            let initial = ["rollback-reinstall": "placed", "repair-closed": "moved-binary-aside",
+                           "repair-unlink": "moved-bundle-aside", "repair-parked": "moved-binary-aside",
+                           "repair-member": "moved-binary-aside"]
+            env["BRIGLIA_UPGRADE_KILL"] = interrupt[point] ?? initial[point] ?? point
             let args = [binary.path, "__upgrade-intent-selftest", "--child"]
             let killed = HostContractLab.run(args, environment: env, timeout: 15)
             if point == "rollback-recorded" {
@@ -111,6 +119,12 @@ extension UpgradeIntentSelftest {
                 env["BRIGLIA_RECOVERY_PASS"] = "1"
                 let interrupted = HostContractLab.run(args, environment: env, timeout: 15)
                 if interrupted.status != 91 { failures.append(point + "-cleanup") }
+            }
+            if ["rollback-reinstall", "repair-closed", "repair-unlink"].contains(point) {
+                env["BRIGLIA_UPGRADE_KILL"] = point == "rollback-reinstall" ? "recovery-binary-restored" : point
+                env["BRIGLIA_RECOVERY_PASS"] = "1"
+                let interrupted = HostContractLab.run(args, environment: env, timeout: 15)
+                if interrupted.status != 91 { failures.append(point + "-second-crash") }
             }
             env.removeValue(forKey: "BRIGLIA_UPGRADE_KILL")
             let recovered = HostContractLab.run(args, environment: env, timeout: 15)
@@ -123,10 +137,10 @@ extension UpgradeIntentSelftest {
             print("Failed solo update crash checks: \(failures.joined(separator: ", "))")
             throw ExitCode(1)
         }
-        print("Solo update crash checks passed")
+        print("Solo update crash checks passed (\(original.count) original + \(additional.count) additional)")
     }
 
-    private func registerExtra() throws {
+    func registerExtra() throws {
         let work = AssistantRegistry.newRecord(name: "work", displayName: "Work")
         try AssistantRegistry.withLock(.live) { doc in
             doc = .init(version: 1, records: [AssistantRegistry.newRecord(name: "default", displayName: "Default"), work])
@@ -171,6 +185,10 @@ extension UpgradeIntentSelftest {
         defer { lease.release() }
         let m = ConversationManager()
         m.upgradeClock = { now }
+        if let point = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"], point.hasPrefix("extra-wipe-") {
+            try await extraWipe(m, point: point)
+            return
+        }
         if ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"] == "work" {
             let clock = Clock()
             clock.now = now - 240
@@ -204,6 +222,22 @@ extension UpgradeIntentSelftest {
         let now = Self.instant
         let root = store.root.appendingPathComponent("private-pair")
         let killing = ProcessInfo.processInfo.environment["BRIGLIA_UPGRADE_KILL"] != nil
+        if point.hasPrefix("extra-wipe-") {
+            try extraWipeParent(point, killing: killing)
+            return
+        }
+        if point.hasPrefix("worker-") {
+            try await workerShutdown(point, killing: killing)
+            return
+        }
+        if ["wipe-retain", "wipe-replay", "wipe-own", "cutover", "privacy"].contains(point) {
+            try await telegramBoundary(point, killing: killing)
+            return
+        }
+        if point == "repair-orphan" {
+            try await orphanRepair(killing: killing)
+            return
+        }
         if point == "remote-work", !killing {
             guard store.read(now: now).value?.active?.steps.first?.state == .waiting else { throw ExitCode(1) }
             return
@@ -323,6 +357,16 @@ extension UpgradeIntentSelftest {
             try conflictingRecovery(point, settings: settings, record: before, now: now)
             return
         }
+        if point == "rollback-reinstall", !killing {
+            lock.release()
+            try rollbackReinstall(settings, before, now: now)
+            return
+        }
+        if ["repair-closed", "repair-unlink", "repair-parked", "repair-member"].contains(point) {
+            lock.release()
+            try await repairChecks(point, settings: settings, record: before, killing: killing)
+            return
+        }
         if point == "foreign-entry" {
             var foreign = settings
             foreign.executable = try Fixture.pair(root.appendingPathComponent("other"), sequence: 1000, version: "10.0.0").binary
@@ -386,6 +430,9 @@ extension UpgradeIntentSelftest {
             // Settlement and the subsequent retention check share the fixture clock.
             try UpgradeCoordinator.acceptVerifiedReplacement(evidence.pair, settings: settings, version: "9.9.21",
                                                               sequence: 999, clock: { now })
+            guard store.read(now: now).value?.find(before.id)?.outcome == "done",
+                  store.read(now: now).value?.find(before.id)?.evidence?.pair == evidence.pair else { throw ExitCode(1) }
+            try UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
             guard store.read(now: now).value?.find(before.id)?.outcome == "done",
                   store.read(now: now).value?.find(before.id)?.evidence?.pair == evidence.pair else { throw ExitCode(1) }
             return
@@ -626,6 +673,36 @@ extension UpgradeIntentSelftest {
             let leftovers = try fm.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(".briglia-upgrade-staged-") }
             log.check(diskFull ? "second copy ENOSPC is terminal" : "placement open failure is terminal",
                       outcome(record) == "unwritable" && current() == nil && leftovers.isEmpty && fx.installed == fx.old)
+        }
+        for late in [false, true] {
+            for contention in [false, true] {
+                let record = try request()
+                let root = fx.root.appendingPathComponent(UUID().uuidString)
+                try fm.createDirectory(at: root, withIntermediateDirectories: false)
+                let path = root.appendingPathComponent("instance.lock")
+                var holder: ProfileFileLock?
+                if contention {
+                    guard case .acquired(let held) = ProfileFileLock.take(path) else { throw ExitCode(1) }
+                    holder = held
+                } else {
+                    try fm.createSymbolicLink(at: path, withDestinationURL: path)
+                }
+                defer { holder?.release() }
+                var scans = 0
+                m.unleasedForTesting = {
+                    scans += 1
+                    if late && scans == 1 { return [] }
+                    return [UnleasedInstances.finding(profile: "work", dataRoot: root, leases: root)].compactMap { $0 }
+                }
+                try await m.executeUpgrade(record)
+                m.unleasedForTesting = nil
+                let result = contention
+                    ? current()?.steps.first?.state == .waiting && current()?.attempts == 0
+                    : current() == nil && outcome(record) == "trust_refused"
+                log.check("instance lock at " + (late ? "late" : "initial") + " scan " + (contention ? "waits for holder" : "fails closed"),
+                          result && scans == (late ? 2 : 1) && fx.installed == fx.old && !m.admissionPaused)
+                try cancel()
+            }
         }
         let unknown = try request()
         let saved = try Data(contentsOf: fx.executable)

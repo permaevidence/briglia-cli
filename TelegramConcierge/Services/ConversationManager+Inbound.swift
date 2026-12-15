@@ -272,6 +272,8 @@ extension ConversationManager {
                     // up on the first tick after the restore completes.
                     if admissionPaused && !isRestoringMind {
                         if isTelegramConfigured && stalledConfirmUpdateId == nil && !HostQuit.shared.accepted {
+                            telegramIngress += 1
+                            defer { telegramIngress -= 1 }
                             let batch = try await telegramService.getUpdates()
                             try await retainDuringUpgrade(batch)
                         }
@@ -367,6 +369,11 @@ extension ConversationManager {
                     if managedBotsActiveHere, managedBotCreationTask == nil { startManagedBotCreationIfPossible() }
 
                     if isTelegramConfigured {
+                        guard !isRestoringMind else { continue }
+                        // Hold through the fetch, any retained replay or
+                        // paused handoff, buffer persistence and confirmation.
+                        telegramIngress += 1
+                        defer { telegramIngress -= 1 }
                         if let stalledId = stalledConfirmUpdateId {
                             // Durability stall: processed-but-unconfirmed
                             // updates exist and polling MUST pause — the
@@ -428,11 +435,21 @@ extension ConversationManager {
                                 let work = !Self.upgradeExempt(update.message?.text ?? "")
                                 if work { upgradeIngress += 1 }
                                 if replay != nil && adaCLIVersion.hasSuffix("-dev") { replayForTesting?(update) }
-                                await processPolledUpdate(update)
+                                await Self.$telegramWipeOwner.withValue(ObjectIdentifier(self)) {
+                                    await processPolledUpdate(update)
+                                }
                                 if work { upgradeIngress -= 1 }
                                 processingTelegramUpdateId = nil
                             }
-                            if replay != nil && backlogEpoch != telegramBacklogEpoch { break }
+                            if backlogEpoch != telegramBacklogEpoch {
+                                // A wipe from this very batch drained its own
+                                // retained tail. Never confirm a replay id over
+                                // the already higher durable cursor.
+                                if replay == nil, let last = polled.last {
+                                    await telegramService.confirmProcessed(updateId: last.updateId)
+                                }
+                                break
+                            }
                             if !persistPendingInboundBuffers() {
                                 inboundDurabilityFailure = true
                             }

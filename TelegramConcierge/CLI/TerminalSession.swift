@@ -508,11 +508,20 @@ final class TerminalSession {
     // EOF and /quit join the reader's commands. The same atomic flag
     // races the last placement check. Once it closes, let the swap finish.
     func finishTerminalUpdates() async {
+        // Seal scheduling before the first suspension. The worker's final
+        // decision and this request use the same cancellation flag. After
+        // that boundary the worker owns placement through commit/recovery.
+        manager.upgradeWorkerClosing = true
+        manager.cancelPendingCheck()
+        manager.upgradeRepairTask?.cancel()
+        let worker = manager.upgradeExecution
+        if manager.publicationCancellation?.set() != false { worker?.cancel() }
         let pending = Array(terminalUpdates.values)
         for task in pending { task.cancel() }
         if manager.ordinaryUpgradeRunning { manager.upgradeCancelFlag.set() }
         for task in pending { await task.value }
         await manager.upgradeCoordinatorTask?.value
+        await worker?.value
     }
 
     private func inputLoop() async {

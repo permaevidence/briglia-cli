@@ -20,7 +20,7 @@ extension ConversationManager {
     }
 
     func scheduleUpgradeExecution(_ expected: UpgradeIntent) {
-        guard upgradeExecution == nil else { return }
+        guard ownsUpgradeWork, upgradeExecution == nil, upgradeRepairTask == nil else { return }
         upgradeExecution = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -67,7 +67,22 @@ extension ConversationManager {
         if adaCLIVersion.hasSuffix("-dev"), let exe = upgradeExecutableForTesting { settings.executable = exe }
         let now = upgradeClock()
         if expected.decided {
-            defer { if UpgradeBarrier.current()?.state == .stuck { waitForUpgradeRepair(settings) } }
+            defer {
+                if let current = UpgradeBarrier.current() {
+                    if current.state == .stuck {
+                        waitForUpgradeRepair(settings)
+                    } else if current.state == .closed, current.id == expected.barrierID,
+                              let replacement = current.replacement,
+                              replacement.sequence != ReleaseSequence.compiled || replacement.version != adaCLIVersion {
+                        waitForUpgradeRepair(settings)
+                    }
+                } else {
+                    switch UpgradeBarrier.journal() {
+                    case .absent: break
+                    case .value, .malformed: waitForUpgradeRepair(settings)
+                    }
+                }
+            }
             try UpgradeCoordinator.reconcileDecision(settings, now: now,
                 running: .init(version: adaCLIVersion, sequence: ReleaseSequence.compiled))
             return
@@ -188,7 +203,12 @@ extension ConversationManager {
             await drainUpgradeIngress()
             guard try await checkpoint() else { return }
         }
-        let publication = IntentPublication(id: expected.id, generation: expected.generation, work: work,
+        guard ownsUpgradeWork, !Task.isCancelled else { return }
+        let cancellation = UpgradeCancelFlag()
+        publicationCancellation = cancellation
+        defer { publicationCancellation = nil }
+        if adaCLIVersion.hasSuffix("-dev"), let scan = unleasedForTesting { settings.unleased = scan }
+        let publication = IntentPublication(id: expected.id, generation: expected.generation, work: work, cancellation: cancellation,
                                              evidence: evidence, manifest: manifest, clock: upgradeClock)
         settings.publication = publication
         settings.ready = { @MainActor [weak self] in
@@ -232,37 +252,54 @@ extension ConversationManager {
         return (staged, pair)
     }
 
-    // A solo manager has no member monitor. Stay parked until the same
-    // barrier has a verified disposition. Never install again from here.
+    // A solo manager has no monitor. An orphan journal has no barrier
+    // for a monitor to watch either. Signed acceptance supplies a receipt
+    // in both cases, even if it dies before retiring the journal.
     func waitForUpgradeRepair(_ settings: UpgradeCoordinator.Settings) {
+        guard !upgradeWorkerClosing else { return }
         pauseAdmission()
-        guard !CoordinationMode.active, upgradeRepairTask == nil,
-              let blocked = UpgradeBarrier.current(settings.paths) else { return }
+        let blocked = UpgradeBarrier.current(settings.paths)
+        if CoordinationMode.active, let blocked, blocked.isActive || upgradeParkedFor == blocked.id {
+            upgradeParkedFor = blocked.id
+            return
+        }
+        guard upgradeRepairTask == nil else { return }
         upgradeRepairTask = Task { @MainActor [weak self] in
+            defer { self?.upgradeRepairTask = nil }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, self.ownsUpgradeWork, !HostQuit.shared.accepted, !Task.isCancelled else { return }
-                guard let current = UpgradeBarrier.current(settings.paths), current.id == blocked.id,
-                      !current.isActive, current.executable == settings.executable.path,
-                      await self.upgradeBusyReason(initiating: true) == nil,
-                      case .success(let lock) = UpgradeCoordinator.acquire(settings.paths) else { continue }
-                defer { lock.release() }
-                let exe = settings.executable
-                let dir = exe.deletingLastPathComponent()
-                guard let placement = try? UpgradeService.placementLock(in: dir, timeout: 0) else { continue }
-                defer { placement.release() }
-                guard UpgradeBarrier.current(settings.paths) == current,
-                      case .absent = UpgradeBarrier.journal(settings.paths),
-                      let pair = UpgradeBarrier.identity(binary: exe, bundle: dir.appendingPathComponent(BundleCheck.bundleName)),
-                      let image = UpgradeBarrier.releaseIdentity(of: exe) else { continue }
-                if current.state == .closed {
-                    guard let installed = UpgradeBarrier.validatedInstalled(settings.paths, executable: exe),
-                          installed.sequence == image.sequence, installed.version == image.version,
-                          current.committedBinarySHA256 == pair.binarySHA256 else { continue }
-                } else if current.state != .cancelled || current.rolledBack != pair { continue }
-                await self.restartForIntent(current, repaired: true)
+                await self.observeUpgradeRepair(settings, blockedID: blocked?.id)
             }
         }
+    }
+
+    func observeUpgradeRepair(_ settings: UpgradeCoordinator.Settings, blockedID: String?) async {
+        let paths = settings.paths
+        guard let current = UpgradeBarrier.current(paths), !current.isActive,
+              blockedID == current.id || (blockedID == nil && current.replacement != nil),
+              current.executable == settings.executable.path else { return }
+        // Paused polling skips its normal automatic retry.
+        await flushParkedOutbound()
+        guard await upgradeBusyReason(initiating: true) == nil,
+              admissionPaused, !upgradeWorkerClosing, !HostQuit.shared.accepted, !Task.isCancelled,
+              case .success(let lock) = UpgradeCoordinator.acquire(paths) else { return }
+        defer { lock.release() }
+        guard UpgradeBarrier.current(paths) == current, UpgradeCoordinator.settlePrevious(settings) == nil else { return }
+        let exe = settings.executable
+        let dir = exe.deletingLastPathComponent()
+        guard let placement = try? UpgradeService.placementLock(in: dir, timeout: 0) else { return }
+        defer { placement.release() }
+        guard UpgradeBarrier.current(paths) == current, case .absent = UpgradeBarrier.journal(paths),
+              let pair = UpgradeBarrier.identity(binary: exe, bundle: dir.appendingPathComponent(BundleCheck.bundleName)),
+              let image = UpgradeBarrier.releaseIdentity(of: exe) else { return }
+        if current.state == .closed {
+            guard let installed = UpgradeBarrier.validatedInstalled(paths, executable: exe),
+                  installed.sequence == image.sequence, installed.version == image.version,
+                  current.committedBinarySHA256 == pair.binarySHA256,
+                  current.replacement == nil || current.replacement == installed else { return }
+        } else if current.state != .cancelled || current.rolledBack != pair { return }
+        await restartForIntent(current, repaired: true)
     }
 
     private func restartForIntent(_ barrier: UpgradeBarrier.Record, repaired: Bool = false) async {

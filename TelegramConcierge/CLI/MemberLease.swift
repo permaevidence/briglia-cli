@@ -77,7 +77,11 @@ enum UnleasedInstances {
     /// starter still before its instance lock) never certifies the owner.
     /// An unreadable holder pid or a lease without a sidecar fails closed.
     static func unleased(dataRoot: URL, leases: URL) -> Bool {
-        switch probe(dataRoot) {
+        return unleased(probe(dataRoot), dataRoot: dataRoot, leases: leases)
+    }
+
+    private static func unleased(_ status: LockProbe, dataRoot: URL, leases: URL) -> Bool {
+        switch status {
         case .free: return false
         case .unknown: return true
         case .held: break
@@ -109,8 +113,9 @@ enum UnleasedInstances {
     }
 
     static func finding(profile: String, dataRoot: URL, leases: URL) -> Finding? {
-        if case .unknown(let why) = probe(dataRoot) { return Finding(profile: profile, kind: .uncheckable(why)) }
-        return unleased(dataRoot: dataRoot, leases: leases) ? Finding(profile: profile, kind: .unleased) : nil
+        let status = probe(dataRoot)
+        if case .unknown(let why) = status { return Finding(profile: profile, kind: .uncheckable(why)) }
+        return unleased(status, dataRoot: dataRoot, leases: leases) ? Finding(profile: profile, kind: .unleased) : nil
     }
 
     /// The profiles (default + registered extras) that block coordination.

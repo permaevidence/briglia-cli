@@ -34,6 +34,13 @@ extension UpgradeCoordinator {
                   UUID(uuidString: barrier.id) != nil, barrier.intentID == intent.id,
                   barrier.targetSequence == evidence.target.sequence, barrier.targetVersion == evidence.target.version,
                   barrier.executable == evidence.executable, barrier.reason != UpgradeJournal.evidenceConflict else { return "unknown_outcome" }
+            if !acceptingReplacement, barrier.state == .closed, barrier.reason == UpgradeJournal.repairReason {
+                let receipt = try UpgradeJournal.finishRepair(barrier, paths)
+                guard receipt.binarySHA256 == evidence.pair.binarySHA256, receipt.bundleHash == evidence.pair.bundleHash,
+                      receipt.sequence == selected.sequence, receipt.version == selected.version else { return "unknown_outcome" }
+                // A live participant may still be running the old image.
+                return running?.sequence == selected.sequence && running?.version == selected.version ? "done" : "restart_pending"
+            }
             let phase: UpgradeBarrier.Phase?
             switch UpgradeBarrier.journal(paths) {
             case .malformed: return "unknown_outcome"
@@ -41,6 +48,22 @@ extension UpgradeCoordinator {
                 guard UpgradeJournal.valid(j, for: barrier), j.new == evidence.pair,
                       j.old == intent.previousPair else { return "unknown_outcome" }
                 if acceptingReplacement { return "awaiting_repair" }
+                // A second interruption can leave only the bundle backup.
+                // Keep a matching reinstall pending for signed acceptance,
+                // even if its executable has the same bytes as the old one.
+                if (barrier.state == .open || barrier.state == .stuck),
+                   !FileManager.default.fileExists(atPath: j.backupBinary),
+                   FileManager.default.fileExists(atPath: j.backupBundle) {
+                    guard let placement = try? UpgradeService.placementLock(in: exe.deletingLastPathComponent(), timeout: 0)
+                    else { throw UpgradeRefusal.busy }
+                    defer { placement.release() }
+                    if !UpgradeJournal.originalInPlace(j), UpgradeJournal.verifyPair(j, expect: j.new) {
+                        barrier.state = .stuck
+                        barrier.reason = UpgradeBarrier.repairMessage
+                        try UpgradeBarrier.writeBarrier(barrier, paths)
+                        return "awaiting_repair"
+                    }
+                }
                 // After binary-aside an installer can supply the exact target
                 // while BOTH the original staged file and backup survive.
                 // Keep the decision pending for explicit signed acceptance.
@@ -149,14 +172,20 @@ extension MemberEntry {
         let orphaned: Bool
         if solo, barrier == nil, case .absent = UpgradeBarrier.journal(paths) { orphaned = false }
         else { orphaned = solo && barrier == nil }
-        if decision || orphaned || (solo && barrier?.isActive == true) {
+        let interruptedRepair: Bool
+        if barrier?.state == .closed, barrier?.reason == UpgradeJournal.repairReason,
+           barrier?.executable == settings.executable.path {
+            if case .absent = UpgradeBarrier.journal(paths) { interruptedRepair = false }
+            else { interruptedRepair = true }
+        } else { interruptedRepair = false }
+        if decision || interruptedRepair || orphaned || (solo && barrier?.isActive == true) {
             if case .success(let lock) = UpgradeCoordinator.acquire() {
                 defer { lock.release() }
                 if decision || barrier?.intentID != nil {
                     do { try UpgradeCoordinator.reconcileDecision(settings, now: now, running: running) }
                     catch { if barrier?.isActive == true { fail(UpgradeBarrier.stuckMessage, code: 75) } }
                 }
-                if solo, let refusal = UpgradeCoordinator.settlePrevious(settings) { fail(refusal, code: 75) }
+                if solo || interruptedRepair, let refusal = UpgradeCoordinator.settlePrevious(settings) { fail(refusal, code: 75) }
             } else if solo, barrier?.isActive == true || orphaned {
                 fail(UpgradeBarrier.updatingMessage, code: 75)
             }
@@ -226,14 +255,23 @@ extension UpgradeCoordinator {
         let record = UpgradeBarrier.Installed(version: version, sequence: sequence, executable: exe.path,
                                                binarySHA256: verified.binarySHA256, bundleHash: verified.bundleHash)
         try UpgradeBarrier.writeFile(record, to: paths.installed)
-        if var barrier = prior {
-            barrier.state = .closed
-            barrier.rolledBack = nil
-            barrier.reason = "independent installer repair"
-            barrier.committedBinarySHA256 = verified.binarySHA256
-            try UpgradeBarrier.writeBarrier(barrier, paths)
-        }
-        try UpgradeFiles.remove(paths.journal)
+        // An orphan journal needs a receipt too. Its contents cannot
+        // supply a trusted id, executable or target.
+        var barrier = prior ?? UpgradeBarrier.Record(
+            id: UUID().uuidString.lowercased(), state: .closed, targetVersion: version, targetSequence: sequence,
+            openedAt: Date(), coordinator: .init(lease: "", pid: getpid(), processStartTime: ProcessIdentity.selfStartTime),
+            participants: nil, committedBinarySHA256: nil, reason: nil)
+        barrier.executable = exe.path
+        barrier.state = .closed
+        barrier.rolledBack = nil
+        barrier.reason = UpgradeJournal.repairReason
+        barrier.committedBinarySHA256 = verified.binarySHA256
+        barrier.replacement = record
+        barrier.replacementJournalSHA256 = try UpgradeJournal.repairJournalDigest(paths)
+        try UpgradeBarrier.writeBarrier(barrier, paths)
+        UpgradeJournal.killPoint("repair-closed")
+        try UpgradeJournal.removeRepairJournal(paths)
+        placement.release()
         try reconcileDecision(settings, now: now, running: identity)
     }
 }

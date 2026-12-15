@@ -156,7 +156,7 @@ extension ConversationManager {
     }
 
     var ownsUpgradeWork: Bool {
-        AssistantProfile.isDefault && upgradeOwner?.held == true && !isRestoringMind
+        AssistantProfile.isDefault && upgradeOwner?.held == true && !isRestoringMind && !upgradeWorkerClosing
     }
 
     private func checkAuthority(_ record: UpgradeIntent) -> UpgradeAuthority.Validity {

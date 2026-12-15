@@ -1662,7 +1662,12 @@ class ConversationManager: ObservableObject {
     var upgradePollingProducers = false
     var replayForTesting: ((TelegramUpdate) -> Void)?
     var telegramBacklogEpoch: UInt64 = 0
+    var telegramIngress = 0
+    @TaskLocal static var telegramWipeOwner: ObjectIdentifier?
     var upgradeRepairTask: Task<Void, Never>?
+    var upgradeWorkerClosing = false
+    var publicationCancellation: UpgradeCancelFlag?
+    var unleasedForTesting: (() -> [UnleasedInstances.Finding])?
     var upgradeExecution: Task<Void, Never>?
     var upgradeDelivery: Task<Void, Never>?
     var upgradeDeliveryAgain = false

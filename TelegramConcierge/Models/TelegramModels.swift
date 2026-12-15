@@ -261,6 +261,19 @@ struct TelegramMessage: Codable {
         }
     }
 
+    // Never queue a token-bearing command, even in a quoted message.
+    // Include malformed pastes and the optional @bot suffix.
+    static func botCredential(_ text: String?) -> Bool {
+        guard let text else { return false }
+        let words = ConversationManager.upgradeWords(text)
+        if words.first == "/switchbot", words.dropFirst().contains(where: { $0.contains(":") }) { return true }
+        return text.range(of: #"[0-9]{5,15}:[A-Za-z0-9_-]{30,80}"#, options: .regularExpression) != nil
+    }
+
+    var containsBotCredential: Bool {
+        Self.botCredential(text) || Self.botCredential(caption) || replyToMessage?.containsBotCredential == true
+    }
+
     var signInPaste: String? {
         [text, caption].compactMap { $0 }.first { CallbackPaste.looksLikeCallback($0) }
     }

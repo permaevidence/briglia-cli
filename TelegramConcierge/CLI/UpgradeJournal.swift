@@ -154,8 +154,9 @@ enum UpgradeJournal {
               old.bundleHash != "absent" || !fm.fileExists(atPath: bundle.path) else {
             throw nothingMoved("cannot read the installed build; nothing was changed")
         }
-        var stagedInfo = stat()
-        guard lstat(n.stagedBinary.path, &stagedInfo) == 0, stagedInfo.st_mode & S_IFMT == S_IFREG else {
+        var stagedInfo = stat(), original = stat()
+        guard lstat(executable.path, &original) == 0, original.st_mode & S_IFMT == S_IFREG,
+              lstat(n.stagedBinary.path, &stagedInfo) == 0, stagedInfo.st_mode & S_IFMT == S_IFREG else {
             throw nothingMoved("cannot verify the staged executable")
         }
         if let refusal = underLock() { throw nothingMoved(refusal) }
@@ -165,6 +166,8 @@ enum UpgradeJournal {
                                        backupBinary: n.backupBinary.path, backupBundle: n.backupBundle.path,
                                        stagedBinary: n.stagedBinary.path, stagedBundle: n.stagedBundle.path,
                                        bundleExisted: fm.fileExists(atPath: bundle.path))
+        j.originalDevice = UInt64(truncatingIfNeeded: original.st_dev)
+        j.originalInode = UInt64(original.st_ino)
         j.stagedDevice = UInt64(truncatingIfNeeded: stagedInfo.st_dev)
         j.stagedInode = UInt64(stagedInfo.st_ino)
         if expected != nil { j.intentID = UpgradeBarrier.current(paths)?.intentID }
@@ -180,6 +183,7 @@ enum UpgradeJournal {
             killPoint("moved-\(name)")
         }
         try step("binary-aside") { try fm.moveItem(at: executable, to: n.backupBinary) }
+        UpgradeService.swapHook("binary-aside", staged.binary)
         if j.bundleExisted { try step("bundle-aside") { try fm.moveItem(at: bundle, to: n.backupBundle) } }
         try step("binary-in") { try fm.moveItem(at: n.stagedBinary, to: executable) }
         try step("bundle-in") { try fm.moveItem(at: n.stagedBundle, to: bundle) }
@@ -216,6 +220,16 @@ enum UpgradeJournal {
         killPoint("barrier-committed")
     }
 
+    /// After an interrupted rollback a hash alone is ambiguous (two
+    /// releases can ship the same binary). Require the original rename.
+    static func originalInPlace(_ j: UpgradeBarrier.Journal) -> Bool {
+        var info = stat()
+        return lstat(j.executable, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+            && j.originalDevice == UInt64(truncatingIfNeeded: info.st_dev)
+            && j.originalInode == UInt64(info.st_ino)
+            && UpgradeBarrier.sha256(file: URL(fileURLWithPath: j.executable)) == j.old.binarySHA256
+    }
+
     /// Put the old pair back from the recorded backups/staged paths, then
     /// verify it against `journal.old`. Never guesses a path.
     static func restoreOld(_ j: UpgradeBarrier.Journal) -> Bool {
@@ -245,14 +259,25 @@ enum UpgradeJournal {
         if (j.intentID != nil || j.phase == .moving), fm.fileExists(atPath: bundle.path) {
             guard let disk = UpgradeBarrier.bundleHash(bundle), disk == j.old.bundleHash || disk == j.new.bundleHash else { return false }
         }
+        var proof = j
         if fm.fileExists(atPath: backupBin.path) {
-            guard UpgradeBarrier.sha256(file: backupBin) == j.old.binarySHA256 else { return false }
+            var original = stat()
+            guard lstat(backupBin.path, &original) == 0, original.st_mode & S_IFMT == S_IFREG,
+                  UpgradeBarrier.sha256(file: backupBin) == j.old.binarySHA256 else { return false }
+            // Older journals can still prove a rename made in this call.
+            // Never fill missing identity from the installed path itself.
+            let device = UInt64(truncatingIfNeeded: original.st_dev), inode = UInt64(original.st_ino)
+            if proof.originalDevice == nil && proof.originalInode == nil {
+                proof.originalDevice = device
+                proof.originalInode = inode
+            }
+            guard proof.originalDevice == device, proof.originalInode == inode else { return false }
             try? fm.removeItem(at: exe)
             guard (try? fm.moveItem(at: backupBin, to: exe)) != nil else { return false }
         }
         killPoint("recovery-binary-restored")
         if j.bundleExisted, fm.fileExists(atPath: backupBundle.path) {
-            guard UpgradeBarrier.bundleHash(backupBundle) == j.old.bundleHash else { return false }
+            guard originalInPlace(proof), UpgradeBarrier.bundleHash(backupBundle) == j.old.bundleHash else { return false }
             try? fm.removeItem(at: bundle)
             guard (try? fm.moveItem(at: backupBundle, to: bundle)) != nil else { return false }
         }
@@ -283,11 +308,67 @@ enum UpgradeJournal {
         return true
     }
 
+    static let repairReason = "independent installer repair"
+    nonisolated(unsafe) static var failRepairUnlinkForTesting = false
+
+    static func repairJournalDigest(_ paths: UpgradeBarrier.Paths) throws -> String? {
+        switch HostFiles.read(paths.journal) {
+        case .absent: return nil
+        case .value(let data): return ReleaseSecurity.digest(data)
+        case .notKnown: throw UpgradeRefusal.unreadable
+        }
+    }
+
+    static func removeRepairJournal(_ paths: UpgradeBarrier.Paths) throws {
+        if adaCLIVersion.hasSuffix("-dev"), failRepairUnlinkForTesting { throw UpgradeRefusal.unreadable }
+        try UpgradeFiles.remove(paths.journal)
+    }
+
+    /// Caller holds upgrade.lock. Re-acquire placement before trusting the
+    /// closed receipt. Never follow or delete paths from a retired journal.
+    @discardableResult
+    static func finishRepair(_ barrier: UpgradeBarrier.Record, _ paths: UpgradeBarrier.Paths) throws -> UpgradeBarrier.Installed {
+        guard barrier.state == .closed, barrier.reason == repairReason, let path = barrier.executable,
+              !HostContext.isHosted || path == UpgradeService.executableURL.path else { throw UpgradeRefusal.stale }
+        let exe = URL(fileURLWithPath: path)
+        guard let placement = try UpgradeService.placementLock(in: exe.deletingLastPathComponent(), timeout: 0)
+        else { throw UpgradeRefusal.busy }
+        defer { placement.release() }
+        guard UpgradeBarrier.current(paths) == barrier,
+              let receipt = UpgradeBarrier.validatedInstalled(paths, executable: exe),
+              receipt.bundleHash != "absent", receipt.binarySHA256 == barrier.committedBinarySHA256,
+              barrier.rolledBack == nil else { throw UpgradeRefusal.unreadable }
+        let journal = UpgradeBarrier.journal(paths)
+        if let signed = barrier.replacement {
+            guard signed == receipt else { throw UpgradeRefusal.unreadable }
+            if let surviving = try repairJournalDigest(paths) {
+                guard surviving == barrier.replacementJournalSHA256 else { throw UpgradeRefusal.unreadable }
+            }
+        } else {
+            // Previous writers recorded the binary digest in the barrier
+            // and the full pair in installed.json. Require corroboration
+            // for a surviving journal before retiring it.
+            if case .value(let j) = journal {
+                guard valid(j, for: barrier), j.new.binarySHA256 == receipt.binarySHA256,
+                      j.new.bundleHash == receipt.bundleHash, j.newSequence == receipt.sequence,
+                      j.newVersion == receipt.version else { throw UpgradeRefusal.unreadable }
+            } else if case .malformed = journal { throw UpgradeRefusal.unreadable }
+        }
+        guard let image = UpgradeBarrier.releaseIdentity(of: exe),
+              image.version == receipt.version, image.sequence == receipt.sequence else { throw UpgradeRefusal.unreadable }
+        if case .absent = journal { return receipt }
+        try removeRepairJournal(paths)
+        return receipt
+    }
+
     /// Closure cleanup: backups and journal go.
     static func cleanup(_ paths: UpgradeBarrier.Paths = .live) {
-        guard case .value(let j) = UpgradeBarrier.journal(paths),
-              let barrier = UpgradeBarrier.current(paths), barrier.state == .closed,
-              j.phase == .committed, valid(j, for: barrier) else { return }
+        guard let barrier = UpgradeBarrier.current(paths), barrier.state == .closed else { return }
+        if barrier.reason == repairReason {
+            _ = try? finishRepair(barrier, paths)
+            return
+        }
+        guard case .value(let j) = UpgradeBarrier.journal(paths), j.phase == .committed, valid(j, for: barrier) else { return }
         for p in [j.backupBinary, j.backupBundle, j.stagedBinary, j.stagedBundle] { try? FileManager.default.removeItem(atPath: p) }
         try? UpgradeFiles.remove(paths.journal)
     }
@@ -314,6 +395,10 @@ enum UpgradeJournal {
                         paths: UpgradeBarrier.Paths = .live,
                         probe: (URL, String) -> Bool = probeInstalled) -> RecoveryOutcome {
         var barrier = barrierIn
+        if barrier.state == .closed, barrier.reason == repairReason {
+            do { try finishRepair(barrier, paths); return .closedCleanup }
+            catch { return .stuck(UpgradeBarrier.stuckMessage) }
+        }
         if barrier.reason == evidenceConflict {
             return .stuck(evidenceConflict)
         }
@@ -352,6 +437,11 @@ enum UpgradeJournal {
                 killPoint("rollback-recorded")
                 return retireRollback(j)
             }
+            if !FileManager.default.fileExists(atPath: j.backupBinary),
+               FileManager.default.fileExists(atPath: j.backupBundle), !originalInPlace(j) {
+                _ = write(.stuck, UpgradeBarrier.repairMessage)
+                return .stuck(UpgradeBarrier.repairMessage)
+            }
             _ = write(.stuck, "restoring the previous version failed")
             return .stuck("restoring the previous version failed; restore \(j.executable) from \(j.backupBinary) and \(j.bundle) from \(j.backupBundle)")
         }
@@ -367,6 +457,7 @@ enum UpgradeJournal {
         switch barrier.state {
         case .closed:
             cleanup(paths)
+            guard case .absent = UpgradeBarrier.journal(paths) else { return .stuck(UpgradeBarrier.stuckMessage) }
             return .closedCleanup
         case .cancelled:
             if let journal { return retireRollback(journal) }
