@@ -99,7 +99,8 @@ extension UpgradeIntentSelftest {
                           "wipe-retain", "wipe-replay", "wipe-own", "extra-wipe-committed", "extra-wipe-failed",
                           "cutover", "privacy",
                           "restart-replay", "restart-telegram", "wipe-offset-temp", "extra-wipe-offset-temp",
-                          "repair-other", "repair-hosted", "wipe-fresh"]
+                          "repair-other", "repair-hosted", "wipe-fresh",
+                          "restart-caption"]
         for point in original + additional {
             let home = binary.deletingLastPathComponent().appendingPathComponent(point).appendingPathComponent(binary.lastPathComponent)
             var env = HostContractLab.cleanEnvironment(root: home.path)
@@ -249,6 +250,10 @@ extension UpgradeIntentSelftest {
             return
         }
         if ["restart-replay", "restart-telegram", "wipe-fresh"].contains(point) {
+            try await telegramBoundary(point, killing: killing)
+            return
+        }
+        if point == "restart-caption" {
             try await telegramBoundary(point, killing: killing)
             return
         }

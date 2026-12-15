@@ -14,6 +14,12 @@ import CryptoKit
 import Crypto
 #endif
 extension ConversationManager {
+    @TaskLocal static var replayingTelegramUpdate = false
+
+    // The transport can return bytes or a download error after stopPolling().
+    // Only the cancelled task replaying a retained head must abandon intake.
+    private var interruptedReplay: Bool { Self.replayingTelegramUpdate && Task.isCancelled }
+
     private func formatMegabytes(_ bytes: Int) -> String {
         String(format: "%.1f MB", Double(bytes) / 1_048_576)
     }
@@ -78,6 +84,7 @@ extension ConversationManager {
         statusMessage = referenced ? "Downloading referenced audio..." : "Downloading audio file..."
         do {
             let data = try await telegramService.downloadDocument(fileId: fileId)
+            guard !interruptedReplay else { return }
             let fileName = "\(referenced ? "ref_" : "")\(UUID().uuidString.prefix(8)).\(ext)"
             let fileURL = documentsDirectory.appendingPathComponent(fileName)
             try PrivateStorage.writeAtomically(data, to: fileURL)
@@ -90,6 +97,7 @@ extension ConversationManager {
             }
             print("[ConversationManager] Buffered audio file: \(fileName) (\(displayName), \(data.count) bytes)")
         } catch {
+            guard !interruptedReplay else { return }
             await noteFailedAttachmentDownload(name: displayName, error: error, referenced: referenced)
         }
     }
@@ -127,6 +135,7 @@ extension ConversationManager {
     }
 
     func processUpdate(_ update: TelegramUpdate) async {
+        guard !interruptedReplay else { return }
         // Clear any previous error when starting to process a new message
         error = nil
 
@@ -199,6 +208,18 @@ extension ConversationManager {
         // as a delta, never by looking at buffers an earlier update filled.
         let bufferedBefore = telegramBufferedItemCount
 
+        // A replay can add context and referenced files before its own
+        // download suspends. Keep earlier updates' buffers intact on unwind.
+        var prior = Self.replayingTelegramUpdate
+            ? (pendingImages, pendingDocuments, pendingReferencedImages, pendingReferencedDocuments,
+               pendingForwardContext, pendingReplyContext, pendingAttachmentNotes) : nil
+        defer {
+            if let prior, interruptedReplay {
+                (pendingImages, pendingDocuments, pendingReferencedImages, pendingReferencedDocuments,
+                 pendingForwardContext, pendingReplyContext, pendingAttachmentNotes) = prior
+            }
+        }
+
         // Extract forward context if this is a forwarded message (accumulate with pending)
         if telegramMessage.isForwarded {
             var forwardSource = "unknown"
@@ -270,6 +291,7 @@ extension ConversationManager {
                 
                 do {
                     let imageData = try await telegramService.downloadPhoto(fileId: largestPhoto.fileId)
+                    guard !interruptedReplay else { return }
                     let fileName = "ref_\(UUID().uuidString.prefix(8)).jpg"
                     let fileURL = imagesDirectory.appendingPathComponent(fileName)
                     try PrivateStorage.writeAtomically(imageData, to: fileURL)
@@ -277,6 +299,7 @@ extension ConversationManager {
                     pendingReferencedImages.append((fileName: fileName, fileSize: imageData.count))
                     print("[ConversationManager] Buffered referenced image: \(fileName) (\(imageData.count) bytes)")
                 } catch {
+                    guard !interruptedReplay else { return }
                     await noteFailedAttachmentDownload(name: "referenced photo", error: error, referenced: true)
                 }
             }
@@ -291,6 +314,7 @@ extension ConversationManager {
 
                     do {
                         let documentData = try await telegramService.downloadDocument(fileId: document.fileId)
+                        guard !interruptedReplay else { return }
                         let ext = URL(fileURLWithPath: originalName).pathExtension
                         let fileName = "ref_\(UUID().uuidString.prefix(8)).\(ext.isEmpty ? "bin" : ext)"
                         let fileURL = documentsDirectory.appendingPathComponent(fileName)
@@ -299,6 +323,7 @@ extension ConversationManager {
                         pendingReferencedDocuments.append((fileName: fileName, fileSize: documentData.count))
                         print("[ConversationManager] Buffered referenced document: \(fileName) (\(originalName), \(documentData.count) bytes)")
                     } catch {
+                        guard !interruptedReplay else { return }
                         await noteFailedAttachmentDownload(name: originalName, error: error, referenced: true)
                     }
                 }
@@ -315,6 +340,7 @@ extension ConversationManager {
 
                     do {
                         let videoData = try await telegramService.downloadDocument(fileId: video.fileId)
+                        guard !interruptedReplay else { return }
                         let ext: String
                         if let mimeType = video.mimeType {
                             switch mimeType {
@@ -333,6 +359,7 @@ extension ConversationManager {
                         pendingReferencedDocuments.append((fileName: fileName, fileSize: videoData.count))
                         print("[ConversationManager] Buffered referenced video: \(fileName) (\(videoData.count) bytes)")
                     } catch {
+                        guard !interruptedReplay else { return }
                         await noteFailedAttachmentDownload(name: displayName, error: error, referenced: true)
                     }
                 }
@@ -350,6 +377,7 @@ extension ConversationManager {
             }
         }
         
+        guard !interruptedReplay else { return }
         // Determine what type of message this is and whether to trigger processing
         var triggerText: String? = nil
         
@@ -365,6 +393,7 @@ extension ConversationManager {
             
             do {
                 let imageData = try await telegramService.downloadPhoto(fileId: largestPhoto.fileId)
+                guard !interruptedReplay else { return }
                 
                 let fileName = "\(UUID().uuidString.prefix(8)).jpg"
                 let fileURL = imagesDirectory.appendingPathComponent(fileName)
@@ -377,6 +406,7 @@ extension ConversationManager {
                 pendingImages.append((fileName: fileName, fileSize: imageData.count))
                 print("[ConversationManager] Buffered image: \(fileName) (\(imageData.count) bytes)")
             } catch {
+                guard !interruptedReplay else { return }
                 await noteFailedAttachmentDownload(name: "photo", error: error, referenced: false)
                 self.error = "Failed to download image: \(error.localizedDescription)"
                 statusMessage = "Image download failed"
@@ -400,8 +430,11 @@ extension ConversationManager {
             do {
                 let audioURL = try await telegramService.downloadVoiceFile(fileId: voice.fileId)
                 defer { try? FileManager.default.removeItem(at: audioURL) }
+                guard !interruptedReplay else { return }
 
-                switch await transcribeInboundVoice(at: audioURL, provider: transcriptionProvider) {
+                let result = await transcribeInboundVoice(at: audioURL, provider: transcriptionProvider)
+                guard !interruptedReplay else { return }
+                switch result {
                 case .transcribed(let transcription):
                     triggerText = transcription
                     print("[ConversationManager] Transcribed voice: \(transcription)")
@@ -410,6 +443,7 @@ extension ConversationManager {
                     return
                 }
             } catch {
+                guard !interruptedReplay else { return }
                 self.error = "Failed to download voice file: \(error.localizedDescription)"
                 statusMessage = "Voice download failed"
                 try? await sendText("⚠️ I couldn't download your voice message from Telegram (\(error.localizedDescription)). Please try again or send it as text.")
@@ -430,6 +464,7 @@ extension ConversationManager {
 
                 do {
                     let documentData = try await telegramService.downloadDocument(fileId: document.fileId)
+                    guard !interruptedReplay else { return }
 
                     let ext = URL(fileURLWithPath: originalName).pathExtension
                     let fileName = "\(UUID().uuidString.prefix(8)).\(ext.isEmpty ? "bin" : ext)"
@@ -439,6 +474,7 @@ extension ConversationManager {
                     pendingDocuments.append((fileName: fileName, fileSize: documentData.count))
                     print("[ConversationManager] Buffered document: \(fileName) (\(originalName), \(documentData.count) bytes)")
                 } catch {
+                    guard !interruptedReplay else { return }
                     await noteFailedAttachmentDownload(name: originalName, error: error, referenced: false)
                     self.error = "Failed to download document: \(error.localizedDescription)"
                     statusMessage = "Document download failed"
@@ -492,6 +528,7 @@ extension ConversationManager {
 
                 do {
                     let videoData = try await telegramService.downloadDocument(fileId: video.fileId)
+                    guard !interruptedReplay else { return }
 
                     // Use original filename if available, otherwise generate one with proper extension
                     let ext: String
@@ -514,6 +551,7 @@ extension ConversationManager {
                     pendingDocuments.append((fileName: fileName, fileSize: videoData.count))
                     print("[ConversationManager] Buffered video: \(fileName) (\(videoData.count) bytes, \(video.duration)s, \(video.width)x\(video.height))")
                 } catch {
+                    guard !interruptedReplay else { return }
                     await noteFailedAttachmentDownload(name: displayName, error: error, referenced: false)
                     self.error = "Failed to download video: \(error.localizedDescription)"
                     statusMessage = "Video download failed"
@@ -526,6 +564,9 @@ extension ConversationManager {
             }
         }
         
+        // Helpers may have suspended. Stop before replying, consuming any
+        // pending data or handing a caption to the durable inbound core.
+        guard !interruptedReplay else { return }
         // If no trigger text, just show status and return (media is buffered)
         guard let promptText = triggerText else {
             // Safety net (plan v2 §3.3 step 5): THIS update produced nothing
@@ -568,6 +609,8 @@ extension ConversationManager {
             origin: telegramAddress
         )
         
+        // From here the item owns the buffers, even if delivery later suspends.
+        prior = nil
         // Clear all buffers
         pendingImages.removeAll()
         pendingDocuments.removeAll()

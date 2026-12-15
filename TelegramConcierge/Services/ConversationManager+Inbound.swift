@@ -435,7 +435,9 @@ extension ConversationManager {
                                 if work { upgradeIngress += 1 }
                                 if replay != nil && adaCLIVersion.hasSuffix("-dev") { replayForTesting?(update) }
                                 await Self.$telegramWipeOwner.withValue(ObjectIdentifier(self)) {
-                                    await processPolledUpdate(update)
+                                    await Self.$replayingTelegramUpdate.withValue(replay != nil) {
+                                        await processPolledUpdate(update)
+                                    }
                                 }
                                 if work { upgradeIngress -= 1 }
                                 // A restart can cancel an unfinished download.

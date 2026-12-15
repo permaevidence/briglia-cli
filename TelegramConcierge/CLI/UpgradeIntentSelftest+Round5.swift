@@ -298,6 +298,10 @@ extension UpgradeIntentSelftest {
         case "wipe-own": batch = [message(1, ["text": "/deleteuserdata CONFIRM"]), text, tail]
         case "wipe-fresh": batch = [message(1, ["text": "/deleteuserdata CONFIRM"]), text, tail]
         case "restart-telegram": batch = [message(1, ["text": "/restart"]), text, tail]
+        case "restart-caption":
+            batch = [message(1, ["caption": "read the retained document",
+                                 "document": ["file_id": "doc", "file_unique_id": "doc",
+                                              "file_name": "old-owner.txt"]]), text, tail]
         case "wipe-retain": batch = [message(1, ["text": "old-owner-text"]), message(2, ["text": "/stop"]), tail]
         default:
             batch = [message(1, ["document": ["file_id": "doc", "file_unique_id": "doc",
@@ -313,6 +317,7 @@ extension UpgradeIntentSelftest {
         var sent: [(old: Bool, chat: Int, text: String)] = []
         var served = false
         var downloaded = false
+        var cancelledDownload = false
         var offsets: [Int] = []
         init(_ point: String, gate: LifeGate) throws {
             self.point = point
@@ -325,7 +330,7 @@ extension UpgradeIntentSelftest {
             var bytes = Data(#"{"ok":true,"result":true}"#.utf8)
             switch url.lastPathComponent {
             case "getUpdates":
-                if point == "wipe-fresh" || point == "restart-replay" {
+                if point == "wipe-fresh" || point == "restart-replay" || point == "restart-caption" {
                     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
                     guard let raw = query?.first(where: { $0.name == "offset" })?.value,
                           let offset = Int(raw) else { throw ExitCode(1) }
@@ -339,6 +344,11 @@ extension UpgradeIntentSelftest {
             case "old-owner.txt":
                 await gate.wait()
                 if point == "restart-replay" { try Task.checkCancellation() }
+                if point == "restart-caption", Task.isCancelled {
+                    // A transport need not surface Swift's CancellationError.
+                    cancelledDownload = true
+                    throw URLError(.networkConnectionLost)
+                }
                 downloaded = true
                 bytes = Data("old-owner-bytes".utf8)
             case "sendMessage":
@@ -418,6 +428,76 @@ extension UpgradeIntentSelftest {
             guard replayed == [1, 2, 3], await service.retainedHead() == nil, await wire.downloaded,
                   messages.count == 1, messages[0].documentFileNames.count == 1, let name = messages[0].documentFileName,
                   try Data(contentsOf: m.documentsDirectory.appendingPathComponent(name)) == Data("old-owner-bytes".utf8)
+            else { throw ExitCode(1) }
+            return
+        }
+        if point == "restart-caption" {
+            let caption = "read the retained document"
+            let earlier = ["previously buffered attachment note"]
+            if killing {
+                m.pauseAdmission()
+                let batch = try await service.getUpdates()
+                try await m.retainDuringUpgrade(batch)
+                guard try await service.getUpdates().isEmpty, await wire.offsets == [1, 4],
+                      await service.retainedHead()?.updateId == 1, await service.confirmedCursor().lastUpdateId == 3
+                else { throw ExitCode(1) }
+                m.resumeAdmission()
+                m.pendingAttachmentNotes = earlier
+                await m.startPolling()
+                guard await transportEventually(3, { gate.hasEntered }), replayed == [1],
+                      let poller = m.pollingTask, !poller.isCancelled, m.pendingDocuments.isEmpty,
+                      m.pendingAttachmentNotes == earlier, m.persistPendingInboundBuffers() else { throw ExitCode(1) }
+                let buffers = try Data(contentsOf: m.pendingAttachmentsFileURL)
+                var drained = false
+                ConversationManager.phoneBeforeExecDrainForTesting = {
+                    guard poller.isCancelled, await service.retainedHead()?.updateId == 1 else { Foundation.exit(1) }
+                    gate.release()
+                    // Let the entire cancelled task finish, including any
+                    // erroneous acceptance of a failure-prefixed caption.
+                    await poller.value
+                    guard await wire.cancelledDownload, !(await wire.downloaded), m.telegramIngress == 0,
+                          replayed == [1], await service.retainedHead()?.message?.caption == caption,
+                          await service.confirmedCursor().lastUpdateId == 3,
+                          m.messages.isEmpty, m.pendingMidTurnMessages.isEmpty,
+                          ConversationManager.storedMessageIds(at: m.conversationFileURL)?.isEmpty == true,
+                          ConversationManager.storedMessageIds(at: m.pendingMidTurnFileURL)?.isEmpty == true,
+                          ConversationManager.setupRepliesForTesting == 0, m.activeProcessingTask == nil,
+                          m.error == nil, !(await wire.sent).contains(where: { $0.text.contains("old-owner.txt") }),
+                          m.pendingDocuments.isEmpty, m.pendingAttachmentNotes == earlier,
+                          (try? Data(contentsOf: m.pendingAttachmentsFileURL)) == buffers else { Foundation.exit(1) }
+                    drained = true
+                }
+                UpgradeService.restartInterceptForTesting = {
+                    guard drained else { Foundation.exit(1) }
+                    UpgradeJournal.killPoint(point)
+                }
+                await TerminalSession(sweepLeftoversAtEntry: false).inputForTesting("/restart", on: m)
+                throw ExitCode(1)
+            }
+            guard UpgradeService.consumeRestartMarker()?.kind == .restart,
+                  let head = await service.retainedHead(), head.updateId == 1, head.message?.caption == caption,
+                  head.message?.document?.fileId == "doc", await service.confirmedCursor().lastUpdateId == 3,
+                  m.messages.isEmpty, try JSONDecoder().decode([Message].self, from: Data(contentsOf: m.conversationFileURL)).isEmpty
+            else { throw ExitCode(1) }
+            gate.release()
+            await m.startPolling()
+            guard await transportEventually(8, { await wire.offsets.first == 4 }) else { throw ExitCode(1) }
+            m.stopPolling()
+            let history = try JSONDecoder().decode([Message].self, from: Data(contentsOf: m.conversationFileURL))
+            let users = history.filter { $0.role == .user }
+            let bytes = Data("old-owner-bytes".utf8)
+            let persisted = TelegramBotService()
+            await persisted.configure(token: Self.oldBot)
+            guard replayed == [1, 2, 3], await service.retainedHead() == nil,
+                  await service.confirmedCursor().lastUpdateId == 3, await wire.downloaded,
+                  await persisted.retainedHead() == nil, await persisted.confirmedCursor().lastUpdateId == 3,
+                  m.setupDeferredInbound?.attachmentNotes == earlier, m.pendingDocuments.isEmpty,
+                  m.pendingMidTurnMessages.isEmpty, ConversationManager.storedMessageIds(at: m.pendingMidTurnFileURL)?.isEmpty == true,
+                  ConversationManager.setupRepliesForTesting == 2, m.messages.filter({ $0.role == .user }) == users,
+                  users.map(\.content) == [caption, "old-owner-text"], users[1].mediaFileCount == 0,
+                  users[0].mediaFileCount == 1, users[0].documentFileSizes == [bytes.count],
+                  let name = users[0].documentFileName,
+                  try Data(contentsOf: m.documentsDirectory.appendingPathComponent(name)) == bytes
             else { throw ExitCode(1) }
             return
         }
