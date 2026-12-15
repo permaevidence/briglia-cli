@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the GPT-6.2 Sol / GPT-6.2 Astra tables (0.2.71).
+"""Deliberate breaks for the GPT-6.2 tables and the 0.2.83 OpenRouter picker.
 
 Same method as gpt_profile_break_test.py: copy the tree to a scratch
 directory, build once (positive controls: every selftest a break is judged
@@ -35,9 +35,39 @@ PIN = ["__or-pin-selftest"]
 GP = ["__gpt-profile-selftest", "--fixtures", str(FIXTURES), "--only", "M,R,G"]
 SIWC = ["__siwc-selftest", "--only", "gpt-patch"]
 MENU = ["__menu-selftest"]
-CONTROLS = [PROVIDER, TELEGRAM, PIN, GP, SIWC, MENU]
+QUICKSETUP = ["__quicksetup-selftest"]
+CONTROLS = [PROVIDER, TELEGRAM, PIN, GP, SIWC, MENU, QUICKSETUP]
 
 EFFORT_ROW = '        if ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].contains(where: {\n            model == $0 || model.hasPrefix($0 + "-20")\n        }) {\n            return ["low", "medium", "high", "xhigh", "max"]'
+
+PRESETS = S + "OpenRouterPresets.swift"
+PIN_RULES = S + "OpenRouterProviderPin.swift"
+CREDENTIALS = "TelegramConcierge/Utilities/CredentialCatalog.swift"
+WORKFLOW = CLI + "Menu/MenuWorkflow.swift"
+RECOVERY = CLI + "Menu/OpenRouterKeyRecovery.swift"
+SETTINGS = CLI + "QuickSetup/BrowserSettingsWorkflow.swift"
+
+UNWRAP = r'''        var value = input[...]
+        while let first = value.first, !value.dropFirst().isEmpty {
+            if (first == "<" && value.last == ">") || ("'\"`".contains(first) && value.last == first) {
+                value = value.dropFirst().dropLast()
+            } else if let assignment = value.range(of: #"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) {
+                value = value[assignment.upperBound...]
+            } else {
+                break
+            }
+        }'''
+MODEL_GUARD = '''        guard !CredentialCatalog.unsafeModelInput(model, store: env.modelInputStore(), apiKey: savedKey) else {
+            return (false, modelKeyWarning)
+        }
+'''
+MODEL_PROBE_RESULT = '''        guard probe["ok"] as? Bool == true else {
+            let reason = Self.probeReason(probe)'''
+VERIFY_ECHO = '''                guard operations.set(hidden), let actual = operations.get(), actual.c_lflag & tcflag_t(ECHO) == 0 else {
+                    _ = restoreLocked(write: write)
+                    throw Unavailable()
+                }
+                write(prompt)'''
 
 # (id label, failing check prefix, [(file, old, new), ...], selftest args)
 BREAKS = [
@@ -169,6 +199,108 @@ BREAKS = [
         '        "deepseek/deepseek-v4.1-flash", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "z-ai/glm-5.3-flash", "openai/gpt-6.2-sol",')], PIN),
     ("B44 the Telegram picker drops a preset row", "W62 the OpenRouter menu: two preset buttons, saved Sol and Other in order", [(S + "ConversationManager+ModelCommands.swift",
         '        OpenRouterPresets.choices(saved: OpenRouterPinMap.effectiveORModel(store)).map { preset in', '        OpenRouterPresets.choices(saved: OpenRouterPinMap.effectiveORModel(store)).dropLast().map { preset in')], PIN),
+
+    # 0.2.83 Part B. Keep retired IDs valid and unique even in the broken table.
+    ("P83-1 the undated Flash loses its historical callback key",
+     "Z the two older DeepSeek snapshots keep their keys and Together host", [(PRESETS,
+        'Preset(key: "default", id: "deepseek/deepseek-v4.1-flash",',
+        'Preset(key: "flash", id: "deepseek/deepseek-v4.1-flash",')], PIN),
+    ("P83-2 the picker order is reversed",
+     "or-picker: only 1214 and 1017 in order, with their own hosts", [(PRESETS,
+        '    static let picker: [Preset] = [dsflash1214, dsflash1017]',
+        '    static let picker: [Preset] = [dsflash1017, dsflash1214]')], MENU),
+    ("P83-3 choices drops the saved retired preset",
+     "or-picker: only the saved retired choice is appended with its host", [(PRESETS,
+        '        return picker + [preset]', '        return picker')], MENU),
+    ("P83-4 only the two picker entries count as catalog models",
+     "P83 Enter keeps anthropic/claude-haiku-5.5 directly and Other still recognizes it when typed", [(PRESETS,
+        'static func isCatalogModel(_ id: String) -> Bool { preset(forModel: id) != nil }',
+        'static func isCatalogModel(_ id: String) -> Bool { picker.contains { $0.id == id } }')], PIN),
+    ("P83-5 setup still defaults to 1017",
+     "W62 the setup default is still the first preset in the picker, followed by 1017", [(S + "ProviderProfiles.swift",
+        '    static let openRouterSetupDefaultModel = "deepseek/deepseek-v4.1-flash-1214"',
+        '    static let openRouterSetupDefaultModel = "deepseek/deepseek-v4.1-flash-1017"')], PIN),
+    ("P83-6 the setup host ignores the first picker entry",
+     "P83 setup uses the first picker entry and its host", [(PIN_RULES,
+        '''    static let setupDefaultHost = OpenRouterPresets.picker.first!.autoHost!
+    static let setupDefaultHostName = OpenRouterPresets.picker.first!.autoHostName!''',
+        '''    static let setupDefaultHost = "together"
+    static let setupDefaultHostName = "Together"''')], PIN),
+    ("P83-7 skip the first automatic Cloudflare pin for 1214",
+     "P83 a first pick pins Cloudflare when listed", [(PIN_RULES,
+        '        guard flags.presetHostPin else { return .unchanged }  // row 10',
+        '        guard flags.presetHostPin, preset.key != "dsflash1214" else { return .unchanged }  // row 10')], PIN),
+    ("P83-8 migration pins an already saved 1214",
+     "P83 upgrading with a previously custom 1214 creates no pending pin", [(S + "OpenRouterPinMap.swift",
+        '        try OpenRouterPinMap.store(map, into: &store)  // m4',
+        '''        if let model, model == "deepseek/deepseek-v4.1-flash-1214" {
+            map.models[model] = Entry(hosts: ["cloudflare"], by: .preset, at: timestamp(now))
+        }
+        try OpenRouterPinMap.store(map, into: &store)  // m4''')], PIN),
+
+    # B4 needs both halves: the terminal sends the default and the receiver
+    # lets that explicit request override a saved model. Either alone is masked.
+    ("P83-9 resuming quick setup replaces the saved model with the setup default",
+     "qs J: resuming with an environment key keeps anthropic/claude-haiku-5.5", [
+        (CLI + "QuickSetup/QuickSetupTerminal.swift",
+         '            let r = await act(["action": "provider_key", "profile": "openrouter", "key": key])',
+         '            let r = await act(["action": "provider_key", "profile": "openrouter", "key": key, "model": MenuWorkflow.openRouterDefaultModel])'),
+        (WORKFLOW, '        if let saved = savedOR {\n            model = saved',
+                   '        if let saved = savedOR, requested.isEmpty {\n            model = saved')], QUICKSETUP),
+    # The angle-bracket fixture needs unwrapping even with the separate
+    # rejection of quotes, whitespace and assignment syntax still in place.
+    ("P83-10 compare only the wrapped input against credentials",
+     "settings: verify refuses credentials before probes or echo (en)", [(CREDENTIALS,
+        UNWRAP, '        let value = input[...]')], QUICKSETUP),
+    ("P83-11 ignore keys stored on named servers",
+     "P83 wizard inactive server key under Other never echoes or stores a key as ordinary text and re-asks for each bad ID", [(CREDENTIALS,
+        '        if ProviderServers.decode(store)?.contains(where: { $0.apiKey == value }) == true { return true }\n', '')], PIN),
+    ("P83-12 the browser probes the submitted model before checking for credentials",
+     "or-picker: credentials stop before any probe or echo (en)", [
+        (WORKFLOW, MODEL_GUARD, ''),
+        (WORKFLOW, MODEL_PROBE_RESULT, MODEL_GUARD + MODEL_PROBE_RESULT)], MENU),
+    ("P83-13 R6 print the hidden prompt before verifying echo is off",
+     "P83 hidden input stillEchoing verifies before prompting and restores before returning", [(CLI + "WizardIO.swift",
+        VERIFY_ECHO, '''                guard operations.set(hidden) else {
+                    _ = restoreLocked(write: write)
+                    throw Unavailable()
+                }
+                write(prompt)
+                guard let actual = operations.get(), actual.c_lflag & tcflag_t(ECHO) == 0 else {
+                    _ = restoreLocked(write: write)
+                    throw Unavailable()
+                }''')], PIN),
+
+    # The fixture labels include all scripted statuses, even unused replies.
+    ("P83-14 classify HTTP 403 as a rejected key",
+     "or-picker recovery vendor/previous [403, 200] uses the same key in exact probe order", [(RECOVERY,
+        '        case 401: return .keyRejected', '        case 401, 403: return .keyRejected')], MENU),
+    ("P83-15 keep probing after HTTP 429",
+     "or-picker recovery vendor/previous [429] uses the same key in exact probe order", [(RECOVERY,
+        '        case 402, 408, 429, 500...599: return .temporary',
+        '        case 402, 408, 500...599: return .temporary')], MENU),
+    ("P83-16 probe the saved picker model a second time",
+     "or-picker recovery deepseek/deepseek-v4.1-flash-1214 [400, 200, 422] uses the same key in exact probe order", [(RECOVERY,
+        '        var tried: Set<String> = [model]', '        var tried: Set<String> = []')], MENU),
+    # Raising the cap alone cannot exercise a third fallback with a two-row picker.
+    ("P83-17 probe a third fallback from the retired presets",
+     "or-picker recovery vendor/previous [404, 404, 404] uses the same key in exact probe order", [(RECOVERY,
+        '''        for preset in OpenRouterPresets.picker {
+            guard result.decision == .tryCatalog, tried.count < 3 else { break }''',
+        '''        for preset in OpenRouterPresets.known {
+            guard result.decision == .tryCatalog, tried.count < 4 else { break }''')], MENU),
+    ("P83-18 overwrite the original model with 1214 after fallback success",
+     "or-picker recovery vendor/previous [404, 200] saves only the original choice with the picker", [(WORKFLOW,
+        '        let result = try await saveProvider(lane, apiKey: key, model: model, baseURL: nil,',
+        '        let result = try await saveProvider(lane, apiKey: key, model: unavailable ? Self.openRouterDefaultModel : model, baseURL: nil,')], MENU),
+    ("P83-19 let error wording override the HTTP status",
+     "or-picker R12 HTTP 404 auth wording → try_catalog at length 50", [(RECOVERY,
+        '            decision = OpenRouterKeyRecovery.decision(ok: reply["ok"] as? Bool == true, status: status)',
+        '            decision = detail.contains("Invalid API key") ? .keyRejected : OpenRouterKeyRecovery.decision(ok: reply["ok"] as? Bool == true, status: status)')], MENU),
+    ("P83-20 the older settings form always shows the setup default",
+     "settings: a missing OpenRouter key leaves the saved model in the form", [(SETTINGS,
+        '                model = OpenRouterPinMap.effectiveORModel(env.loadStore()) ?? ProviderProfiles.openRouterSetupDefaultModel',
+        '                model = ProviderProfiles.openRouterSetupDefaultModel')], QUICKSETUP),
 ]
 
 
