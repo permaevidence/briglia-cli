@@ -6,15 +6,15 @@ extension UpgradeIntentSelftest {
             .deletingLastPathComponent().deletingLastPathComponent()
         let data = try Data(contentsOf: root.appendingPathComponent("scripts/fixtures/c2-receiver-contract/c2_receiver_contract.json"))
         let digest = ReleaseSecurity.digest(data)
-        guard digest == "46430d269ab4e34bf7827428b3fbaa9cdef7c1b6e7752d639ddc5295cc837ab9" else {
+        guard digest == "b021170833292c1a1de072d32e76c825c11e7e296b43940e2aeb048961d5e294" else {
             return log.check("C2 receiver contract SHA-256", false, digest)
         }
         guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return log.check("C2 receiver contract table", false)
         }
-        log.check("C2 receiver contract has 14 accepted and 56 refused rows",
-                  rows.count == 70 && rows.filter { $0["result"] as? String == "ok" }.count == 14
-                    && rows.filter { ($0["result"] as? String)?.hasPrefix("refused: ") == true }.count == 56)
+        log.check("C2 receiver contract has 42 accepted and 82 refused rows",
+                  rows.count == 124 && rows.filter { $0["result"] as? String == "ok" }.count == 42
+                    && rows.filter { ($0["result"] as? String)?.hasPrefix("refused: ") == true }.count == 82)
 
         let manager = ConversationManager()
         manager.upgradeClock = { Self.instant }
@@ -22,11 +22,10 @@ extension UpgradeIntentSelftest {
         for (index, row) in rows.enumerated() {
             let label = "C2 receiver \(index + 1) " + (row["name"] as? String ?? "unnamed")
             do {
-                guard let start = row["start"] as? [String: Any], let request = row["request"] as? [String: Any],
-                      let expected = row["result"] as? String, let managed = row["managed"] as? Bool else {
+                guard let expected = row["result"] as? String, let managed = row["managed"] as? Bool else {
                     throw ContractError.malformed
                 }
-                let actual = try receiveContractRow(start, request, manager: manager)
+                let actual = try receiveContractRow(row, manager: manager)
                 log.check(label, actual.result == expected && actual.managed == managed,
                           "expected \(expected), managed=\(managed), got \(actual.result), managed=\(actual.managed)")
             } catch {
@@ -35,17 +34,23 @@ extension UpgradeIntentSelftest {
         }
     }
 
-    private enum ContractError: Error { case malformed, startState, admission, status }
+    private enum ContractError: Error {
+        case malformed, startState, admission, status
+        case grammar(String, String), after(String), change(String)
+    }
 
-    @MainActor private func receiveContractRow(_ start: [String: Any], _ request: [String: Any],
+    @MainActor private func receiveContractRow(_ row: [String: Any],
                                               manager: ConversationManager) throws -> (result: String, managed: Bool) {
-        guard let generation = start["generation"] as? Int, let managed = start["managed"] as? Bool,
+        guard let start = row["start"] as? [String: Any], let request = row["request"] as? [String: Any],
+              let generation = start["generation"] as? Int, let managed = start["managed"] as? Bool,
               start["token"] as? String == "$token", let type = request["type"] as? String else {
             throw ContractError.malformed
         }
         let offerID = start["offer_id"] as? String
         let known = start["intent"] as? Bool == true
         let replay = start["replay"] as? Bool == true
+        let state = start["state"] as? String ?? (managed ? "claimed" : "wanted")
+        let seedAfterReport = start["seedAfterReport"] as? Bool == true
         let now = Self.instant
         let parent = HostPeer.Parent(pid: 7, seconds: 12345, micros: 123)
         var host = HostContractLab.hostedState()
@@ -66,9 +71,11 @@ extension UpgradeIntentSelftest {
             try files.write(check, "check.json")
         }
 
+        func offer(_ id: String) -> HostReport.Offer {
+            .init(offer_id: id, version: "2", sequence: 2, host_api: 1)
+        }
         func report(_ id: String?, updater: String = "ok", steps: [HostReport.Receipt] = []) throws {
-            let offer = id.map { HostReport.Offer(offer_id: $0, version: "2", sequence: 2, host_api: 1) }
-            let app = HostReport.App(version: "1", sequence: 1, offer: offer, checked_at: 10, check: "ok")
+            let app = HostReport.App(version: "1", sequence: 1, offer: id.map(offer), checked_at: 10, check: "ok")
             try store.accept(.init(generation: generation, launch: .current, updater: updater, host_api_max: 1,
                                    app: app, steps: steps, notices_acked: []), now: now)
         }
@@ -78,20 +85,35 @@ extension UpgradeIntentSelftest {
             try report(prior)
             previous = status().host["token"] as? String
         }
-        // Even after the host leaves, an existing intent retains its original offer.
-        let originalOffer = known ? (offerID ?? "A") : offerID
-        if managed || known || replay { try report(originalOffer) }
+        // Existing intents keep their original offer when the host leaves or reports a replacement.
+        let originalOffer = known && (seedAfterReport || offerID == nil) ? "A" : offerID
+        if managed || known || replay { try report(seedAfterReport ? offerID : originalOffer) }
         guard let id = status().host["upgrade_token"] as? String else { throw ContractError.status }
-        if known || replay {
+        if seedAfterReport {
+            // Seed after B so report processing cannot supersede A before the authorization under test.
+            guard known, let originalOffer, originalOffer != offerID,
+                  request["offer_id"] as? String == originalOffer else { throw ContractError.startState }
+            var intent = UpgradeIntent(id: id, generation: generation, now: now,
+                                       selection: UpgradeSelection(offerID: originalOffer), authority: .app)
+            intent.offer = offer(originalOffer)
+            intent.lastHostAt = now
+            try store.withFiles { try $0.save(intent) }
+        } else if known || replay {
             guard let saved = try store.admit(now: now, generation: generation, id: id, authority: .app,
                                               token: nil, offerID: originalOffer, bindCurrent: false),
                   saved.intent.id == id, !known || saved.intent.appReady else { throw ContractError.admission }
-            if !managed {
-                try report(nil, updater: "unavailable")
-            } else if known {
-                try report(offerID, steps: [.init(id: id, step_gen: 1, state: "claimed", txn: nil,
-                                                 outcome: nil, claim: "claim")])
+            if known, state != "wanted", let originalOffer {
+                try report(originalOffer, steps: [.init(id: id, step_gen: 1, state: "claimed", txn: nil,
+                                                       outcome: nil, claim: "claim")])
+                if state == "authorized" {
+                    let auth = UpgradeIntent.Authorization(id: id, step_gen: 1, offer_id: originalOffer,
+                                                           claim: "claim", txn: "txn", generation: generation)
+                    if let refusal = try store.authorize(auth, now: now) { throw refusal }
+                } else if state == "cancelled" {
+                    _ = try store.cancel(now: now, generation: generation, id: id)
+                }
             }
+            if !managed { try report(nil, updater: "unavailable") }
         }
         let before = status()
         let displayed = before.host
@@ -100,8 +122,11 @@ extension UpgradeIntentSelftest {
               displayed["managed"] as? Bool == managed, before.management.offer?.offer_id == offerID,
               let token = displayed["token"] as? String, previous != token else { throw ContractError.startState }
         if known {
-            guard let intent = snapshot.find(id), intent.appReady, intent.app?.stepGen == 1,
-                  intent.claim == (managed ? "claim" : nil) else { throw ContractError.startState }
+            guard let intent = snapshot.find(id), let app = intent.app, intent.offer?.offer_id == originalOffer,
+                  app.state.rawValue == state, app.stepGen == 1, intent.appReady == (state != "cancelled"),
+                  app.outcome == (state == "cancelled" ? "cancelled_user" : nil),
+                  intent.claim == (state == "wanted" ? nil : "claim"),
+                  intent.transactionID == (state == "authorized" ? "txn" : nil) else { throw ContractError.startState }
         }
 
         // Add the transport ref omitted by the table. Preserve missing fields, explicit nulls and JSON booleans.
@@ -112,6 +137,10 @@ extension UpgradeIntentSelftest {
             wire["launch"] = launch
         }
         if let name = wire["id"] as? String, name == "$id" || (known && name == "intent") { wire["id"] = id }
+        if known, var steps = wire["steps"] as? [[String: Any]] {
+            for i in steps.indices where steps[i]["id"] as? String == "intent" { steps[i]["id"] = id }
+            wire["steps"] = steps
+        }
         if wire["token"] as? String == "$token" { wire["token"] = token }
         if wire["token"] as? String == "$previous" {
             guard let previous else { throw ContractError.status }
@@ -119,10 +148,105 @@ extension UpgradeIntentSelftest {
         }
         let reply = manager.updateRequestForTesting(type, wire, store: store)
         let after = status()
-        guard after.snapshot?.epoch.generation == generation, let resulting = after.host["managed"] as? Bool else {
+        guard let saved = after.snapshot, saved.epoch.generation == generation,
+              let resulting = after.host["managed"] as? Bool else {
             throw ContractError.status
         }
+        if let grammar = row["grammar"] { try checkContractGrammar(grammar, id: id) }
+        if row["after"] != nil || row["change"] != nil {
+            guard let prior = snapshot.find(id), let record = saved.find(id) else { throw ContractError.status }
+            try checkContractTransition(row, request: wire, before: prior, after: record)
+            if type == "upgrade_cancel", reply["ok"] as? Bool == true {
+                guard let intent = reply["intent"] as? [String: Any], intent["id"] as? String == id,
+                      let steps = intent["steps"] as? [[String: Any]],
+                      let app = steps.first(where: { $0["kind"] as? String == "app" }),
+                      app["state"] as? String == record.app?.state.rawValue else {
+                    throw ContractError.after("cancellation reply disagrees with stored intent")
+                }
+            }
+        }
         return (contractResult(reply, type: type, id: id), resulting)
+    }
+
+    // Compare the table's grammar to the validators used by the receiver.
+    // Keep the date valid for each check so it cannot mask a vocabulary mismatch.
+    private func checkContractGrammar(_ value: Any, id: String) throws {
+        guard let grammar = value as? [String: Any], let updaters = grammar["updaters"] as? [String],
+              let checks = grammar["checks"] as? [String] else { throw ContractError.malformed }
+        func valid(_ updater: String, _ check: String) -> Bool {
+            let app = HostReport.App(version: "1", sequence: 1, offer: nil,
+                                     checked_at: check == "none" ? nil : 10, check: check)
+            return HostReport(generation: 4, launch: .current, updater: updater, host_api_max: 1,
+                              app: app, steps: [], notices_acked: []).valid
+        }
+        for word in updaters + checks + ["", "unknown", "busy", "OK"] {
+            guard valid(word, "ok") == updaters.contains(word) else { throw ContractError.grammar("updaters", word) }
+            guard valid("ok", word) == checks.contains(word) else { throw ContractError.grammar("checks", word) }
+        }
+
+        func compare(_ key: String, _ samples: [String], _ accepts: (String) -> Bool) throws {
+            guard let pattern = grammar[key] as? String else { throw ContractError.malformed }
+            let regex = try NSRegularExpression(pattern: pattern)
+            for sample in samples {
+                let full = NSRange(sample.startIndex..<sample.endIndex, in: sample)
+                let matches = regex.firstMatch(in: sample, range: full)?.range == full
+                guard matches == accepts(sample) else { throw ContractError.grammar(key, sample) }
+            }
+        }
+        let version = "1" + String(repeating: "a", count: 31)
+        let identifier = String(repeating: "~", count: 256)
+        let part = String(repeating: "a", count: 24)
+        try compare("version", ["", "1", "2.0+Az-dev", "x", "1_2", version, version + "0"], HostReport.version)
+        try compare("identifier", ["", "!", "bad id", "é", "a\n", identifier, identifier + "!"], HostReport.identifier)
+        try compare("failureCode", ["", "a_0", "download:offline", "BAD-CODE", ":a", "a:", "a:b:c", "a\n",
+                                    part + ":" + part, part + "a", "a:" + part + "a"], HostReport.Receipt.failureCode)
+        let hex = String(repeating: "f", count: 31)
+        try compare("admissionID", [id, hex, hex + "0", hex + "A", hex + "g", hex + "00", "unissued"]) {
+            UpgradeGeneration.hex($0)
+        }
+    }
+
+    private func checkContractTransition(_ row: [String: Any], request: [String: Any],
+                                         before: UpgradeIntent, after: UpgradeIntent) throws {
+        guard let prior = before.app, let app = after.app, before.id == after.id,
+              let expected = row["after"] as? [String: Any] else { throw ContractError.malformed }
+        // Read the stored outcome, including private failure codes hidden by the public projection.
+        let actual: [String: Any] = [
+            "state": app.state.rawValue, "step_gen": app.stepGen,
+            "outcome": app.outcome.map { $0 as Any } ?? NSNull(),
+            "claim": after.claim.map { $0 as Any } ?? NSNull(),
+            "txn": after.transactionID.map { $0 as Any } ?? NSNull()
+        ]
+        guard NSDictionary(dictionary: actual).isEqual(to: expected) else {
+            throw ContractError.after("expected \(expected), got \(actual)")
+        }
+        guard let value = row["change"] else { return }
+        guard let change = value as? [String: Any] else { throw ContractError.malformed }
+        // Each change in the pinned table has either one receipt or a top-level command.
+        let source = (request["steps"] as? [[String: Any]])?.first ?? request
+        let receiptCode = source["outcome"] as? String ?? source["state"] as? String
+        for (key, value) in change {
+            let matches: Bool
+            switch key {
+            case "state":
+                matches = prior.state != app.state && app.state.rawValue == (value as? String)
+            case "outcome":
+                let code = value as? String == "$code" ? receiptCode : value as? String
+                matches = code != nil && app.outcome == code
+            case "aggregate":
+                matches = after.outcome == (value as? String) && after.aggregate == after.outcome
+            case "advance":
+                matches = value as? Bool == true && app.stepGen == prior.stepGen + 1
+                    && after.claim == nil && after.transactionID == nil && after.authorizationImage == nil
+            case "bindClaim":
+                matches = value as? Bool == true && after.claim != nil && after.claim == (source["claim"] as? String)
+            case "bindTxn":
+                matches = value as? Bool == true && after.transactionID != nil
+                    && after.transactionID == (source["txn"] as? String) && after.authorizationImage == .current
+            default: throw ContractError.malformed
+            }
+            if !matches { throw ContractError.change(key) }
+        }
     }
 
     private func contractResult(_ reply: [String: Any], type: String, id: String) -> String {
