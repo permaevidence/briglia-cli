@@ -81,7 +81,9 @@ extension UpgradeIntentSelftest {
                 legacy.adoptionID = nil
                 try store.withFiles { try $0.save(legacy) }
                 store = receiver()
+                if scenario == .legacyAuthorization { authorize("busy") }
                 report(replacement)
+                if scenario == .legacyAuthorization { authorize() }
                 let bound = try receiver().startup(now: time.now).find(id)
                 log.check("\(scenario) binds on first heartbeat after upgrade", bound?.adoptionID == replacement
                           && bound?.app == initial.app && bound?.claim == initial.claim && bound?.transactionID == initial.transactionID)
@@ -204,6 +206,31 @@ extension UpgradeIntentSelftest {
         stale["generation"] = record.generation + 1
         try reject(stale, "adoption before generation value")
         guard let first = (wire["steps"] as? [[String: Any]])?.first else { throw ExitCode(1) }
+        for ending in ["\n", "\r\n"] {
+            for offered in [false, true] {
+                var invalid = wire
+                guard var app = wire["app"] as? [String: Any], var offer = app["offer"] as? [String: Any] else {
+                    throw ExitCode(1)
+                }
+                if offered {
+                    offer["version"] = "2" + ending
+                    app["offer"] = offer
+                } else { app["version"] = "1" + ending }
+                invalid["app"] = app
+                try reject(invalid, "trailing \(ending.debugDescription) offered=\(offered)", code: "invalid_report")
+            }
+        }
+        for value in [-1, Int.min] {
+            var negative = wire
+            negative["generation"] = value
+            try reject(negative, "valid receipt with generation \(value)", code: "stale_generation")
+            var malformed = first
+            malformed["step_gen"] = 0
+            negative["steps"] = [first, malformed]
+            try reject(negative, "receipt grammar before \(value)", code: "invalid_report")
+            negative["generation"] = "-1"
+            try reject(negative, "mistyped generation before receipt grammar", code: "stale_generation")
+        }
         for outcome in [nil, NSNull()] as [Any?] {
             var bad = wire
             var second = first

@@ -19,67 +19,101 @@ extension ConversationManager {
         upgradeDeliveryAgain = false
         upgradeDelivery = Task { @MainActor [weak self] in
             guard let self else { return }
+            var retry = false
             do {
                 for record in view.records {
+                    var deferred = Set<UpgradeAuthority>()
                     for phone in record.ambientRestarts {
-                        try await self.deliverUpgrade(record, event: "restart", to: phone)
+                        if try await self.deliverUpgrade(record, event: "restart", to: phone) == false { retry = true }
                     }
                     let events = (record.cli?.state == .done ? ["restart"] : []) + (record.active ? [] : ["final"])
                     for event in events {
                         for grant in record.grants where grant.authority.receivesText {
-                            try await self.deliverUpgrade(record, event: event, to: grant.authority)
+                            // Keep restart before final for this destination,
+                            // without holding up any of its siblings.
+                            guard !deferred.contains(grant.authority) else { continue }
+                            if try await self.deliverUpgrade(record, event: event, to: grant.authority) == false {
+                                deferred.insert(grant.authority)
+                                retry = true
+                            }
                         }
                     }
                 }
-            } catch {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if self.ownsUpgradeWork && !Task.isCancelled {
-                    self.upgradeDelivery = nil
-                    self.resumeUpgradeIntent()
-                    return
-                }
-            }
+            } catch { retry = true }
+            // A single sleeping owner coalesces new scheduling requests.
+            // Resume from the store so a wipe or a completed sibling wins.
+            if retry { await self.waitForUpgrade(2) }
             self.upgradeDelivery = nil
-            if self.upgradeDeliveryAgain { self.resumeUpgradeIntent() }
+            if !Task.isCancelled && (retry || self.upgradeDeliveryAgain) { self.resumeUpgradeIntent() }
         }
     }
 
-    private func deliverUpgrade(_ expected: UpgradeIntent, event: String, to authority: UpgradeAuthority) async throws {
+    // False means a proven non-write with no durable disposition yet.
+    private func deliverUpgrade(_ expected: UpgradeIntent, event: String, to authority: UpgradeAuthority) async throws -> Bool {
         typealias Delivery = UpgradeIntent.Delivery
         func matches(_ item: Delivery) -> Bool { item.event == event && item.destination == authority }
-        if let prior = expected.deliveries?.first(where: matches), prior.state != .attempted { return }
-        guard ownsUpgradeWork, !Task.isCancelled, !HostQuit.shared.accepted else { return }
+        if let prior = expected.deliveries?.first(where: matches), prior.state != .attempted { return true }
+        guard ownsUpgradeWork, !Task.isCancelled, !HostQuit.shared.accepted else { return true }
         let store = UpgradeIntentStore.live
-        let admitted = try store.transaction(now: upgradeClock()) { files, view -> Bool in
-            guard var record = view.find(expected.id), record.generation == expected.generation, !record.active || (event == "restart" && record.cli?.state == .done) else { return false }
+        enum Admission { case retry, skip, send }
+        let admitted = try store.transaction(now: upgradeClock()) { files, view -> Admission in
+            guard var record = view.find(expected.id), record.generation == expected.generation,
+                  !record.active || (event == "restart" && record.cli?.state == .done) else { return .skip }
             var entries = record.deliveries ?? []
             if let i = entries.firstIndex(where: matches) {
-                guard entries[i].state == .attempted else { return false }
+                guard entries[i].state == .attempted else { return .skip }
                 entries[i].state = .uncertain
                 record.deliveries = entries
                 try files.save(record)
-                return false
+                return .skip
+            }
+            let validity = authority.validity()
+            if case .phone = authority {
+                if validity == .unknown { return .retry }
+                if validity == .valid && phoneLink?.pairedPhones() == nil { return .retry }
             }
             _ = try files.confirm(record, id: record.id)
-            let valid = authority.validity() == .valid
+            let valid = validity == .valid
             entries.append(.init(destination: authority, event: event, state: valid ? .attempted : .undelivered))
             record.deliveries = entries
             try files.save(record)
-            return valid
+            return valid ? .send : .skip
         }
-        guard admitted else { return }
+        guard admitted == .send else { return admitted == .skip }
         let line: String
         if event == "restart", expected.ambientRestarts.contains(authority), let version = expected.selection.cli?.version {
             line = "✅ Update \(version) installed — Briglia restarted and is back online."
         } else {
             line = event == "restart" ? "Briglia’s engine is updated, back online." : expected.line
         }
-        let result = await sendUpgradeLine(line, to: authority)
+        let result: Delivery.State?
+        if case .phone = authority {
+            result = sendPhoneUpgradeLine(line, to: authority, durableResult: true)
+        } else {
+            result = await sendUpgradeLine(line, to: authority)
+        }
         try store.transaction(now: upgradeClock()) { files, view in
             guard var record = view.find(expected.id), record.generation == expected.generation,
-                  let i = record.deliveries?.firstIndex(where: matches) else { return }
-            record.deliveries?[i].state = result
+                  let i = record.deliveries?.firstIndex(where: matches),
+                  record.deliveries?[i].state == .attempted else { return }
+            if let result { record.deliveries?[i].state = result }
+            else { record.deliveries?.remove(at: i) }
             try files.save(record)
+        }
+        return result != nil
+    }
+
+    // Both transitions are synchronous on the main actor. No detached send
+    // can race ahead of staging or fall behind the pre-exec phone drain.
+    func sendPhoneCLIProgress(_ line: String, for expected: UpgradeIntent, barrierID: String? = nil) {
+        guard ownsUpgradeWork, !HostQuit.shared.accepted, let service = phoneLink,
+              let current = UpgradeIntentStore.live.read(now: upgradeClock()).value?.active,
+              current.id == expected.id, current.generation == expected.generation, current.cliReady,
+              current.barrierID == barrierID, current.decided == (barrierID != nil),
+              barrierID != nil || (!Task.isCancelled && current.cli?.state == .checking) else { return }
+        for grant in current.grants where grant.steps.contains(.cli) {
+            guard case .phone = grant.authority, grant.authority.validity() == .valid else { continue }
+            _ = service.postUpdate(line, to: grant.authority)
         }
     }
 
@@ -106,14 +140,21 @@ extension ConversationManager {
             default: result = .undelivered
             }
         case .phone:
-            if let service = phoneLink {
-                switch service.postUpdate(line, to: authority) {
-                case .taken: result = .delivered
-                case .unknown: result = .uncertain
-                case .refused: result = .undelivered
-                }
-            } else { result = .undelivered }
+            result = sendPhoneUpgradeLine(line, to: authority, durableResult: false) ?? .undelivered
         }
         return result
+    }
+
+    // nil only for a proven non-write. A crash with the attempt still
+    // recorded continues to resolve to uncertain on the next pass.
+    private func sendPhoneUpgradeLine(_ line: String, to authority: UpgradeAuthority,
+                                      durableResult: Bool) -> UpgradeIntent.Delivery.State? {
+        guard let service = phoneLink else { return nil }
+        switch service.postUpdate(line, to: authority, durableResult: durableResult) {
+        case .taken: return .delivered
+        case .unknown: return .uncertain
+        case .refused(.filesNotKnown), .refused(.storage): return nil
+        case .refused: return .undelivered
+        }
     }
 }

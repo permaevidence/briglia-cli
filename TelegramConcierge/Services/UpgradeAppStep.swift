@@ -131,6 +131,9 @@ extension UpgradeIntent {
         guard let i = steps.firstIndex(where: { $0.kind == .app && !$0.state.terminal }) else { return }
         if !sameAdoption && transactionID == nil {
             releaseApp(at: i, now: now)
+            // Retire the claim before applying the report-level cancellation.
+            // None of this batch's receipts can name the new claim.
+            if report.updater == "leaving" { endApp(.cancelled, "leaving", now: now) }
             return
         }
         for receipt in report.steps where receipt.id == id && receipt.step_gen == steps[i].stepGen && appReady {
@@ -156,6 +159,12 @@ extension UpgradeIntent {
                 else { continue }
                 if receipt.state == "done" {
                     endApp(.done, "done", now: now)
+                    // This is evidence of the original exchange only. Settle
+                    // its interrupted dependency in the very same replacement.
+                    if !sameAdoption, appFirst == true, cli?.state == .waiting {
+                        abandoned = true
+                        finish(.failed, code: "prerequisite_failed", now: now)
+                    }
                 } else {
                     let failure = receipt.outcome ?? receipt.state
                     endApp(failure == "superseded" ? .superseded : .failed, failure, now: now)
@@ -193,9 +202,9 @@ extension UpgradeIntent {
         if let report = host.report, !matchesAdoption(report.adoption_id) { return .superseded }
         if let transactionID {
             guard transactionID == request.txn else { return .superseded }
-            // Until this image knows who is reporting, a bound replay
-            // cannot be distinguished from a new adoption.
-            guard adoptionID == nil || host.report != nil else { return .busy }
+            // Even a legacy reservation needs the first authenticated
+            // heartbeat in this image. A negative heartbeat also identifies it.
+            guard host.report != nil else { return .busy }
             return nil
         }
         guard app?.state.terminal == false else { return app?.state == .revoked ? .revoked : .superseded }

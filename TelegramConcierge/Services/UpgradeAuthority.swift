@@ -30,10 +30,11 @@ enum UpgradeAuthority: Codable, Hashable {
         return .telegram(bot: bot, chat: chat)
     }
 
-    static func phone(_ device: LinkDevice, link: String, epoch: String, wipe: Int64) -> Self {
+    static func phone(_ device: LinkDevice, link: String, epoch: String, wipe: Int64,
+                      switchEpoch: String? = PhoneGrantEpoch.read()) -> Self {
         let id = ConversationManager.pairingID(assistant: link, phone: device.key,
                                               generation: device.pairingGeneration, pairedAt: device.pairedAt, resetEpoch: epoch)
-        return .phone(device: device.key.hex, pairing: id, generation: device.pairingGeneration, link: link, wipe: wipe, switchEpoch: PhoneGrantEpoch.read())
+        return .phone(device: device.key.hex, pairing: id, generation: device.pairingGeneration, link: link, wipe: wipe, switchEpoch: switchEpoch)
     }
 
     /// An explicit Off changes the durable epoch. A recovered link or
@@ -65,7 +66,7 @@ enum UpgradeAuthority: Codable, Hashable {
             }
             guard let stored = try? AssistantLink.storedPairings(bytes) else { return .unknown }
             guard stored.wipe == wipe, let entry = stored.devices.first(where: { $0.key.hex == device }) else { return .revoked }
-            return self == Self.phone(entry, link: identity, epoch: epoch, wipe: wipe) ? .valid : .revoked
+            return self == Self.phone(entry, link: identity, epoch: epoch, wipe: wipe, switchEpoch: current) ? .valid : .revoked
         }
     }
 }

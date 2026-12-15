@@ -84,6 +84,7 @@ extension MidturnHarness {
             case "manager-record": await lab.s7Record()
             case "manager-dispose": await lab.s7Dispose()
             case "manager-settings": await lab.s8Settings()
+            case "manager-update-recovery": try await lab.updateResultRecovery()
             case "manager-routes": await lab.s8Routes()
             case "manager-authority": await lab.s8Authority()
             case "manager-routes2": await lab.s8Routes2()
@@ -118,7 +119,9 @@ extension MidturnHarness {
         }
         // Last, wherever it was named: it ends the process at the exec.
         if groups.contains("manager-restart") { await lab.s7Restart() }
-        if let exec = groups.first(where: { PhoneChannelSelftest.execGroups.contains($0) }) {
+        if let progress = groups.first(where: { $0.hasPrefix("manager-exec-progress-") }) {
+            try await lab.workerProgress(progress)
+        } else if let exec = groups.first(where: { PhoneChannelSelftest.execGroups.contains($0) }) {
             await lab.s8Exec(String(exec.dropFirst("manager-exec-".count)))
         }
         await lab.end()

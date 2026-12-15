@@ -162,6 +162,9 @@ extension ConversationManager {
             stagedPair = cached.2
         } else {
             discardUpgradeStaging()
+            let download = "⬇ Updating \(adaCLIVersion) → \(update.version)…"
+            let pause = " every assistant on this computer pauses at a quiet moment first (up to 10 minutes). /status shows who is still busy; /upgrade cancel stops waiting."
+            sendPhoneCLIProgress(solo ? download : download + pause, for: expected)
             do { (staged, stagedPair) = try await Self.stageCandidate(update) }
             catch {
                 if try await checkpoint() { try end(error is UpgradeService.UpgradeError ? "manifest_invalid" : "offline") }
@@ -227,7 +230,7 @@ extension ConversationManager {
             }
         }
         let outcome = await UpgradeCoordinator.run(staged: staged, settings: settings, holding: lock) { [self] barrier in
-            await restartForIntent(barrier)
+            await restartForIntent(barrier, committed: expected, solo: solo)
         }
         switch outcome {
         case .committed: break
@@ -345,11 +348,21 @@ extension ConversationManager {
         }
     }
 
-    private func restartForIntent(_ barrier: UpgradeBarrier.Record, repaired: Bool = false) async {
+    private func restartForIntent(_ barrier: UpgradeBarrier.Record, repaired: Bool = false,
+                                  committed: UpgradeIntent? = nil, solo: Bool = false) async {
         discardUpgradeStaging()
         if !repaired {
             UpgradeService.writeRestartMarker(version: barrier.targetVersion, barrierId: barrier.id,
                                               oldLease: MemberEntry.current?.uuid, intentID: barrier.intentID)
+            // The coordinator's asynchronous waiting callback is pre-decision
+            // only. Enqueue committed progress in order before draining the link.
+            if let committed, barrier.intentID == committed.id {
+                if !solo {
+                    sendPhoneCLIProgress("✔ Installed \(barrier.targetVersion).", for: committed, barrierID: barrier.id)
+                }
+                sendPhoneCLIProgress("✅ \(barrier.targetVersion) installed — restarting now. I'll confirm when I'm back online.",
+                                     for: committed, barrierID: barrier.id)
+            }
         }
         saveConversation()
         await telegramService.persistOffsetNow()

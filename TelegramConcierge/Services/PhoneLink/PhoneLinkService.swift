@@ -402,6 +402,9 @@ final class PhoneLinkService: ChatChannel {
     /// known (key to pairing generation). Not reset by a recovery: it is
     /// what `phoneAudienceChanged` is told against.
     private var audience: [String: Int64]?
+    // A ceiling for a terminal restart captured during failed recovery.
+    // Never used to authorize a step or to send without fresh validation.
+    private var restartCandidates: [UpgradeAuthority] = []
     private var started = false
     private var epoch = 0
     private var pause: Pause? = .stopped
@@ -694,6 +697,7 @@ final class PhoneLinkService: ChatChannel {
         // (Whether this one was written is what the file says.)
         undetermined = nil
         audience = nil
+        restartCandidates = []
         heard = [:]
         let ending = set
         let pump = self.pump
@@ -956,23 +960,30 @@ final class PhoneLinkService: ChatChannel {
         }
     }
 
-    /// A proven refusal stays in the same bounded FIFO as other texts.
-    /// Each entry is for one pairing, never the successful siblings. An
-    /// ambiguous save never enters either retry mechanism.
-    func postUpdate(_ text: String, to authority: UpgradeAuthority, availability: Bool = false) -> PhoneLinkOutcome {
+    /// Proven non-writes stay with their retry owner, either the intent
+    /// or the bounded FIFO. An ambiguous save never enters either retry.
+    func postUpdate(_ text: String, to authority: UpgradeAuthority, availability: Bool = false,
+                    durableResult: Bool = false) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         if hasKept { flush() }
         let scope = usable() ? machine.map { Scope($0) } : nil
         if scope != nil {
-            guard let phone = updateRecipient(authority) else { return .refused(.noPhone) }
-            if !hasKept {
+            switch updateRecipientState(authority) {
+            case .absent: return .refused(.noPhone)
+            case .notKnown: return .refused(durableResult ? .filesNotKnown : .noPhone)
+            case .value(let phone):
+                guard !hasKept else { break }
                 let result = post(text, only: phone.key, keepUndetermined: false, supervised: false)
+                if durableResult { return result }
                 switch result {
                 case .refused(.filesNotKnown), .refused(.storage): break
                 default: return result
                 }
             }
         }
+        // A result has its own durable retry owner. Never keep a second
+        // copy in memory, and never retry an ambiguous post (returned above).
+        if durableResult { return .refused(.filesNotKnown) }
         keep(Kept(text: text, role: .assistant, only: nil, scope: scope,
                   update: .recipient(authority, availability: availability)))
         return .taken
@@ -1459,6 +1470,30 @@ final class PhoneLinkService: ChatChannel {
         return link.devices
     }
 
+    private func restartIdentities(_ devices: [LinkDevice], wipe: Int64) -> [UpgradeAuthority]? {
+        guard let identity = assistantPublicKeyHex else { return nil }
+        let epoch = PhoneLinkEpoch.read(directory: disk.directory)
+        let grant = PhoneGrantEpoch.read()
+        guard epoch != PhoneLinkEpoch.unreadableMarker, grant != PhoneLinkEpoch.unreadableMarker else { return nil }
+        return devices.filter { !$0.updatesUI }.map {
+            .phone($0, link: identity, epoch: epoch, wipe: wipe, switchEpoch: grant)
+        }
+    }
+
+    func terminalRestartAudience() -> [UpgradeAuthority] {
+        guard started else { return [] }
+        if let devices = pairedPhones(), let link = machine {
+            if let current = restartIdentities(devices, wipe: link.wipeGeneration) { restartCandidates = current }
+        } else if case .bytes(let bytes) = PhoneLinkStorage(disk: disk).load(.pairings),
+                  let stored = try? AssistantLink.storedPairings(bytes),
+                  let current = restartIdentities(stored.devices, wipe: stored.wipe) {
+            return current
+        }
+        // A cold start with no identity evidence has an empty ceiling.
+        // Resolving against the next audience could invite a later pairing.
+        return restartCandidates
+    }
+
     /// Ends an open pairing offer (the Cancel of the surface that shows
     /// its code). Nothing else changes. `serial`: only if the open offer is
     /// that one (a surface ends its own code, not a newer one that another
@@ -1578,6 +1613,7 @@ final class PhoneLinkService: ChatChannel {
         revive()
         if audience != [:] {
             audience = [:]
+            restartCandidates = []
             carriers?.phoneAudienceChanged()
         }
         return pause == .noKey ? .taken : .unknown
@@ -2024,6 +2060,7 @@ final class PhoneLinkService: ChatChannel {
         // (Stage S11) A phone that left takes its push registration along.
         delivery.dropUnpaired(now)
         if audience != current {
+            restartCandidates = restartIdentities(now, wipe: link.wipeGeneration) ?? []
             audience = current
             carriers?.phoneAudienceChanged()
         }

@@ -124,7 +124,7 @@ struct HostReport: Decodable {
         !value.isEmpty && value.utf8.count <= 256 && value.utf8.allSatisfy { (33...126).contains($0) }
     }
     static func version(_ value: String) -> Bool {
-        value.utf8.count <= 32 && value.range(of: #"^[0-9][0-9A-Za-z.+-]*$"#, options: .regularExpression) != nil
+        value.utf8.count <= 32 && value.range(of: #"^[0-9][0-9A-Za-z.+-]*\z"#, options: .regularExpression) != nil
     }
     var valid: Bool {
         UpgradeGeneration.hex(adoption_id) && ["ok", "unavailable", "leaving"].contains(updater) && host_api_max > 0

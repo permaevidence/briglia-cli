@@ -244,12 +244,12 @@ extension ConversationManager {
         do {
             let view = try UpgradeIntentStore.live.startup(now: now)
             if let record = view.active, record.app?.state.terminal == false { scheduleHostWait(record) }
+            scheduleUpgradeResults(view)
             guard let record = view.active, record.pending else {
                 cancelPendingCheck()
                 uncommittedUpgradeCheck = nil
                 if let record = view.active, record.cliReady { scheduleUpgradeExecution(record) }
                 else if upgradeExecution == nil { discardUpgradeStaging() }
-                scheduleUpgradeResults(view)
                 return
             }
             // A cancellation can be visible even when the rename's flush
@@ -285,7 +285,7 @@ extension ConversationManager {
         }
     }
 
-    private func waitForUpgrade(_ seconds: Int) async {
+    func waitForUpgrade(_ seconds: Int) async {
         if adaCLIVersion.hasSuffix("-dev"), let wait = upgradeWaitForTesting { await wait(seconds) }
         else { try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000) }
     }

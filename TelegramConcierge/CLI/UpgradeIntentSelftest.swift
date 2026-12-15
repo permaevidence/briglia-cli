@@ -101,6 +101,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         try await roundFiveHostChecks(log)
         try ordinaryResultChecks(log)
         try await handoverBatchCheck(log)
+        try await adoptionDependencyChecks(log)
         guard log.failures == 0 else { throw ExitCode(1) }
         print("All \(log.passed) upgrade intent checks passed")
     }

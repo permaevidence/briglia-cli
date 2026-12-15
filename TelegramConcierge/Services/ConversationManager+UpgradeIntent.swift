@@ -183,8 +183,10 @@ extension ConversationManager {
         // A bare terminal upgrade announced its successful restart on the
         // latest channel. Managed execution suppresses the ordinary marker,
         // so bind the old phones for that one event only.
-        let restartPhones = authority == .terminal && managed && restartNoticeAddress(carried: nil)?.kind == .phone
-            ? releaseDestination(managed: false).phones : nil
+        let latestPhone = lastUserChannelAddress?.kind == .phone && phoneReach == .notKnown
+        let restartPhones = authority == .terminal && managed &&
+            (latestPhone || restartNoticeAddress(carried: nil)?.kind == .phone)
+            ? phoneLink?.terminalRestartAudience() : nil
         guard let admission = try store.admit(now: now, generation: generation, id: id,
                 authority: authority, token: token, joinOnly: authority.origin != "phone" && !managed,
                 terminalRestartPhones: restartPhones) else { throw UpgradeRefusal.busy }

@@ -5,9 +5,11 @@ enum HostUpdateRequest {
     /// upgrade_request from the Mac uses "none" before the first status
     /// read, with null token and offer_id. It can only address generation
     /// zero. JSON null is never a generation.
-    static func generation(_ object: [String: Any], fromApp: Bool) -> Int? {
+    static func generation(_ object: [String: Any], fromApp: Bool, report: Bool = false) -> Int? {
+        // Reports check the integer's value against the nonnegative store
+        // generation only after authentication and complete receipt validation.
         if integer(object["generation"]), let n = object["generation"] as? NSNumber,
-           let g = Int(n.stringValue), g >= 0 { return g }
+           let g = Int(n.stringValue), report || g >= 0 { return g }
         guard fromApp, object["token"] is NSNull, object["offer_id"] is NSNull,
               object["generation"] as? String == "none" else { return nil }
         return 0
@@ -74,7 +76,7 @@ extension ConversationManager {
         let origin = object["origin"] as? String
         let fromApp = type == "upgrade_request" && origin == "app"
         let report = type == "host_updates_report"
-        guard let generation = HostUpdateRequest.generation(object, fromApp: fromApp) else {
+        guard let generation = HostUpdateRequest.generation(object, fromApp: fromApp, report: report) else {
             return refuse("stale_generation")
         }
         if report || type == "upgrade_authorize" || fromApp {

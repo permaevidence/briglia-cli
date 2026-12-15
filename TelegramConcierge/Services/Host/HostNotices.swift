@@ -22,14 +22,20 @@ extension PhoneLinkService {
     /// Resolve immediately before enqueue. Never expand a stored audience,
     /// even if the same device name has since paired again.
     func updateRecipient(_ authority: UpgradeAuthority) -> LinkDevice? {
+        updateRecipientState(authority).value
+    }
+
+    func updateRecipientState(_ authority: UpgradeAuthority) -> HostStored<LinkDevice> {
+        guard let phones = pairedPhones() else { return .notKnown }
         guard case .phone(let key, _, let generation, let identity, let wipe, _) = authority,
               assistantPublicKeyHex == identity, snapshot().wipeGeneration == wipe,
-              let device = pairedPhones()?.first(where: { $0.key.hex == key && $0.pairingGeneration == generation }),
-              !device.updatesUI else { return nil }
+              let device = phones.first(where: { $0.key.hex == key && $0.pairingGeneration == generation }),
+              !device.updatesUI else { return .absent }
         let epoch = PhoneLinkEpoch.read()
-        guard epoch != PhoneLinkEpoch.unreadableMarker,
-              authority == .phone(device, link: identity, epoch: epoch, wipe: wipe) else { return nil }
-        return device
+        let grant = PhoneGrantEpoch.read()
+        guard epoch != PhoneLinkEpoch.unreadableMarker, grant != PhoneLinkEpoch.unreadableMarker else { return .notKnown }
+        guard authority == .phone(device, link: identity, epoch: epoch, wipe: wipe, switchEpoch: grant) else { return .absent }
+        return .value(device)
     }
 }
 
