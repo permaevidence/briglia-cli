@@ -1,6 +1,6 @@
 import Foundation
 
-/// Runs last in provider-ops, in that group's private child. Use the actual
+/// Runs in the route-picker group's own private child. Use the actual
 /// stdio interface for status, apply and replay. For races, stop between
 /// capture and commit, round-trip the owner's payload and run its real writer.
 @MainActor

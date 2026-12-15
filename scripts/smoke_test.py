@@ -1106,8 +1106,10 @@ def _section_host_contract():
                               text=True, timeout=1800)
     bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     check("host-contract-selftest", result.returncode == 0 and not bad_lines
+          and re.search(r"^All [1-9]\d* host contract checks passed \(provider-ops\)$", result.stdout, re.M)
+          and re.search(r"^All [1-9]\d* host contract checks passed \(route-picker\)$", result.stdout, re.M)
           and re.search(r"^All [1-9]\d* host contract checks passed \(developer-tools\)$", result.stdout, re.M)
-          and "RESULT: host contract selftest passed (15 groups)" in result.stdout,   # includes developer-tools
+          and "RESULT: host contract selftest passed (16 groups)" in result.stdout,   # includes developer-tools
           ("\n".join(bad_lines[:8]) or (result.stdout + result.stderr).strip()[-800:]))
 
 

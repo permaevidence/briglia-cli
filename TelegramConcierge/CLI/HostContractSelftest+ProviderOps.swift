@@ -42,7 +42,6 @@ enum HostContractProviderOps {
         await offlineCancelRecovery(log)
         concurrentRetries(log)
         setupDefaultEndToEnd(log)
-        await HostContractRoutePicker.run(log)
     }
 
     // MARK: PO1 capabilities and the setup default
