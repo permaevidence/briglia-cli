@@ -2,14 +2,14 @@
 
 `c2_receiver_contract.json` is the frozen table shared with the Mac app (the
 starter's side runs the same file in its FakeBriglia). Source: `briglia-mac`
-commit `5f3c235`, `App/Tests/HostKitTests/Resources/c2_receiver_contract.json`,
+commit `6e64ac2` (branch `wip/014-int`), `App/Tests/HostKitTests/Resources/c2_receiver_contract.json`,
 copied byte for byte.
 
-SHA-256 `b021170833292c1a1de072d32e76c825c11e7e296b43940e2aeb048961d5e294`
+SHA-256 `f668bc0965a3c3e11f8ed59c9e23c1bf38ae0d788162fda497efde6279d2a3a2`
 
-`__upgrade-intent-selftest` checks the digest and runs every row (124: the
-original 70 from commit `651f48b` in their original order with unchanged
-expected results, plus 54 new rows) through the real receiver.
+`__upgrade-intent-selftest` checks the digest and runs every row (132: 45 accepted, 87 refused) through the real receiver.
+The original rows keep their relative order and expected results except
+where the history below says otherwise.
 
 ## History (the only sanctioned changes)
 
@@ -19,6 +19,21 @@ expected results, plus 54 new rows) through the real receiver.
   coordinator's split (plan §3.3): a **missing or mistyped field** is
   `request_unreadable`; **well-formed fields with invalid values** are
   `invalid_report`.
+- `5f3c235` (124 rows) → `6e64ac2` (132 rows), 2026-12-14, coordinator-approved
+  (plan §3.3 amendments of 2026-12-14; hash forwarded by the coordinator):
+  - row "missing outcome uses state" (`ok`) renamed **"null outcome"**, result
+    changed to `request_unreadable` (outcome is never null); new row
+    **"missing outcome"** → `request_unreadable`;
+  - `adoption_id` added to every existing `host_updates_report` request and the
+    bound `adoption_id` to the `start` of every existing claimed/authorized row,
+    with no result change; new start field `reported_adoption_id` (current
+    management's adoption);
+  - 7 adoption rows added: "adoption id missing", "adoption id mistyped",
+    "adoption id matches", "adoption id changed, unauthorized step",
+    "adoption id changed, authorized step", "done after adoption change
+    recorded", "authorize after adoption change refused";
+  - verified locally by row name: no other retained row changed; `ref` stays
+    outside the table (enforced and tested at the socket framing).
 
 The table is never edited to make a test pass. If a row and the receiver
 disagree, the side that is wrong against plan §3.3 is fixed; a row that seems

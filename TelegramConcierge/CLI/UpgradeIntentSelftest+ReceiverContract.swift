@@ -6,15 +6,15 @@ extension UpgradeIntentSelftest {
             .deletingLastPathComponent().deletingLastPathComponent()
         let data = try Data(contentsOf: root.appendingPathComponent("scripts/fixtures/c2-receiver-contract/c2_receiver_contract.json"))
         let digest = ReleaseSecurity.digest(data)
-        guard digest == "b021170833292c1a1de072d32e76c825c11e7e296b43940e2aeb048961d5e294" else {
+        guard digest == "f668bc0965a3c3e11f8ed59c9e23c1bf38ae0d788162fda497efde6279d2a3a2" else {
             return log.check("C2 receiver contract SHA-256", false, digest)
         }
         guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return log.check("C2 receiver contract table", false)
         }
-        log.check("C2 receiver contract has 42 accepted and 82 refused rows",
-                  rows.count == 124 && rows.filter { $0["result"] as? String == "ok" }.count == 42
-                    && rows.filter { ($0["result"] as? String)?.hasPrefix("refused: ") == true }.count == 82)
+        log.check("C2 receiver contract has 45 accepted and 87 refused rows",
+                  rows.count == 132 && rows.filter { $0["result"] as? String == "ok" }.count == 45
+                    && rows.filter { ($0["result"] as? String)?.hasPrefix("refused: ") == true }.count == 87)
 
         let manager = ConversationManager()
         manager.upgradeClock = { Self.instant }
@@ -25,7 +25,7 @@ extension UpgradeIntentSelftest {
                 guard let expected = row["result"] as? String, let managed = row["managed"] as? Bool else {
                     throw ContractError.malformed
                 }
-                let actual = try receiveContractRow(row, number: index + 1, manager: manager)
+                let actual = try receiveContractRow(row, manager: manager)
                 log.check(label, actual.result == expected && actual.managed == managed,
                           "expected \(expected), managed=\(managed), got \(actual.result), managed=\(actual.managed)")
             } catch {
@@ -39,7 +39,7 @@ extension UpgradeIntentSelftest {
         case grammar(String, String), after(String), change(String)
     }
 
-    @MainActor private func receiveContractRow(_ row: [String: Any], number: Int,
+    @MainActor private func receiveContractRow(_ row: [String: Any],
                                               manager: ConversationManager) throws -> (result: String, managed: Bool) {
         guard let start = row["start"] as? [String: Any], let request = row["request"] as? [String: Any],
               let generation = start["generation"] as? Int, let managed = start["managed"] as? Bool,
@@ -48,8 +48,12 @@ extension UpgradeIntentSelftest {
         }
         let offerID = start["offer_id"] as? String
         let binding = start["adoption_id"] as? String
-        guard start["adoption_id"] == nil || UpgradeGeneration.hex(binding ?? "") else { throw ContractError.malformed }
-        let seedAdoption = binding ?? Self.testAdoptionID
+        let reported = start["reported_adoption_id"] as? String
+        guard start["adoption_id"] == nil || UpgradeGeneration.hex(binding ?? ""),
+              start["reported_adoption_id"] == nil || UpgradeGeneration.hex(reported ?? "") else {
+            throw ContractError.malformed
+        }
+        let seedAdoption = reported ?? binding ?? Self.testAdoptionID
         let known = start["intent"] as? Bool == true
         let replay = start["replay"] as? Bool == true
         let state = start["state"] as? String ?? (managed ? "claimed" : "wanted")
@@ -117,12 +121,12 @@ extension UpgradeIntentSelftest {
                 }
             }
             if !managed { try report(nil, updater: "unavailable") }
-            // Setup reports require an identity even for a pre-binding
-            // record. Restore that exact starting state after seeding.
-            if known, state != "wanted", binding == nil {
+            // Setup claims use current management. Restore the step's own
+            // binding, which may predate that management or be absent.
+            if known, state != "wanted", binding != seedAdoption {
                 try store.transaction(now: now) { files, view in
                     guard var intent = view.find(id) else { throw ContractError.startState }
-                    intent.adoptionID = nil
+                    intent.adoptionID = binding
                     try files.save(intent)
                 }
             }
@@ -132,6 +136,7 @@ extension UpgradeIntentSelftest {
         guard let snapshot = before.snapshot, snapshot.epoch.generation == generation,
               (snapshot.find(id) != nil) == (known || replay),
               displayed["managed"] as? Bool == managed, before.management.offer?.offer_id == offerID,
+              before.management.report?.adoption_id == (managed || known || replay ? seedAdoption : nil),
               let token = displayed["token"] as? String, previous != token else { throw ContractError.startState }
         if known {
             guard let intent = snapshot.find(id), let app = intent.app, intent.offer?.offer_id == originalOffer,
@@ -143,6 +148,7 @@ extension UpgradeIntentSelftest {
         }
 
         // Add the transport ref omitted by the table. Preserve missing fields, explicit nulls and JSON booleans.
+        // In particular, never fill in or replace the request's adoption_id from setup.
         var wire = request
         wire["ref"] = "c2"
         if var launch = wire["launch"] as? [String: Any], launch["instance_id"] as? String == "$instance" {
@@ -165,17 +171,29 @@ extension UpgradeIntentSelftest {
               let resulting = after.host["managed"] as? Bool else {
             throw ContractError.status
         }
-        if (90...93).contains(number) {
-            let includesApp = number == 91 || number == 93
+        // Check fresh post-initial admissions independently of the table's row order.
+        if type == "upgrade_request", row["result"] as? String == "ok", !replay, generation != 0 {
+            let selectedOffer = request["offer_id"] as? String
+            let includesApp = selectedOffer != nil
             let kinds: [UpgradeIntent.Kind] = includesApp ? [.cli, .app] : [.cli]
             guard let admitted = saved.find(id), admitted.steps.map(\.kind) == kinds,
                   admitted.selection.cli == check.selection.cli,
-                  admitted.selection.offerID == (includesApp ? "A" : nil),
+                  admitted.selection.offerID == selectedOffer,
                   admitted.grants.first?.steps == kinds else { throw ContractError.admission }
         }
         if let grammar = row["grammar"] { try checkContractGrammar(grammar, id: id) }
-        if row["after"] != nil || row["change"] != nil {
+        let adoption = row["phase"] as? String == "adoption" || row["bindAdoption"] != nil || row["skipReceipts"] != nil
+        if adoption || row["after"] != nil || row["change"] != nil {
             guard let prior = snapshot.find(id), let record = saved.find(id) else { throw ContractError.status }
+            if reply["refused"] != nil {
+                guard record.adoptionID == prior.adoptionID,
+                      after.management.report?.adoption_id == before.management.report?.adoption_id else {
+                    throw ContractError.after("refusal changed adoption")
+                }
+            }
+            if adoption {
+                try checkContractAdoption(row, request: wire, before: prior, after: record, management: after.management)
+            }
             try checkContractTransition(row, request: wire, before: prior, after: record)
             if type == "upgrade_cancel", reply["ok"] as? Bool == true {
                 guard let intent = reply["intent"] as? [String: Any], intent["id"] as? String == id,
@@ -224,6 +242,38 @@ extension UpgradeIntentSelftest {
         let hex = String(repeating: "f", count: 31)
         try compare("admissionID", [id, hex, hex + "0", hex + "A", hex + "g", hex + "00", "unissued"]) {
             UpgradeGeneration.hex($0)
+        }
+    }
+
+    private func checkContractAdoption(_ row: [String: Any], request: [String: Any],
+                                       before: UpgradeIntent, after: UpgradeIntent, management: HostUpdates.View) throws {
+        guard row["phase"] as? String == "adoption", request["type"] as? String == "host_updates_report",
+              let bind = row["bindAdoption"] as? Bool, let skip = row["skipReceipts"] as? Bool,
+              let reported = request["adoption_id"] as? String, let steps = request["steps"] as? [[String: Any]],
+              let prior = before.app, let app = after.app else { throw ContractError.malformed }
+        guard management.report?.adoption_id == reported else { throw ContractError.after("reported adoption") }
+
+        // A release transfers management but retires the old generation's binding.
+        // A wanted step has no durable binding until its next claim or authorization.
+        let binding: String? = bind ? (app.state == .wanted ? nil : reported) : before.adoptionID
+        guard after.adoptionID == binding else { throw ContractError.change("bindAdoption") }
+
+        // Adoption rows carry either no receipts or one matching terminal receipt.
+        guard let receipt = steps.first else {
+            guard app == prior else { throw ContractError.after("empty adoption report changed the step") }
+            return
+        }
+        guard steps.count == 1, receipt["id"] as? String == before.id, receipt["step_gen"] as? Int == prior.stepGen,
+              receipt["txn"] as? String == before.transactionID, let state = receipt["state"] as? String,
+              HostReport.Receipt.terminal.contains(state), let outcome = receipt["outcome"] as? String else {
+            throw ContractError.malformed
+        }
+        if skip {
+            guard !app.state.terminal, app.outcome == nil else {
+                throw ContractError.after("skipReceipts=true, got \(app.state.rawValue) for \(state) receipt")
+            }
+        } else if app.outcome != outcome || !app.state.terminal {
+            throw ContractError.after("skipReceipts=false, expected \(outcome), got \(app.state.rawValue)")
         }
     }
 
