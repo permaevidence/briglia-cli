@@ -122,7 +122,7 @@ enum MemberEntry {
         // Leave pending installs to the command gates (including setup-api's
         // structured refusal). No member or publication directory yet.
         if arguments == ["setup-api", "status"] || arguments == ["setup-api", "migrate"] ||
-            ["migrate", "__migrate-probe", "__migrate-gate"].contains(arguments.first ?? "") { return }
+            ["migrate", "__migrate-run", "__migrate-probe", "__migrate-gate"].contains(arguments.first ?? "") { return }
         let migration = IdentityMigration.status()
         if migration.pending {
             // Diagnostics remain usable. API verbs have their own JSON

@@ -59,11 +59,28 @@ extension PhoneManagerLab {
 
     // MARK: manager-exec-* (R1)
 
-    /// A phone's command that ends in the exec. `path`: "restart",
-    /// "upgrade" (one assistant) or "coordinated".
+    /// Hold a standalone Telegram upgrade while the phone becomes the latest channel.
     private func ordinaryRouting() async {
         guard let (manager, phone, _) = await pairedWithHistory("XE4") else { return }
         let telegram = addTelegram(manager)
+        let failure = LifeGate()
+        manager._svSetLastUserAddress(telegramAddress)
+        UpgradeService.checkOverrideForTesting = {
+            await failure.wait()
+            return .failed("XE4 check error")
+        }
+        await manager.inTelegramReplyScope { _ = await manager.handleControlCommandIfNeeded("/upgrade") }
+        let checking = await transportEventually(5) { failure.hasEntered }
+        await sgCommand(phone, "during-error", "/upgrade status")
+        let query = await sgAwaitResult(phone, "during-error")
+        let latest = manager.ambientAddress
+        failure.release()
+        let finished = await transportEventually(15) { !manager.ordinaryUpgradeRunning }
+        log.check("XE4a a detached Telegram upgrade reports a check error to Telegram after a phone command",
+                  checking && query?.ok == true && latest == appChat && finished
+                    && telegram.delivered.contains { $0.contains("XE4 check error") },
+                  "checking \(checking) query \(query as Any) latest \(latest as Any) finished \(finished) Telegram \(telegram.delivered)")
+
         manager._svSetLastUserAddress(telegramAddress)
         let gate = LifeGate()
         UpgradeService.checkOverrideForTesting = {
@@ -73,22 +90,36 @@ extension PhoneManagerLab {
         UpgradeService.installOverrideForTesting = { _ in }
         await manager.inTelegramReplyScope { _ = await manager.handleControlCommandIfNeeded("/upgrade") }
         let waiting = await transportEventually(5) { gate.hasEntered }
+        // SG5 requires the phone to refuse bare /status. Exercise both that
+        // request and a successful query about the still-running upgrade.
         await sgCommand(phone, "intervening", "/status")
-        let answer = await sgAwaitResult(phone, "intervening")
+        let refused = await sgAwaitResult(phone, "intervening")
         let changed = manager.ambientAddress == appChat
+        await sgCommand(phone, "upgrade-status", "/upgrade status")
+        let answer = await sgAwaitResult(phone, "upgrade-status")
+        let ambient = manager.ambientAddress
+        let detail = "waiting \(waiting) changed \(changed) /status \(refused as Any) /upgrade status \(answer as Any) ambient \(ambient as Any)"
         UpgradeService.restartInterceptForTesting = { [self] in
             let marker = UpgradeService.consumeRestartMarker()
+            let leaked = shown.filter {
+                $0.contains("XE4 check error") || $0.contains("Updating") || $0.contains("installed — restarting")
+            }
             log.check("XE4 a detached Telegram upgrade retains its address through a phone command and restart",
                       waiting && changed && answer?.ok == true && marker?.channel == telegramAddress
+                        && refused?.ok == false && refused?.code == "unknown_command" && refused?.lines.isEmpty == true
+                        && ambient == appChat && answer?.lines.joined().contains("already in progress") == true && leaked.isEmpty
                         && telegram.delivered.contains { $0.contains("Updating") }
-                        && telegram.delivered.contains { $0.contains("installed — restarting") })
+                        && telegram.delivered.contains { $0.contains("installed — restarting") },
+                      "\(detail) marker \(marker as Any) expected \(telegramAddress) Telegram \(telegram.delivered) leaked \(leaked)")
             exit(PhoneChannelSelftest.summary(log))
         }
         gate.release()
         _ = await transportEventually(15) { !manager.ordinaryUpgradeRunning }
-        log.check("XE4 the ordinary upgrade reached restart", false)
+        log.check("XE4 the ordinary upgrade reached restart", false, "\(detail) Telegram \(telegram.delivered)")
     }
 
+    /// A phone's command that ends in the exec. `path`: "restart",
+    /// "upgrade" (one assistant) or "coordinated".
     func s8Exec(_ path: String) async {
         if path == "ordinary" { await ordinaryRouting(); return }
         ConversationManager.phoneSecurityNoticesMutedForTesting = true
