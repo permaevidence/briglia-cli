@@ -248,6 +248,7 @@ extension PhoneManagerLab {
             log.check("build \(build) one result per control and no extra chat",
                       replies.map(\.id) == ids && phone.reports.shown.count == start + ids.count)
         }
+        try await paritySecurityStatus(manager, old: old, ui: ui, telegram: telegram)
         for terminal in [true, false] {
             time.now += 1
             guard let epoch = store.read(now: time.now).value?.epoch,
@@ -293,13 +294,18 @@ extension PhoneManagerLab {
             if !registered { PackStatusHooks.unregister(MacAppStatus.hookId) }
         }
         #endif
-        // Stabilize the asynchronous OS check before comparing whole replies.
+        // An earlier paused /status can already have warmed the shared cache.
+        // Run the same Ubuntu Touch probe in an empty cache for this comparison.
+        let hostCache = SecurityStatusCache()
         let ready = await transportEventually(8) {
-            SecurityStatusCache.shared.hostReport(probe: {
+            hostCache.hostReport(probe: {
                 SecurityStatusSelftest.fake(ut: true, recorder: .init())
             }) != nil
         }
-        guard ready else { throw ExitCode(1) }
+        guard ready, let report = hostCache.hostReport() else { throw ExitCode(1) }
+        let priorInputs = SecurityStatusCache.shared.statusInputsForTesting
+        SecurityStatusCache.shared.statusInputsForTesting = .init(host: report)
+        defer { SecurityStatusCache.shared.statusInputsForTesting = priorInputs }
         let terminal = await manager.handleTerminalCommand("/status") ?? []
         let start = telegram.delivered.count
         await manager.inTelegramReplyScope { _ = await manager.handleControlCommandIfNeeded("/status") }
@@ -318,7 +324,9 @@ extension PhoneManagerLab {
         if capable {
             log.check("\(id) no release, check, intent or notice", !text.contains("(release ") && !text.contains(active.id)
                       && !text.contains("update check") && !text.contains("/upgrade") && !text.contains(notice)
-                      && !text.contains("system updates come through") && !text.contains(missed))
+                      && !text.contains(missed))
+            log.check("\(id) keeps Ubuntu Touch OS guidance and attention reason",
+                      text.contains("system updates come through") && text.contains("Ubuntu Touch status unknown"))
         } else {
             log.check("\(id) legacy status bytes", reply.lines.map { Data($0.utf8) } == reference)
         }
@@ -343,6 +351,65 @@ extension PhoneManagerLab {
         log.check("\(id) coordinator progress and notice", multi == base + (capable ? [] : [
             "Updating to 9.9.21: waiting for Work (/upgrade cancel stops waiting)", notice
         ]))
+    }
+
+    private func paritySecurityStatus(_ manager: ConversationManager, old: TransportPhone, ui: TransportPhone,
+                                      telegram: SVRecordingChannel) async throws {
+        let cache = SecurityStatusCache.shared
+        let previous = cache.statusInputsForTesting
+        manager.pauseAdmission()
+        defer {
+            cache.statusInputsForTesting = previous
+            manager.resumeAdmission()
+        }
+        let now = SecurityStatusSelftest.now
+        let host = SecurityStatus.hostReport(SecurityStatusSelftest.aptMachine(
+            listsAge: 3600, status: 0, output: SecurityStatusSelftest.ubuntuSim, rec: .init()))
+        let advisory = "tool advisories: 1 with known issues, 0 none known, 0 unknown (checked 1 min ago)"
+        let issue = "ffmpeg 5.1 has a known security problem (CVE-2099-0001)"
+        let offer = "Briglia 9.9.21 and Briglia for Mac 9.9.22 are available. Send /upgrade to install."
+        let releaseReason = "release information inconsistent"
+        let lastNotice = "last update notice: sent"
+        let tools = LocalToolsText.Status(part: advisory, reasons: [.init(en: issue, it: issue)], details: [])
+        let update = UpdateNoticeText.Status(part: offer, reasons: [.init(en: releaseReason, it: releaseReason)],
+                                             details: [], lastNotice: lastNotice)
+        func securityLines(_ lines: [String]) -> [Data] {
+            lines.joined(separator: "\n").split(separator: "\n").filter { $0.hasPrefix("🛡️ Security") }.map { Data($0.utf8) }
+        }
+        for checking in [false, true] {
+            let id = checking ? "security-checking" : "security-pending"
+            cache.statusInputsForTesting = .init(
+                host: checking ? nil : host, components: [.init(name: "Node.js", state: .pinned, detail: "")], now: now,
+                binary: .init(version: "9.9.20", sequence: 998, floor: 999, trustUnreadable: false),
+                update: update, tools: tools)
+            let os = checking ? "OS updates: checking… (ask again in a moment, or run `briglia doctor`)"
+                              : "apt: 2 updates pending, 1 security (as of 1 h ago)"
+            let osReason = checking ? "" : "; apt security updates pending"
+            let binaryReason = "a newer signed Briglia release was seen (sequence 999) — send /upgrade"
+            let parts = "1 pinned · \(advisory) · \(os)"
+            let head = "🛡️ Security — needs attention ("
+            let legacy = head + "\(releaseReason); \(issue); \(binaryReason)\(osReason)"
+                + "): Briglia 9.9.20 (release 998) · \(offer) · \(lastNotice) · \(parts)"
+            let retained = head + "\(issue)\(osReason)): \(parts)"
+
+            let terminal = await manager.handleTerminalCommand("/status") ?? []
+            let start = telegram.delivered.count
+            await manager.inTelegramReplyScope { _ = await manager.handleControlCommandIfNeeded("/status") }
+            let reference = terminal.map { Data($0.utf8) }
+            log.check("\(id) terminal and Telegram keep release and security bytes",
+                      securityLines(terminal) == [Data(legacy.utf8)]
+                      && telegram.delivered.dropFirst(start).map { Data($0.utf8) } == reference)
+            await sgCommand(old, id + "-6", "/status")
+            guard let before = await sgAwaitResult(old, id + "-6") else { throw ExitCode(1) }
+            await sgCommand(ui, id + "-7", "/status")
+            guard let after = await sgAwaitResult(ui, id + "-7") else { throw ExitCode(1) }
+            log.check("\(id) build 6 matches terminal", before.ok && before.code == "done"
+                      && before.lines.map { Data($0.utf8) } == reference)
+            let text = after.lines.joined()
+            log.check("\(id) build 7 keeps OS, advisory and attention bytes without release text",
+                      after.ok && after.code == "done" && securityLines(after.lines) == [Data(retained.utf8)]
+                      && !text.contains("9.9.21") && !text.contains("9.9.22") && !text.contains("/upgrade"))
+        }
     }
 
     private func parityRouteRefusal(_ manager: ConversationManager, old: TransportPhone, ui: TransportPhone) async {
