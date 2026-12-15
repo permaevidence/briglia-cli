@@ -603,6 +603,11 @@ final class AppChatSocketServer {
             return
         }
         let ref = object["ref"] as? String
+        if ["host_updates_report", "upgrade_authorize", "upgrade_request", "upgrade_cancel", "upgrade_get"].contains(type),
+           ref == nil {
+            client.send(["type": type + "_result", "ok": false, "refused": "request_unreadable"])
+            return
+        }
 
         func ack(_ extra: [String: Any] = [:]) {
             var event: [String: Any] = ["type": "ack"]

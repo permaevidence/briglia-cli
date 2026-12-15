@@ -148,10 +148,12 @@ extension UpgradeCoordinator {
 
     /// Check only after acquiring the coordinator lease, including on the
     /// standalone path. An unreadable intent cannot be treated as absence.
-    static func ordinaryAdmission(now: Int) throws -> Bool {
+    static func ordinaryAdmission(now: Int, capture: (UpgradeGeneration) -> Void = { _ in }) throws -> Bool {
         switch UpgradeIntentStore.live.read(now: now) {
         case .absent: return true
-        case .value(let view): return view.active == nil
+        case .value(let view):
+            capture(view.epoch)
+            return view.active == nil
         case .busy: throw UpgradeRefusal.busy
         case .notKnown: throw UpgradeRefusal.unreadable
         }

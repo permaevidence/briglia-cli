@@ -377,7 +377,7 @@ BREAKS = [
     ("R13 'restarted and back online' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
      "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: restartNoticeAddress(carried: channel))\n", "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: telegramAddress)\n", "manager-matrix"),
     ("R14 'an assistant did not restart' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
-     "        try? await sendText(text, to: formerlyTelegramNoticeAddress)\n", "        try? await sendText(text, to: telegramAddress)\n", "manager-matrix"),
+     "        await sendUpdateAnnouncement(text, to: formerlyTelegramNoticeAddress)\n", "        await sendUpdateAnnouncement(text, to: telegramAddress)\n", "manager-matrix"),
     ("R15 'update installed' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
      "installed — Briglia restarted and is back online.\", to: restartNoticeAddress(carried: channel))\n", "installed — Briglia restarted and is back online.\", to: telegramAddress)\n", "manager-matrix"),
     ("R16 the disk-full pause notice is Telegram's whatever the latest channel", "RN1", CONTROL,

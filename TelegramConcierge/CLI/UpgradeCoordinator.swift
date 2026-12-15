@@ -15,6 +15,7 @@ enum UpgradeCoordinator {
     struct Settings {
         var paths: UpgradeBarrier.Paths = .live
         var publication: IntentPublication?
+        var onRollback: (() -> Void)?
         var solo = false
         var ready: () async -> Bool = { true }
         var registryPaths: AssistantRegistry.Paths = .live
@@ -367,6 +368,7 @@ enum UpgradeCoordinator {
             switch UpgradeJournal.recover(current, allowStuck: true, paths: paths) {
             case .cancelled(let why):
                 barrier = UpgradeBarrier.current(paths) ?? barrier
+                if barrier.rolledBack != nil { settings.onRollback?() }
                 _ = cancel("\(error); \(why)")
                 return .cancelled("install failed (\(error)); the previous version is still installed")
             case .committed: barrier = UpgradeBarrier.current(paths) ?? barrier

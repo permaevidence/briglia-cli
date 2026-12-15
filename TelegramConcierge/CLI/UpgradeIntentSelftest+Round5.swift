@@ -294,6 +294,7 @@ extension UpgradeIntentSelftest {
             batch = [message(1, ["text": " /switchbot@bot " + oldBot]),
                      message(2, ["text": "reply", "reply_to_message": quoted["message"]!]),
                      message(3, ["text": "/switchbot confirm"])]
+        case "handover": batch = [message(1, ["text": "first"]), message(2, ["text": "/upgrade status"]), tail]
         case "cutover": batch = [message(1, ["text": "/switchbot confirm"]), text, tail]
         case "wipe-own": batch = [message(1, ["text": "/deleteuserdata CONFIRM"]), text, tail]
         case "wipe-fresh": batch = [message(1, ["text": "/deleteuserdata CONFIRM"]), text, tail]
@@ -683,5 +684,56 @@ extension UpgradeIntentSelftest {
         guard await service.retainedHead() == nil, await service.confirmedCursor().lastUpdateId == 3,
               case .absent = HostFiles.read(ExtraBacklogWipe.marker),
               !String(decoding: try Data(contentsOf: file), as: UTF8.self).contains("old-owner") else { throw ExitCode(1) }
+    }
+}
+
+extension UpgradeIntentSelftest {
+    @MainActor func handoverBatchCheck(_ log: HostCheckLog) async throws {
+        let manager = ConversationManager()
+        HostQuit.shared.resetForTesting()
+        let service = manager.telegramService
+        let gate = LifeGate()
+        let channel = SVRecordingChannel(kind: .telegram)
+        manager.pairedChatId = 456
+        manager._svRegisterChannel(channel)
+        await service.configure(token: Self.oldBot)
+        let wire = try BoundaryWire("handover", gate: gate)
+        TelegramBotService.transportOverrideForTesting = { try await wire.answer($0) }
+        defer {
+            channel.release(call: 1)
+            TelegramBotService.transportOverrideForTesting = nil
+            HostQuit.shared.resetForTesting()
+            manager.resumeAdmission()
+        }
+        manager._svSetLastUserAddress(.init(kind: .telegram, chatId: "456"))
+        channel.hold(call: 1)
+        let request = HostQuit.Request(attempt: "batch", seq: 1, instanceID: HostContext.instanceID,
+                                       stop: false, confirmed: false)
+        // The polling loop drops upgradePollingProducers during getUpdates,
+        // but owns telegramIngress through the cursor/backlog replacement.
+        manager.telegramIngress += 1
+        let decision = Task { @MainActor in await HostQuit.shared.updateHandover(request, manager: manager) }
+        let paused = await transportEventually(3) { manager.admissionPaused }
+        let batch = try await service.getUpdates()
+        let retaining = Task { @MainActor in
+            defer { manager.telegramIngress -= 1 }
+            try await manager.retainDuringUpgrade(batch)
+        }
+        let held = await transportEventually(3) { channel.hasStarted(call: 1) }
+        await transportPause(0.15)
+        log.check("update handover waits for mixed batch and control reply", paused && held && !HostQuit.shared.accepted
+                  && manager.telegramIngress > 0)
+        channel.release(call: 1)
+        try await retaining.value
+        let answer = await decision.value
+        let reopened = TelegramBotService()
+        await reopened.configure(token: Self.oldBot)
+        let cursor = await reopened.confirmedCursor()
+        let first = await reopened.retainedHead()
+        await reopened.confirmProcessed(updateId: 1)
+        let last = await reopened.retainedHead()
+        log.check("handover drains ordered backlog with control consumed once",
+                  answer == .accepted && cursor.lastUpdateId == 3 && first?.updateId == 1 && last?.updateId == 3
+                  && channel.delivered.count == 1 && manager.telegramIngress == 0)
     }
 }

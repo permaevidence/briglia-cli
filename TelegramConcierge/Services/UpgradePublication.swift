@@ -165,7 +165,7 @@ struct IntentPublication {
                           record.steps.first?.state == .accepted, !record.decided, record.evidence == evidence,
                           record.evidence?.target.contentDigest == evidence.target.contentDigest,
                           record.selection.cli == evidence.target else { return .busy }
-                    return try UpgradeAuthority.serialized(record.grants) {
+                    return try UpgradeAuthority.serialized(record.grants, for: .cli) {
                         _ = try files.confirm(record, id: id)
                         guard record.authorize(now: now) else { try files.save(record); return .busy }
                         if let why = UpgradeService.hostRefusal(manifest) { return UpgradeCoordinator.Reason(rawValue: why) ?? .invalid }
@@ -190,6 +190,7 @@ struct IntentPublication {
                 }
             }
         } catch UpgradeRefusal.busy { return .busy }
+        catch UpgradeRefusal.unreadable { return .unwritable }
         catch is UpgradeIntentStore.Uncertain { return .recovery }
         catch { return .trust }
     }

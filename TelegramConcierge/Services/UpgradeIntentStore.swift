@@ -33,6 +33,8 @@ struct UpgradeIntentStore {
         var epoch: UpgradeGeneration
         var records: [UpgradeIntent]
         var observation: UpgradeObservation?
+        // Hidden from normal history before the next pruning transaction.
+        var retiring: [RetiredAppTransaction] = []
         var active: UpgradeIntent? { records.first(where: { $0.active }) }
         func find(_ id: String) -> UpgradeIntent? { records.first { $0.matches(id) } }
     }
@@ -148,6 +150,7 @@ struct UpgradeIntentStore {
                   var epoch = try read(UpgradeGeneration.self, "generation"), epoch.valid else { throw UpgradeRefusal.unreadable }
             var ids = Set<String>()
             var records: [UpgradeIntent] = []
+            var retiring: [RetiredAppTransaction] = []
             for name in try names(cleanTemporary: prune) {
                 let read = intents.readIdentified(name)
                 guard let bytes = read.stored.value, let identity = read.identity else { throw UpgradeRefusal.unreadable }
@@ -171,20 +174,24 @@ struct UpgradeIntentStore {
                     if prune {
                         // Persist expiry before unlink. Repeat the write even if
                         // an earlier rename was visible but not yet durable.
-                        if record.generation == epoch.generation {
+                        // Ordinary results never spent an admission token.
+                        if record.generation == epoch.generation, record.ordinaryOrigin == nil {
                             let issued = ([record.id] + record.aliases).compactMap { Int($0.prefix(8), radix: 16) }
                             guard let latest = issued.max() else { throw UpgradeRefusal.unreadable }
                             epoch.expiredThrough = max(epoch.expiredThrough ?? 0, latest)
                             try write(epoch, "generation")
                         }
+                        try preserveTransaction(record)
                         try intents.remove(name, ifStill: identity, contents: bytes)
+                    } else if let key = RetiredAppTransaction(record) {
+                        retiring.append(key)
                     }
                 } else {
                     records.append(record)
                 }
             }
             guard records.filter({ $0.active }).count <= 1 else { throw UpgradeRefusal.unreadable }
-            return Snapshot(epoch: epoch, records: records, observation: try read(UpgradeObservation.self, "check.json"))
+            return Snapshot(epoch: epoch, records: records, observation: try read(UpgradeObservation.self, "check.json"), retiring: retiring)
         }
     }
 
@@ -256,7 +263,7 @@ struct UpgradeIntentStore {
         }
     }
 
-    func transaction<T>(now: Int, startup: Bool = false, _ body: (Files, Snapshot) throws -> T) throws -> T {
+    func transaction<T>(now: Int, startup: Bool = false, prune: Bool = true, _ body: (Files, Snapshot) throws -> T) throws -> T {
         guard AssistantProfile.isDefault else { throw UpgradeRefusal.revoked }
         let replacement: ProfileFileLock
         switch MemoryReplacementLock.shared(waitSeconds: 0) {
@@ -267,7 +274,7 @@ struct UpgradeIntentStore {
         defer { replacement.release() }
         return try withFiles(create: startup) { files in
             if startup { try files.resolveWipe(root: root) }
-            return try body(files, files.snapshot(now: now, prune: true))
+            return try body(files, files.snapshot(now: now, prune: prune))
         }
     }
 
@@ -300,7 +307,8 @@ struct UpgradeIntentStore {
     }
 
     func admit(now: Int, generation: Int, id: String, authority: UpgradeAuthority, token: String?,
-               joinOnly: Bool = false, offerID: String? = nil, bindCurrent: Bool = true) throws -> Admission? {
+               joinOnly: Bool = false, offerID: String? = nil, bindCurrent: Bool = true,
+               terminalRestartPhones: [UpgradeAuthority]? = nil) throws -> Admission? {
         try transaction(now: now) { files, view in
             guard view.epoch.generation == generation else { throw UpgradeRefusal.stale }
             guard view.epoch.accepts(id, now: now) else { throw UpgradeRefusal.token }
@@ -329,6 +337,7 @@ struct UpgradeIntentStore {
                 return Admission(intent: current, excluded: excluded, joined: true)
             }
             var record = UpgradeIntent(id: id, generation: generation, now: now, selection: wanted, authority: authority)
+            if authority == .terminal { record.terminalRestartPhones = terminalRestartPhones }
             if wanted.pending && token != nil { record.displayed = shown }
             if wanted.offerID != nil {
                 record.offer = host.offer

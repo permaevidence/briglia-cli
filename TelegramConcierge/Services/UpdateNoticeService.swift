@@ -255,6 +255,9 @@ final class UpdateNoticeService {
                 guard let p = UpdateNotice.proposals(s, env: env).first,
                       let o = UpdateNotice.observedForRunning(s, env: env) else { return (true, nil) }
                 let destination = deps.destination()
+                // nil is an unknown audience. An empty, known audience
+                // (all phones use the update UI) can consume normally.
+                if destination.channelKind == ChannelKind.phone.rawValue, destination.phones == nil { return (true, nil) }
                 let surface: UpdateNoticeText.Surface = destination.channelKind == nil ? .terminal
                     : destination.channelKind == ChannelKind.app.rawValue ? .app : .chat
                 var critical = false

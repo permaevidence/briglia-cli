@@ -112,10 +112,10 @@ enum PhoneGrantEpoch {
 }
 
 extension UpgradeAuthority {
-    static func serialized<T>(_ grants: [UpgradeIntent.Grant], _ body: () throws -> T) throws -> T {
+    static func serialized<T>(_ grants: [UpgradeIntent.Grant], for step: UpgradeIntent.Kind, _ body: () throws -> T) throws -> T {
         publication.lock()
         defer { publication.unlock() }
-        guard grants.contains(where: { $0.authority.origin == "phone" }) else { return try body() }
+        guard grants.contains(where: { $0.steps.contains(step) && $0.authority.origin == "phone" }) else { return try body() }
         // Initialize the process switch before entering the non-reentrant lock.
         PhoneAppSwitch.initialize()
         var entered = false
@@ -127,8 +127,10 @@ extension UpgradeAuthority {
         } catch {
             // Unreadable settings cannot authorize a publication. Preserve
             // any uncertainty from a write once the critical section began.
-            guard entered else { throw UpgradeRefusal.busy }
-            throw error
+            if entered { throw error }
+            if error is KeychainHelper.StoreDamagedError { throw UpgradeRefusal.busy }
+            // Failure to open or lock the file is a persistent fault.
+            throw UpgradeRefusal.unreadable
         }
     }
 }

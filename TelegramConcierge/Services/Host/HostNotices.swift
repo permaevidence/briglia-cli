@@ -8,6 +8,7 @@ extension ConversationManager {
         if destination.channelKind == ChannelKind.phone.rawValue,
            let service = phoneLink, let link = service.assistantPublicKeyHex, let devices = service.pairedPhones() {
             let epoch = PhoneLinkEpoch.read()
+            guard epoch != PhoneLinkEpoch.unreadableMarker, PhoneGrantEpoch.read() != PhoneLinkEpoch.unreadableMarker else { return destination }
             let wipe = service.snapshot().wipeGeneration
             destination.phones = devices.filter { !$0.updatesUI }.map {
                 UpgradeAuthority.phone($0, link: link, epoch: epoch, wipe: wipe)

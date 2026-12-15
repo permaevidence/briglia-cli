@@ -388,10 +388,13 @@ final class HostQuit {
         defer {
             if !accepted && manager.upgradeParkedFor == nil { manager.resumeAdmission() }
         }
-        await manager.drainUpgradeIngress()
+        // Unlike a command issued inside a poll, a hand-over owns no
+        // Telegram ingress. Include the fetch and durable paused handoff.
+        await manager.drainUpgradeIngress(includingTelegram: true)
         if let reason = await manager.upgradeBusyReason(initiating: true, free: true) { return decide(reason) }
         guard !sealed, !Task.isCancelled, manager.admissionPaused,
-              manager.upgradeParkedFor == nil, !manager.upgradePollingProducers,
+              manager.upgradeParkedFor == nil, !manager.upgradePollingProducers, manager.telegramIngress == 0,
+              manager.browserSettingsAppIngress == 0,
               manager.phoneLink?.upgradeRequestsBusy != true,
               UpgradeWork.shared.revision == work else { return decide("update") }
         return decide(nil)

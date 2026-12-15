@@ -55,6 +55,9 @@ enum HostContractSocket {
         HostQuit.shared.resetForTesting()
         await activity(log, manager: manager)
         await updates(log, manager: manager)
+        #if os(macOS)
+        if adaCLIVersion.hasSuffix("-dev") { checkSignedParent(log) }
+        #endif
         HostContext.setForTesting(nil)
     }
 

@@ -103,6 +103,7 @@ enum UpgradeService {
     struct UpgradeError: LocalizedError {
         let message: String
         var placementBusy = false
+        var rolledBack = false
         var errorDescription: String? { message }
     }
 
@@ -494,16 +495,17 @@ enum UpgradeService {
             // start.
             try runOrThrow(executable.path, ["bundle-check"], currentDirectory: "/")
         } catch {
-            if newBinaryPlaced { try? fm.removeItem(at: executable) }
-            if newBundlePlaced { try? fm.removeItem(at: installedBundle) }
-            if movedBinaryAside { try? fm.moveItem(at: oldBinary, to: executable) }
-            if movedBundleAside { try? fm.moveItem(at: oldBundle, to: installedBundle) }
+            let binaryRemoved = !newBinaryPlaced || (try? fm.removeItem(at: executable)) != nil
+            let bundleRemoved = !newBundlePlaced || (try? fm.removeItem(at: installedBundle)) != nil
+            let binaryReturned = movedBinaryAside && (try? fm.moveItem(at: oldBinary, to: executable)) != nil
+            let bundleReturned = !movedBundleAside || (try? fm.moveItem(at: oldBundle, to: installedBundle)) != nil
             let restored = (!movedBinaryAside || !fm.fileExists(atPath: oldBinary.path))
                 && fm.fileExists(atPath: executable.path)
                 && (!movedBundleAside || fm.fileExists(atPath: installedBundle.path))
             throw UpgradeError(message: restored
                 ? "install failed mid-swap (\(error.localizedDescription)) — previous version restored, still on \(adaCLIVersion)"
-                : "install failed mid-swap (\(error.localizedDescription)) AND restoring the previous version failed — reinstall with the curl installer")
+                : "install failed mid-swap (\(error.localizedDescription)) AND restoring the previous version failed — reinstall with the curl installer",
+                rolledBack: binaryRemoved && bundleRemoved && binaryReturned && bundleReturned && restored)
         }
         try? fm.removeItem(at: oldBinary)
         try? fm.removeItem(at: oldBundle)

@@ -109,7 +109,17 @@ extension UpgradeIntentStore.Files {
         guard directory.flush() else { throw UpgradeIntentStore.Uncertain(operationID: nil) }
         // Retry on startup while the commit witness still exists.
         if pending.generationRepairOnly != true { try TelegramBotService.clearBacklog(in: root) }
-        for name in try names(cleanTemporary: true, wiping: true) { try intents.remove(name) }
+        for name in try names(cleanTemporary: true, wiping: true) {
+            let read = intents.readIdentified(name)
+            guard let data = read.stored.value, let identity = read.identity else {
+                throw UpgradeIntentStore.Repair("intents/" + name)
+            }
+            if let record = try? JSONDecoder().decode(UpgradeIntent.self, from: data),
+               name == record.id + ".json", record.valid {
+                try preserveTransaction(record)
+            }
+            try intents.remove(name, ifStill: identity, contents: data)
+        }
         guard intents.flush() else { throw UpgradeRefusal.unreadable }
         do { try directory.remove("check.json") }
         catch { throw UpgradeIntentStore.Repair("check.json") }

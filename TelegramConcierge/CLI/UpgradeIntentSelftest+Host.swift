@@ -446,6 +446,7 @@ extension HostContractSocket {
         guard let view = try? UpgradeIntentStore.live.startup(now: now) else { return log.check("updates startup", false) }
         let generation = view.epoch.generation
         let id = view.epoch.issue(now: now)
+        await checkUpdateFraming(log, id: id, generation: generation, now: now)
         for verb in ["host_updates_report", "upgrade_request", "upgrade_authorize"] {
             let response = await ask(["type": verb, "origin": "app", "generation": generation, "id": id], reply: verb + "_result")
             log.check("same UID without parent identity refused for \(verb)", response?["refused"] as? String == "revoked")
@@ -456,7 +457,7 @@ extension HostContractSocket {
             log.check("socket generation \(verb)", response?["refused"] as? String == "stale_generation")
         }
         let created = await ask(["type": "upgrade_request", "origin": "terminal", "generation": generation,
-                                 "id": id, "offer_id": NSNull()], reply: "upgrade_request_result")
+                                 "id": id, "token": NSNull(), "offer_id": NSNull()], reply: "upgrade_request_result")
         let got = await ask(["type": "upgrade_get", "generation": generation, "id": id], reply: "upgrade_get_result")
         let stopped = await ask(["type": "upgrade_cancel", "generation": generation, "id": id], reply: "upgrade_cancel_result")
         log.check("terminal wire admission, read and cancel", created?["ok"] as? Bool == true

@@ -512,6 +512,8 @@ final class TerminalSession {
         // decision and this request use the same cancellation flag. After
         // that boundary the worker owns placement through commit/recovery.
         manager.upgradeWorkerClosing = true
+        let hostTasks = Array(manager.upgradeReportTasks.values) + [manager.upgradeHostWait].compactMap { $0 }
+        for task in hostTasks { task.cancel() }
         manager.cancelPendingCheck()
         manager.upgradeRepairTask?.cancel()
         let worker = manager.upgradeExecution
@@ -521,6 +523,7 @@ final class TerminalSession {
         if manager.ordinaryUpgradeRunning { manager.upgradeCancelFlag.set() }
         for task in pending { await task.value }
         await manager.upgradeCoordinatorTask?.value
+        for task in hostTasks { await task.value }
         await worker?.value
     }
 

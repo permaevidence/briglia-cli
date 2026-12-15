@@ -4,15 +4,24 @@ extension UpgradeIntent {
     var line: String {
         if app != nil {
             if pending {
-                if displayed != nil { return "Checking the selected Briglia update… (\(id))" }
-                return "Checking for an engine update… I’ll use what this check finds and the selected Mac app. (\(id))"
+                let cancel = cancellable ? "\n/upgrade cancel \(id)" : ""
+                if displayed != nil { return "Checking the selected Briglia update… (\(id))" + cancel }
+                return "Checking for an engine update… I’ll use what this check finds and the selected Mac app. (\(id))" + cancel
             }
             let parts = orderedSteps.map { step in
                 let name = step.kind == .cli ? "Engine" : "Briglia for Mac"
                 return "\(name) — \(step.publicOutcome ?? step.state.rawValue)"
             }
-            let repair = app?.outcome == "damaged" ? " Reinstall Briglia for Mac." : ""
-            return "Briglia update \(id) — \(outcome ?? "in progress")\n" + parts.joined(separator: "\n") + repair
+            var guidance: [String] = []
+            if waitingFor == "free" { guidance.append("Will finish when \(AssistantName.current()) is free.") }
+            if waitingFor == "host" { guidance.append("Waiting for Briglia for Mac on the computer.") }
+            if cancellable { guidance.append("/upgrade cancel \(id)") }
+            if steps.contains(where: { $0.state == .superseded }) { guidance.append("Briglia’s update changed. Look again.") }
+            if cli?.outcome == "unknown_outcome" || cli?.outcome == "stuck_recovery" {
+                guidance.append("Run briglia upgrade --recover or reinstall with the installer.")
+            }
+            if app?.outcome == "damaged" { guidance.append("Reinstall Briglia for Mac.") }
+            return "Briglia update \(id) — \(outcome ?? "in progress")\n" + (parts + guidance).joined(separator: "\n")
         }
         if pending {
             if let target = displayed?.cli { return "Checking for an update… Only engine \(target.version) is selected. (\(id))" }
@@ -138,10 +147,8 @@ extension ConversationManager {
             } else {
                 requestID = view.epoch.issue(now: now)
             }
-            guard let admission = try store.admit(now: now, generation: generation, id: requestID,
-                                                  authority: authority, token: all ? parts[1] : nil, joinOnly: !phone && !managed) else {
-                throw UpgradeRefusal.busy
-            }
+            let admission = try admitCommandUpgrade(store: store, now: now, generation: generation, id: requestID,
+                                                    authority: authority, token: all ? parts[1] : nil, managed: managed)
             resumeUpgradeIntent()
             if !admission.excluded.isEmpty { Self.phoneUpgradeCode("not_included") }
             await reply(admission.line)
@@ -169,6 +176,19 @@ extension ConversationManager {
             await reply(code == .superseded ? "Briglia’s update changed. Look again. (superseded)" : "Update request refused (\(code.rawValue)).")
             return true
         }
+    }
+
+    func admitCommandUpgrade(store: UpgradeIntentStore, now: Int, generation: Int, id: String,
+                             authority: UpgradeAuthority, token: String?, managed: Bool) throws -> UpgradeIntentStore.Admission {
+        // A bare terminal upgrade announced its successful restart on the
+        // latest channel. Managed execution suppresses the ordinary marker,
+        // so bind the old phones for that one event only.
+        let restartPhones = authority == .terminal && managed && restartNoticeAddress(carried: nil)?.kind == .phone
+            ? releaseDestination(managed: false).phones : nil
+        guard let admission = try store.admit(now: now, generation: generation, id: id,
+                authority: authority, token: token, joinOnly: authority.origin != "phone" && !managed,
+                terminalRestartPhones: restartPhones) else { throw UpgradeRefusal.busy }
+        return admission
     }
 
     func cancelPendingCheck() {

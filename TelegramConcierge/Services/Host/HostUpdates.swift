@@ -98,8 +98,13 @@ struct HostReport: Decodable {
                 && value.range(of: #"^[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?\z"#, options: .regularExpression) != nil
         }
 
+        static let terminal: Set<String> = ["done", "failed", "rolled_back", "damaged", "superseded", "not_opened"]
+        static let states = terminal.union(["wanted", "claimed", "authorizing", "exchanging", "released", "expired"])
+        var closesTransaction: Bool { Self.terminal.contains(state) || state == "released" || state == "expired" }
+
         var valid: Bool {
-            guard claim.map(HostReport.identifier) != false else { return false }
+            guard HostReport.identifier(id), step_gen > 0, Self.states.contains(state),
+                  txn.map(HostReport.identifier) != false, claim.map(HostReport.identifier) != false else { return false }
             // Without a separate outcome the state itself is the code.
             guard let outcome else { return true }
             return state == "failed" ? Self.failureCode(outcome) : outcome == state
@@ -121,6 +126,7 @@ struct HostReport: Decodable {
     }
     var valid: Bool {
         ["ok", "unavailable", "leaving"].contains(updater) && host_api_max > 0
+            && Self.identifier(launch.instance_id) && launch.image > 0 && notices_acked.allSatisfy(Self.identifier)
             && Self.version(app.version) && app.sequence >= 0 && app.offer?.valid != false
             && (app.checked_at ?? 0) >= 0 && ["ok", "failed", "none", "off"].contains(app.check)
             && (app.checked_at == nil) == (app.check == "none") && steps.allSatisfy(\.valid)

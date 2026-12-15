@@ -457,6 +457,11 @@ final class PhoneLinkService: ChatChannel {
     /// is not known: the text was handed over while the files were not
     /// known, and the first recovery that ends usable says what it is for
     /// (nothing of the link can change in between).
+    private enum UpdateText {
+        case ambient
+        case recipient(UpgradeAuthority, availability: Bool)
+    }
+
     private struct Kept {
         var text: String
         var role: LinkEnvelope.Role
@@ -470,6 +475,7 @@ final class PhoneLinkService: ChatChannel {
         /// while other phones were paired since: for those phones alone,
         /// written as ONE entry (one id, one supervision record).
         var devices: [LinkPublicKey]? = nil
+        var update: UpdateText? = nil
     }
 
     /// A send whose own save reported a failure while the files could not
@@ -935,6 +941,43 @@ final class PhoneLinkService: ChatChannel {
         }
     }
 
+    /// Restart announcements use the old ambient address. As for an
+    /// ordinary channel send, only recovery can bind an unknown audience.
+    func announceUpdate(_ text: String) {
+        guard started else { return }
+        guard let phones = pairedPhones(), let link = assistantPublicKeyHex else {
+            keep(Kept(text: text, role: .assistant, only: nil, scope: nil, update: .ambient))
+            return
+        }
+        let epoch = PhoneLinkEpoch.read()
+        let wipe = snapshot().wipeGeneration
+        for phone in phones where !phone.updatesUI {
+            _ = postUpdate(text, to: .phone(phone, link: link, epoch: epoch, wipe: wipe))
+        }
+    }
+
+    /// A proven refusal stays in the same bounded FIFO as other texts.
+    /// Each entry is for one pairing, never the successful siblings. An
+    /// ambiguous save never enters either retry mechanism.
+    func postUpdate(_ text: String, to authority: UpgradeAuthority, availability: Bool = false) -> PhoneLinkOutcome {
+        guard started else { return .refused(.stopped) }
+        if hasKept { flush() }
+        let scope = usable() ? machine.map { Scope($0) } : nil
+        if scope != nil {
+            guard let phone = updateRecipient(authority) else { return .refused(.noPhone) }
+            if !hasKept {
+                let result = post(text, only: phone.key, keepUndetermined: false, supervised: false)
+                switch result {
+                case .refused(.filesNotKnown), .refused(.storage): break
+                default: return result
+                }
+            }
+        }
+        keep(Kept(text: text, role: .assistant, only: nil, scope: scope,
+                  update: .recipient(authority, availability: availability)))
+        return .taken
+    }
+
     private var hasKept: Bool { !held.isEmpty || undetermined != nil }
 
     private func keep(_ item: Kept) {
@@ -1176,6 +1219,32 @@ final class PhoneLinkService: ChatChannel {
             }
             let paired = link.devices
             let meant = paired.filter { scope.audience[$0.key.hex] == $0.pairingGeneration }
+            if let update = next.update {
+                switch update {
+                case .ambient:
+                    guard let identity = assistantPublicKeyHex else { continue }
+                    let epoch = PhoneLinkEpoch.read()
+                    let entries = meant.filter { !$0.updatesUI }.map { phone -> Kept in
+                        var entry = next
+                        entry.update = .recipient(.phone(phone, link: identity, epoch: epoch, wipe: scope.wipe), availability: false)
+                        return entry
+                    }
+                    held.insert(contentsOf: entries, at: 0)
+                case .recipient(let authority, let availability):
+                    guard !(availability && HostUpdates.shared.current.managed),
+                          let device = updateRecipient(authority),
+                          meant.contains(where: { $0.key.hex == device.key.hex }) else { continue }
+                    switch post(next.text, only: device.key, keepUndetermined: false, supervised: false) {
+                    case .refused(.filesNotKnown), .refused(.storage):
+                        held.insert(next, at: 0)
+                        recoverSoon = true
+                        return
+                    case .refused: lostSends += 1
+                    case .taken, .unknown: break
+                    }
+                }
+                continue
+            }
             if let only = next.only {
                 guard meant.contains(where: { LinkText.same($0.key.hex, only.hex) }) else {
                     outdatedSends += 1

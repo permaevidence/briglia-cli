@@ -1663,6 +1663,7 @@ class ConversationManager: ObservableObject {
     var publicationCancellation: UpgradeCancelFlag?
     var unleasedForTesting: (() -> [UnleasedInstances.Finding])?
     var upgradeHostWait: Task<Void, Never>?
+    var upgradeReportTasks: [UUID: Task<Void, Never>] = [:]
     var upgradeExecution: Task<Void, Never>?
     var upgradeDelivery: Task<Void, Never>?
     var upgradeDeliveryAgain = false

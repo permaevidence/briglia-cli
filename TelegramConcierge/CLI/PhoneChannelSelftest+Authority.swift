@@ -101,6 +101,11 @@ extension PhoneManagerLab {
         let detail = "waiting \(waiting) changed \(changed) /status \(refused as Any) /upgrade status \(answer as Any) ambient \(ambient as Any)"
         UpgradeService.restartInterceptForTesting = { [self] in
             let marker = UpgradeService.consumeRestartMarker()
+            let results = UpgradeIntentStore.live.read(now: manager.upgradeClock()).value
+            log.check("ordinary Telegram success recorded before exec",
+                      results?.active == nil && results?.records.contains {
+                          $0.ordinaryOrigin == .telegram && $0.cli?.state == .done && $0.grants.isEmpty
+                      } == true)
             let leaked = shown.filter {
                 $0.contains("XE4 check error") || $0.contains("Updating") || $0.contains("installed — restarting")
             }

@@ -122,9 +122,10 @@ extension ConversationManager {
         }
     }
 
-    func drainUpgradeIngress() async {
+    func drainUpgradeIngress(includingTelegram: Bool = false) async {
         let deadline = ProcessInfo.processInfo.systemUptime + 35
-        while upgradePollingProducers || browserSettingsAppIngress > 0 || phoneLink?.upgradeRequestsBusy == true {
+        while upgradePollingProducers || browserSettingsAppIngress > 0 || phoneLink?.upgradeRequestsBusy == true
+                || (includingTelegram && telegramIngress > 0) {
             guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { return }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }

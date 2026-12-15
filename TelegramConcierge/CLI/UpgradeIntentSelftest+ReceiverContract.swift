@@ -25,7 +25,7 @@ extension UpgradeIntentSelftest {
                 guard let expected = row["result"] as? String, let managed = row["managed"] as? Bool else {
                     throw ContractError.malformed
                 }
-                let actual = try receiveContractRow(row, manager: manager)
+                let actual = try receiveContractRow(row, number: index + 1, manager: manager)
                 log.check(label, actual.result == expected && actual.managed == managed,
                           "expected \(expected), managed=\(managed), got \(actual.result), managed=\(actual.managed)")
             } catch {
@@ -39,7 +39,7 @@ extension UpgradeIntentSelftest {
         case grammar(String, String), after(String), change(String)
     }
 
-    @MainActor private func receiveContractRow(_ row: [String: Any],
+    @MainActor private func receiveContractRow(_ row: [String: Any], number: Int,
                                               manager: ConversationManager) throws -> (result: String, managed: Bool) {
         guard let start = row["start"] as? [String: Any], let request = row["request"] as? [String: Any],
               let generation = start["generation"] as? Int, let managed = start["managed"] as? Bool,
@@ -151,6 +151,14 @@ extension UpgradeIntentSelftest {
         guard let saved = after.snapshot, saved.epoch.generation == generation,
               let resulting = after.host["managed"] as? Bool else {
             throw ContractError.status
+        }
+        if (90...93).contains(number) {
+            let includesApp = number == 91 || number == 93
+            let kinds: [UpgradeIntent.Kind] = includesApp ? [.cli, .app] : [.cli]
+            guard let admitted = saved.find(id), admitted.steps.map(\.kind) == kinds,
+                  admitted.selection.cli == check.selection.cli,
+                  admitted.selection.offerID == (includesApp ? "A" : nil),
+                  admitted.grants.first?.steps == kinds else { throw ContractError.admission }
         }
         if let grammar = row["grammar"] { try checkContractGrammar(grammar, id: id) }
         if row["after"] != nil || row["change"] != nil {

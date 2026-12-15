@@ -134,9 +134,11 @@ extension ConversationManager {
                   let service = phoneLink, let phones = record.phones else { return .dropped }
             var result: UpdateNotice.SendOutcome = .accepted
             for authority in phones {
-                guard let device = service.updateRecipient(authority) else { continue }
-                if case .taken = service.post(record.text, only: device.key, keepUndetermined: false, supervised: false) { continue }
-                result = .ambiguous
+                switch service.postUpdate(record.text, to: authority, availability: true) {
+                case .taken: break
+                case .unknown: result = .ambiguous
+                case .refused: if result == .accepted { result = .dropped }
+                }
             }
             return result
         }

@@ -28,12 +28,11 @@ struct UpgradeStatus {
         }
         var out: [String: Any] = [
             "id": record.id, "steps": steps, "outcome": record.outcome.map { $0 as Any } ?? NSNull(),
-            "waiting_for": record.appReady || (record.appFirst == true && record.cli?.state == .waiting && !record.cliReady)
-                ? "host" as Any : (record.cli?.state == .waiting ? "free" as Any : NSNull())
+            "waiting_for": record.waitingFor.map { $0 as Any } ?? NSNull()
         ]
+        if !compact || !record.active { out["origin"] = record.ordinaryOrigin?.rawValue ?? record.grants.first?.authority.origin }
         if !compact {
             out["aliases"] = record.aliases
-            out["origin"] = record.grants.first?.authority.origin
             out["created"] = record.created
             out["updated"] = record.updated
             out["recipients"] = record.recipients

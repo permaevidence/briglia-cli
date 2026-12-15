@@ -51,6 +51,12 @@ struct HostContractSelftest: AsyncParsableCommand {
     func run() async throws {
         AdaCLI.prepareIO()
         if let role {
+            #if os(macOS)
+            if role == "update-parent", adaCLIVersion.hasSuffix("-dev") {
+                guard HostContractSocket.signedParent() else { throw ExitCode(1) }
+                return
+            }
+            #endif
             await HostContractRoles.run(role, extra)
             return
         }

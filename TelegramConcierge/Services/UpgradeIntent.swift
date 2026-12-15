@@ -126,6 +126,10 @@ struct UpgradeIntent: Codable {
         let event: String
         var state: State
     }
+    enum OrdinaryOrigin: String, Codable { case terminal, telegram }
+    var ordinaryOrigin: OrdinaryOrigin?
+    // Ambient restart recipients of a bare terminal command, never grants.
+    var terminalRestartPhones: [UpgradeAuthority]?
     var deliveries: [Delivery]?
     var evidence: Evidence?
     var barrierID: String?
@@ -167,6 +171,8 @@ struct UpgradeIntent: Codable {
     var appFirst: Bool?
     var claim: String?
     var transactionID: String?
+    // A late receipt can correct the outcome, never reopen authorization.
+    var abandoned: Bool?
     var lastHostAt: Int?
     var missingSince: Int?
     var authorizationImage: HostImage?
@@ -202,6 +208,19 @@ struct UpgradeIntent: Codable {
     // A decodable but inconsistent record also closes admission. In
     // particular, a terminal outcome cannot hide a non-terminal step.
     var valid: Bool {
+        if ordinaryOrigin != nil {
+            guard generation >= 0, created >= 0, updated >= 0, grants.isEmpty, aliases.isEmpty,
+                  exclusions == nil, deliveries == nil, terminalRestartPhones == nil, selection == UpgradeSelection(), displayed == nil,
+                  initialCheck == nil, offer == nil, appFirst == nil, transactionID == nil, claim == nil,
+                  authorizationImage == nil, evidence == nil, barrierID == nil, previousPair == nil,
+                  retryAt == nil, steps.count == 1, let cli, cli.stepGen == 1, outcome == aggregate else { return false }
+            if cli.state == .done { return cli.outcome == "done" }
+            return cli.state == .failed && ["unknown_outcome", "rolled_back", "stuck_recovery", "cancelled_user",
+                "offline", "older_feed", "trust_refused", "no_build", "unwritable", "needs_newer_host",
+                "manifest_invalid", "busy_return"].contains(cli.outcome ?? "")
+        }
+        if let terminalRestartPhones, grants.first?.authority != .terminal ||
+            !terminalRestartPhones.allSatisfy({ $0.origin == "phone" }) { return false }
         if let exclusions, Set(exclusions.keys) != Set(aliases) { return false }
         if let initialCheck, !pending || initialCheck.check != "ok" { return false }
         guard generation >= 0, created >= 0, updated >= 0, (retryAt ?? 0) >= 0,

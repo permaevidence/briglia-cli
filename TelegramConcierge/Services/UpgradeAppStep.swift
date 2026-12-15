@@ -11,6 +11,11 @@ extension UpgradeIntent {
     var appReady: Bool {
         app?.state.terminal == false && (appFirst == true || cli == nil || cli?.state == .done)
     }
+    var waitingFor: String? {
+        if app?.state == .claimed || app?.state == .authorized { return nil }
+        if appReady || (appFirst == true && cli?.state == .waiting && !cliReady) { return "host" }
+        return cli?.state == .waiting ? "free" : nil
+    }
     var cancellable: Bool {
         (cli?.state.terminal == false && !decided) || (app?.state.terminal == false && transactionID == nil)
     }
@@ -74,6 +79,7 @@ extension UpgradeIntent {
     mutating func observeHost(_ managed: Bool, now: Int) {
         guard app?.state.terminal == false else { return }
         if let since = missingSince ?? lastHostAt, since <= now - 86_400 {
+            abandoned = true
             endApp(.failed, "host_gone", now: now)
         } else if managed {
             lastHostAt = now
@@ -84,8 +90,23 @@ extension UpgradeIntent {
     }
 
     mutating func apply(_ report: HostReport, now: Int) {
-        guard report.generation == generation, app?.state.terminal == false else { return }
+        guard report.generation == generation else { return }
         observeHost(report.updater == "ok", now: now)
+        // The dependent CLI step, if any, has already failed. Correct
+        // only the abandoned app outcome, even on the first late report.
+        if app?.outcome == "host_gone", let transactionID,
+           let i = steps.firstIndex(where: { $0.kind == .app }),
+           let receipt = report.steps.first(where: {
+               $0.valid && $0.id == id && $0.step_gen == steps[i].stepGen && $0.txn == transactionID
+                   && ($0.claim == nil || $0.claim == claim) && HostReport.Receipt.terminal.contains($0.state)
+           }) {
+            abandoned = true
+            let code = receipt.outcome ?? receipt.state
+            steps[i].state = receipt.state == "done" ? .done : (code == "superseded" ? .superseded : .failed)
+            steps[i].outcome = code
+            settle(now)
+            return
+        }
         guard let i = steps.firstIndex(where: { $0.kind == .app && !$0.state.terminal }) else { return }
         for receipt in report.steps where receipt.id == id && receipt.step_gen == steps[i].stepGen && appReady {
             guard receipt.valid else { continue }
@@ -99,7 +120,7 @@ extension UpgradeIntent {
                 // An authenticated expired receipt attests that the deadline
                 // passed without exchange and no journal names this txn.
                 guard receipt.state != "expired" || transactionID != nil,
-                      transactionID == nil || transactionID == receipt.txn,
+                      transactionID == receipt.txn,
                       receipt.claim == nil || receipt.claim == claim,
                       steps[i].stepGen < Int.max - 1 else { continue }
                 claim = nil
@@ -144,7 +165,7 @@ extension UpgradeIntent {
         guard request.id == id, request.step_gen == app?.stepGen, request.offer_id == selection.offerID,
               HostReport.identifier(request.claim), HostReport.identifier(request.txn),
               claim == nil || claim == request.claim else { return .superseded }
-        guard app?.outcome != "host_gone" else { return .superseded }
+        guard abandoned != true, app?.outcome != "host_gone" else { return .superseded }
         if let transactionID { return transactionID == request.txn ? nil : .superseded }
         guard app?.state.terminal == false else { return app?.state == .revoked ? .revoked : .superseded }
         guard host.managed, appReady else { return .busy }
@@ -159,7 +180,8 @@ extension UpgradeIntent {
             return .revoked
         case .valid: break
         }
-        // A starter that hasn't already reported its claim binds it here.
+        // §3.3 row 123 permits first binding here for a wanted step.
+        // A previously reported claim must already match (guard above).
         // Release retires the claim for this step generation.
         claim = request.claim
         transactionID = request.txn

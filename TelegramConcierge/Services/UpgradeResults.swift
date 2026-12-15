@@ -1,12 +1,19 @@
 import Foundation
 import BrigliaLink
 
+extension UpgradeIntent {
+    var ambientRestarts: [UpgradeAuthority] {
+        guard cli?.state == .done else { return [] }
+        return (terminalRestartPhones ?? []).filter { phone in !grants.contains { $0.authority == phone } }
+    }
+}
+
 extension ConversationManager {
     func scheduleUpgradeResults(_ view: UpgradeIntentStore.Snapshot) {
         guard !HostQuit.shared.accepted, view.records.contains(where: {
-            let needed = $0.recipients * ($0.cli?.state == .done ? 2 : 1)
+            let restart = $0.cli?.state == .done ? $0.recipients + $0.ambientRestarts.count : 0
             let settled = $0.deliveries?.filter { $0.state != .attempted }.count ?? 0
-            return settled < ($0.active ? ($0.cli?.state == .done ? $0.recipients : 0) : needed)
+            return settled < restart + ($0.active ? 0 : $0.recipients)
         }) else { return }
         guard upgradeDelivery == nil else { upgradeDeliveryAgain = true; return }
         upgradeDeliveryAgain = false
@@ -14,6 +21,9 @@ extension ConversationManager {
             guard let self else { return }
             do {
                 for record in view.records {
+                    for phone in record.ambientRestarts {
+                        try await self.deliverUpgrade(record, event: "restart", to: phone)
+                    }
                     let events = (record.cli?.state == .done ? ["restart"] : []) + (record.active ? [] : ["final"])
                     for event in events {
                         for grant in record.grants where grant.authority.receivesText {
@@ -58,7 +68,12 @@ extension ConversationManager {
             return valid
         }
         guard admitted else { return }
-        let line = event == "restart" ? "Briglia’s engine is updated, back online." : expected.line
+        let line: String
+        if event == "restart", expected.ambientRestarts.contains(authority), let version = expected.selection.cli?.version {
+            line = "✅ Update \(version) installed — Briglia restarted and is back online."
+        } else {
+            line = event == "restart" ? "Briglia’s engine is updated, back online." : expected.line
+        }
         let result = await sendUpgradeLine(line, to: authority)
         try store.transaction(now: upgradeClock()) { files, view in
             guard var record = view.find(expected.id), record.generation == expected.generation,
@@ -91,8 +106,8 @@ extension ConversationManager {
             default: result = .undelivered
             }
         case .phone:
-            if let service = phoneLink, let device = service.updateRecipient(authority) {
-                switch service.post(line, only: device.key, keepUndetermined: false, supervised: false) {
+            if let service = phoneLink {
+                switch service.postUpdate(line, to: authority) {
                 case .taken: result = .delivered
                 case .unknown: result = .uncertain
                 case .refused: result = .undelivered

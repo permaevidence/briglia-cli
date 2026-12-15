@@ -127,6 +127,7 @@ extension PhoneManagerLab {
         await sgStopOrder()
         await sgTwoPhones()
         await updateRouting()
+        await updateParity()
     }
 
     private func sgUpgrade(_ manager: ConversationManager, _ phone: TransportPhone, prior: String) async {

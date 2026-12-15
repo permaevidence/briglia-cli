@@ -1697,7 +1697,15 @@ extension ConversationManager {
     /// UpgradeBarrier+NotRestarted: a missed restart after an update (own
     /// start, or another assistant's upgrade monitor).
     func announceMissedRestart(_ text: String) async {
-        try? await sendText(text, to: formerlyTelegramNoticeAddress)
+        await sendUpdateAnnouncement(text, to: formerlyTelegramNoticeAddress)
+    }
+
+    private func sendUpdateAnnouncement(_ text: String, to address: ChannelAddress?) async {
+        if let target = address ?? replyAddress, target.kind == .phone {
+            phoneLink?.announceUpdate(text)
+        } else {
+            try? await sendText(text, to: address)
+        }
     }
 
     /// `/upgrade` — remote self-update: check the release CDN, swap the
@@ -1721,8 +1729,9 @@ extension ConversationManager {
         upgradeStarting = true
         upgradeCancelFlag.reset()
         upgradeWaitingFor = []
+        var epoch: UpgradeGeneration?
         do {
-            guard try UpgradeCoordinator.ordinaryAdmission(now: upgradeClock()) else {
+            guard try UpgradeCoordinator.ordinaryAdmission(now: upgradeClock(), capture: { epoch = $0 }) else {
                 upgradeStarting = false
                 lock.release()
                 transferred = true
@@ -1733,6 +1742,11 @@ extension ConversationManager {
             try? await sendText("Update request refused (\(error)).")
             return
         }
+        let result = epoch.map {
+            OrdinaryUpgradeResult(epoch: $0, origin: replyAddress?.kind == .telegram ? .telegram : .terminal, started: upgradeClock())
+        }
+        result?.code = "busy_return"
+        defer { if !transferred { result?.save(now: upgradeClock()) } }
         if adaCLIVersion.hasSuffix("-dev") { await upgradeEventForTesting?("ordinary-starting") }
         guard await awaitStartupArchiveRecovery() else { return }
         guard activeRunId == nil, activeProcessingTask == nil else {
@@ -1751,6 +1765,7 @@ extension ConversationManager {
         let phoneValidity = Self.commandCapture?.validity
         let coordinated = CoordinationMode.active
         guard stalledConfirmUpdateId == nil, !upgradeCancelFlag.value, !Task.isCancelled else {
+            result?.code = stalledConfirmUpdateId == nil ? "cancelled_user" : "unwritable"
             try? await sendText("Update cancelled or deferred until storage recovers.")
             return
         }
@@ -1767,14 +1782,17 @@ extension ConversationManager {
             guard let self else { lock.release(); return }
             defer { if admitted { self.endSwitchSensitive() } }
             if self.upgradeCancelFlag.value {
+                result?.code = "cancelled_user"
                 try? await self.sendText("Update cancelled; nothing was installed.", to: address)
             } else if coordinated {
-                await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity)
+                await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity, summary: result)
             } else if let why = UpgradeCoordinator.settlePrevious(.init()) {
+                result?.code = "unknown_outcome"
                 try? await self.sendText(why, to: address)
             } else {
-                await self.standaloneUpgrade(address: address, phoneValidity: phoneValidity)
+                await self.standaloneUpgrade(address: address, phoneValidity: phoneValidity, summary: result)
             }
+            result?.save(now: self.upgradeClock())
             lock.release()
             self.upgradeCoordinatorTask = nil
             self.upgradeWaitingFor = []
@@ -1794,11 +1812,12 @@ extension ConversationManager {
         }
     }
 
-    private func standaloneUpgrade(address: ChannelAddress?, phoneValidity: PhoneRequestValidity?) async {
+    private func standaloneUpgrade(address: ChannelAddress?, phoneValidity: PhoneRequestValidity?, summary: OrdinaryUpgradeResult?) async {
         func say(_ text: String) async { try? await sendText(text, to: address) }
         // A restart needs working storage. Only the polling owner advances
         // the confirmed Telegram cursor.
         guard stalledConfirmUpdateId == nil else {
+            summary?.code = "unwritable"
             await say("✖ Briglia can't persist state to disk right now (writes failing — check disk space); /upgrade is deferred until storage recovers.")
             return
         }
@@ -1825,7 +1844,8 @@ extension ConversationManager {
         var checkedManifest: ReleaseSigning.Manifest? = nil
         let checkResult = await UpgradeService.check(warn: { trustWarnings.append($0) },
                                                      onManifest: { checkedManifest = $0 })
-        if upgradeCancelFlag.value { await say("Update cancelled."); return }
+        summary?.checked(checkResult)
+        if upgradeCancelFlag.value { summary?.code = "cancelled_user"; await say("Update cancelled."); return }
         if let phoneValidity, !phoneValidity.isValid { return }
         for warning in trustWarnings {
             await say(warning)
@@ -1852,6 +1872,7 @@ extension ConversationManager {
             await say("✔ Already up to date (\(version)).")
         case .available(let update):
             guard UpgradeService.installDirWritable() else {
+                summary?.code = "unwritable"
                 await say("""
                 ✖ Briglia is installed in \(UpgradeService.installDir.path), which needs sudo to replace — \
                 and a remote upgrade can't answer a password prompt. Run `briglia upgrade` in a terminal instead.
@@ -1859,12 +1880,13 @@ extension ConversationManager {
                 return
             }
             await say("⬇ Updating \(adaCLIVersion) → \(update.version)…")
-            guard !HostQuit.shared.accepted, !admissionPaused else { return }
+            guard !HostQuit.shared.accepted, !admissionPaused else { summary?.code = "busy_return"; return }
             pauseAdmission()
             defer { resumeAdmission() }
             await drainUpgradeIngress()
             guard !upgradeCancelFlag.value, !HostQuit.shared.accepted,
                   await upgradeBusyReason(initiating: true) == nil else {
+                summary?.code = upgradeCancelFlag.value ? "cancelled_user" : "busy_return"
                 await say("Update cancelled or busy. Nothing was installed.")
                 return
             }
@@ -1876,6 +1898,8 @@ extension ConversationManager {
                     if flag.value { throw UpgradeService.UpgradeError(message: "Update cancelled.") }
                     if let phoneValidity, !phoneValidity.isValid { throw UpgradeService.UpgradeError(message: Self.phoneUpgradeRevokedMessage) }
                 }) { _ in }
+                summary?.code = "done"
+                summary?.save(now: upgradeClock())
                 UpgradeService.writeRestartMarker(version: update.version, channel: restartChannel(carrying: address))
                 saveConversation()
                 await say("✅ \(update.version) installed — restarting now. I'll confirm when I'm back online.")
@@ -1889,6 +1913,9 @@ extension ConversationManager {
                 await settlePhoneLinkBeforeExec()
                 UpgradeService.restartNow()
             } catch {
+                if (error as? UpgradeService.UpgradeError)?.rolledBack == true { summary?.code = "rolled_back" }
+                else if (error as? UpgradeService.UpgradeError)?.placementBusy == true { summary?.code = "busy_return" }
+                else if upgradeCancelFlag.value { summary?.code = "cancelled_user" }
                 await say("✖ Update failed: \(error.localizedDescription)")
             }
         }
@@ -1904,14 +1931,18 @@ extension ConversationManager {
     static let phoneUpgradeRevokedMessage = "the phone that asked for this update was removed or paired again, or its link restarted; nothing was installed"
 
     private func runCoordinatedUpgrade(holding lock: ProfileFileLock, address: ChannelAddress?,
-                                       phoneValidity: PhoneRequestValidity? = nil) async {
+                                       phoneValidity: PhoneRequestValidity? = nil, summary: OrdinaryUpgradeResult?) async {
         func say(_ text: String) async { try? await sendText(text, to: address) }
         let revoked = { phoneValidity.map { !$0.isValid } ?? false }
-        let settings = coordinatorSettings(address: address, phoneValidity: phoneValidity)
+        var settings = coordinatorSettings(address: address, phoneValidity: phoneValidity)
+        summary?.code = "unknown_outcome"
+        var rolledBack = false
+        settings.onRollback = { rolledBack = true }
         if let why = UpgradeCoordinator.settlePrevious(settings) { await say("✖ \(why)"); return }
         var checkedManifest: ReleaseSigning.Manifest?
         var warnings: [String] = []
         let result = await UpgradeService.check(warn: { warnings.append($0) }, onManifest: { checkedManifest = $0 })
+        summary?.checked(result)
         if revoked() { return }
         for w in warnings { await say(w) }
         if let note = Self.upgradeDisplayNote(manifest: checkedManifest, installed: adaCLIReleaseSequence,
@@ -1931,6 +1962,7 @@ extension ConversationManager {
         case .failed(let reason): await say("✖ Update check failed: \(reason)"); return
         }
         guard UpgradeService.installDirWritable() else {
+            summary?.code = "unwritable"
             await say("✖ Briglia is installed in \(UpgradeService.installDir.path), which needs sudo to replace. Run `briglia upgrade` in a terminal instead.")
             return
         }
@@ -1940,7 +1972,11 @@ extension ConversationManager {
             await say("✖ Update failed: \(error.localizedDescription)"); return
         }
         defer { if let tmp = staged.tempDirectory { try? FileManager.default.removeItem(at: tmp) } }
-        guard !upgradeCancelFlag.value else { await say("✖ Update cancelled; nothing was installed."); return }
+        guard !upgradeCancelFlag.value else {
+            summary?.code = "cancelled_user"
+            await say("✖ Update cancelled; nothing was installed.")
+            return
+        }
         if revoked() { return }
         MemberEntry.isCoordinator = true
         defer { MemberEntry.isCoordinator = false }
@@ -1948,6 +1984,8 @@ extension ConversationManager {
         defer { archiveExitPending = false }
         let outcome = await UpgradeCoordinator.run(staged: staged, settings: settings, holding: lock) { [weak self] barrier in
             guard let self else { return }
+            summary?.code = "done"
+            summary?.save(now: self.upgradeClock())
             UpgradeService.writeRestartMarker(version: barrier.targetVersion, kind: .upgrade,
                                               barrierId: barrier.id, oldLease: MemberEntry.current?.uuid,
                                               channel: self.restartChannel(carrying: address))
@@ -1964,11 +2002,16 @@ extension ConversationManager {
             UpgradeService.restartNow()
         }
         switch outcome {
-        case .committed: break
-        case .publicationFailed(let reason): await say("✖ " + reason.rawValue)
-        case .cancelled(let why): await say("✖ Update cancelled: \(why)")
+        case .committed: summary?.code = "done"
+        case .publicationFailed(let reason):
+            summary?.code = reason.rawValue
+            await say("✖ " + reason.rawValue)
+        case .cancelled(let why):
+            if rolledBack { summary?.code = "rolled_back" }
+            else if upgradeCancelFlag.value { summary?.code = "cancelled_user" }
+            await say("✖ Update cancelled: \(why)")
         case .refused(let why): await say("✖ \(why)")
-        case .stuck(let why): await say("✖ \(why)\n\(UpgradeBarrier.stuckMessage)")
+        case .stuck(let why): summary?.code = "stuck_recovery"; await say("✖ \(why)\n\(UpgradeBarrier.stuckMessage)")
         }
     }
 
@@ -1977,7 +2020,7 @@ extension ConversationManager {
     /// back"). Sent to Telegram when configured; the terminal already printed
     /// its own confirmation line.
     func announceUpgradeCompletion(version: String, channel: ChannelAddress? = nil) async {
-        try? await sendText("✅ Update \(version) installed — Briglia restarted and is back online.", to: restartNoticeAddress(carried: channel))
+        await sendUpdateAnnouncement("✅ Update \(version) installed — Briglia restarted and is back online.", to: restartNoticeAddress(carried: channel))
     }
 
     /// Everything after the command token, e.g. "/model kimi-k3" -> "kimi-k3".
