@@ -208,8 +208,8 @@ extension ConversationManager {
         publicationCancellation = cancellation
         defer { publicationCancellation = nil }
         if adaCLIVersion.hasSuffix("-dev"), let scan = unleasedForTesting { settings.unleased = scan }
-        let publication = IntentPublication(id: expected.id, generation: expected.generation, work: work, cancellation: cancellation,
-                                             evidence: evidence, manifest: manifest, clock: upgradeClock)
+        let publication = IntentPublication(id: expected.id, generation: expected.generation, work: work,
+                                             evidence: evidence, manifest: manifest, cancellation: cancellation, clock: upgradeClock)
         settings.publication = publication
         settings.ready = { @MainActor [weak self] in
             guard let self else { return false }
