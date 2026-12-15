@@ -639,7 +639,7 @@ final class AppChatSocketServer {
                 ack(["url": url])
             } catch { nack("Could not open the menu: \(error.localizedDescription)") }
 
-        case "settings_commit", "settings_commit_caller":
+        case "settings_commit", "settings_commit_caller", PreparedChange.routePickerVerb:
             // (`settings_commit_caller`: a change with the caller's own
             // request id, which this owner admits under its commit token;
             // owners before 0.2.78 do not know the type and refuse it.)
@@ -648,7 +648,9 @@ final class AppChatSocketServer {
             // settings writer; never blocks this client's request loop.
             guard let raw = object["change"] as? [String: Any],
                   let data = try? JSONSerialization.data(withJSONObject: raw),
-                  let change = try? PreparedChange.decode(data) else {
+                  let change = try? PreparedChange.decode(data),
+                  (type == PreparedChange.routePickerVerb
+                    ? change.validRoutePickerChange : change.routePickerProvider == nil) else {
                 nack("malformed settings change")
                 return
             }

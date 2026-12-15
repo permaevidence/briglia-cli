@@ -24,9 +24,14 @@ enum RoutePicker {
         let model: String
         let effort: String
         let models: [Model]
+        let profileModel: String
+        let profileEffort: String?
 
         var json: Object {
-            ["id": id, "model": model, "effort": effort, "models": models.map(\.json)]
+            var out: Object = ["id": id, "model": model, "effort": effort, "models": models.map(\.json)]
+            if !profileModel.utf8.elementsEqual(model.utf8) { out["profile_model"] = profileModel }
+            if let profileEffort, profileEffort != effort { out["profile_effort"] = profileEffort }
+            return out
         }
     }
 
@@ -58,6 +63,63 @@ enum RoutePicker {
             && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
     }
 
+    /// Run legacy inference in a disposable overlay. Pre-bind only the
+    /// carriers that reconcile would otherwise give a random ID. Reserve
+    /// both bindings (including dangling ones) and every existing list ID.
+    nonisolated static func projectedStore(_ base: [String: String]) -> [String: String] {
+        let box = SettingsCaptureBox(base: base)
+        SettingsCapture.$current.withValue(box) { ProviderProfiles.migrateActiveProfile() }
+        var store = box.snapshot()
+        if store != base, store[KeychainHelper.llmProviderKey] == LLMProvider.openAICompatible.rawValue {
+            // Never infer a different endpoint over an existing carrier,
+            // or transfer a key from a different Go URL to the fixed one.
+            if store[ProviderProfiles.activeProfileKey] == Profile.custom.rawValue {
+                if let old = HostStoredState.nonEmpty(base, ProviderProfiles.customBaseURLKey),
+                   old != store[ProviderProfiles.customBaseURLKey] {
+                    store = base
+                } else if ProviderServers.carrierState(.custom, base) != nil {
+                    store = base
+                    store[ProviderProfiles.activeProfileKey] = Profile.custom.rawValue
+                } else {
+                    store[ProviderProfiles.customProtocolKey] = base[ProviderProfiles.runtimeProtocolKey]
+                    store[ProviderProfiles.customNativeMediaKey] = base[ProviderProfiles.runtimeNativeMediaKey]
+                }
+            } else if ProviderServers.normalizeBase(base[KeychainHelper.openAICompatibleBaseURLKey] ?? "") != OpenCodeGo.baseURL {
+                store = base
+            } else if ProviderProfiles.keysConfigured(.opencode, value: { HostStoredState.nonEmpty(base, $0) }) {
+                store = base
+                store[ProviderProfiles.activeProfileKey] = Profile.opencode.rawValue
+            }
+        }
+        guard let list = ProviderServers.decode(store) else { return store }
+        let carriers: [Profile] = [.local, .custom]
+        var reserved = Set(list.map(\.id))
+        reserved.formUnion(carriers.compactMap { HostStoredState.nonEmpty(store, ProviderServers.bindingKey($0)) })
+        var seen = Set<String>()
+        for carrier in carriers {
+            let key = ProviderServers.bindingKey(carrier)
+            if let bound = HostStoredState.nonEmpty(store, key), seen.insert(bound).inserted { continue }
+            guard let server = ProviderServers.carrierState(carrier, store) else { continue }
+            let address = ProviderServers.normalizeBase(server.baseURL) ?? ""
+            var salt = 0
+            while true {
+                let digest = OpenRouterPinMap.sha256("route_picker_v1:\(carrier.rawValue):\(salt):\(address)")
+                let id = ProviderServers.idPrefix + String(digest.prefix(8))
+                if reserved.insert(id).inserted { store[key] = id; break }
+                salt += 1
+            }
+        }
+        try? ProviderServers.reconcile(&store)
+        return store
+    }
+
+    nonisolated static func profileEffort(_ profile: Profile) -> String? {
+        if profile == .chatgpt, KeychainHelper.load(key: ChatGPTRoute.routeKey) == "siwc" {
+            return HostStoredState.nonEmpty(KeychainHelper.loadSnapshot(), ChatGPTRoute.siwcEffortKey)
+        }
+        return ProviderProfiles.configuredEffort(profile)
+    }
+
     private static func choices(_ profile: Profile, saved: String) -> [(id: String, label: String)] {
         var items: [(id: String, label: String)]
         switch profile {
@@ -72,56 +134,96 @@ enum RoutePicker {
         return items
     }
 
-    /// Use the command's vocabulary and the transport's per-model rules.
-    /// "default" clears an optional effort. OpenRouter sends high when unset.
+    /// Resolve exactly what the request builder sends. In particular Go's
+    /// chat transport folds the value *after* its cross-protocol adaptation.
+    private static func effectiveEffort(_ raw: String?, profile: Profile, model: String, responses: Bool) -> String {
+        if profile == .local { return "default" }
+        if profile == .openrouter { return raw ?? "high" }
+        if responses {
+            return (profile == .opencode ? OpenCodeGo.compatibleEffort(raw, for: model) : raw) ?? "default"
+        }
+        return OpenRouterService.openAICompatibleChatReasoning(effort: raw, model: model,
+            onOpenCodeRuntime: profile == .opencode).reasoningEffort ?? "default"
+    }
+
     private static func efforts(_ profile: Profile, model: String, responses: Bool) -> [String] {
         if profile == .local { return ["default"] }
         if profile == .openrouter { return ConversationManager.effortLevels(for: .openRouter) }
-        if responses { return ["default"] + ResponsesAdapter.allowedEfforts(model: model) }
-        let levels = ConversationManager.effortLevels(for: .openAICompatible)
-        guard profile == .opencode else { return ["default"] + levels }
+        if responses {
+            let levels = ResponsesAdapter.allowedEfforts(model: model)
+            return ["default"] + levels.filter { effectiveEffort($0, profile: profile, model: model, responses: true) == $0 }
+        }
         var result = ["default"]
-        for level in levels {
-            let fields = OpenRouterService.openAICompatibleChatReasoning(effort: level, model: model, onOpenCodeRuntime: true)
-            if let sent = fields.reasoningEffort, !result.contains(sent) { result.append(sent) }
+        for level in ConversationManager.effortLevels(for: .openAICompatible) {
+            let sent = effectiveEffort(level, profile: profile, model: model, responses: false)
+            if !result.contains(sent) { result.append(sent) }
         }
         return result
     }
 
     private static func row(_ profile: Profile, server: ProviderServers.Server? = nil,
-                            model: String, saved: String?) -> Row? {
-        guard validID(model), profile != .openrouter || OpenRouterPinMap.isValidModelID(model) else { return nil }
-        var current = saved ?? (profile == .openrouter ? "high" : "default")
-        let models = choices(profile, saved: model).map { item -> Model in
-            let responses = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: item.id) == .responses)
-            var levels = efforts(profile, model: item.id, responses: responses)
-            if item.id == model, let saved, !levels.contains(saved) {
-                // Older Go profiles can store a level the transport folds
-                // (e.g. medium on GLM). Keep that choice on its own model.
-                if profile == .opencode {
-                    current = OpenCodeGo.compatibleEffort(saved, for: model) ?? "default"
-                }
-                if !levels.contains(current), !responses, profile != .local,
-                   ConversationManager.effortLevels(for: .openRouter).contains(current) {
-                    levels.append(current)
+                            model savedModel: String, saved: String?, stored: [String: String], active: String?) -> Row? {
+        let id = server.map { "server:" + $0.id } ?? profile.rawValue
+        guard validID(savedModel), saved.map(validID) ?? true,
+              profile != .openrouter || OpenRouterPinMap.isValidModelID(savedModel) else { return nil }
+        var model = savedModel
+        var raw = saved
+        if id == active {
+            let provider = LLMProvider.fromStoredValue(stored[KeychainHelper.llmProviderKey])
+            guard ProviderReadiness.isReady(stored) else { return nil }
+            switch profile {
+            case .openrouter:
+                guard provider == .openRouter else { return nil }
+                model = stored[KeychainHelper.openRouterModelKey] ?? OpenRouterPinMap.implicitDefaultModel
+                raw = HostStoredState.nonEmpty(stored, KeychainHelper.openRouterReasoningEffortKey)
+            case .local:
+                guard provider == .lmStudio else { return nil }
+            default:
+                guard stored[KeychainHelper.llmProviderKey] == LLMProvider.openAICompatible.rawValue,
+                      let runtime = stored[KeychainHelper.openAICompatibleModelKey],
+                      let base = stored[KeychainHelper.openAICompatibleBaseURLKey],
+                      let expected = server?.baseURL ?? ProviderProfiles.configuredEndpoint(profile),
+                      ProviderServers.normalizeBase(base) == ProviderServers.normalizeBase(expected) else { return nil }
+                model = runtime
+                raw = stored[KeychainHelper.openAICompatibleReasoningEffortKey]
+                let wire = ProviderProfiles.runtimeProtocolValue(stored: stored, model: nil)
+                let responses = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: model) == .responses)
+                guard responses ? wire == "responses" : (wire == nil || wire == "" || wire == "chatCompletions") else { return nil }
+                if profile == .chatgpt, !SIWCSelection.selectsSIWC(stored),
+                   stored[KeychainHelper.openAICompatibleApiKeyKey] != stored[ProviderProfiles.subscriptionGenerationKey] {
+                    return nil
                 }
             }
+        }
+        guard validID(model), raw != "default" else { return nil }
+        let responses = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: model) == .responses)
+        let current = effectiveEffort(raw, profile: profile, model: model, responses: responses)
+        var items = choices(profile, saved: savedModel)
+        if !items.contains(where: { $0.id == model }) {
+            items.append((model, HostStoredState.modelLabel(profile, model)))
+        }
+        let models = items.map { item -> Model in
+            let wire = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: item.id) == .responses)
+            var levels = efforts(profile, model: item.id, responses: wire)
+            // A saved max on a pass-through chat endpoint remains selectable.
+            if item.id == model, !wire, current == "max", !levels.contains(current) { levels.append(current) }
             let preferred = profile == .openai || server != nil ? "default" : "high"
             return Model(id: item.id, label: item.label, efforts: levels,
                          defaultEffort: levels.contains(preferred) ? preferred : levels[0])
         }
-        guard models.contains(where: { $0.id == model && $0.efforts.contains(current) }) else { return nil }
-        return Row(id: server.map { "server:" + $0.id } ?? profile.rawValue, model: model, effort: current, models: models)
+        guard models.contains(where: { $0.id.utf8.elementsEqual(model.utf8) && $0.efforts.contains(current) }) else { return nil }
+        return Row(id: id, model: model, effort: current, models: models, profileModel: savedModel, profileEffort: saved)
     }
 
     static func snapshot(_ stored: [String: String]) -> Snapshot {
         SettingsCapture.evaluate(store: stored) {
             var result = Snapshot()
             var routing: Object = [:]
+            let active = ProviderServers.activeServerID(stored).map { "server:" + $0 } ?? ProviderServers.activeProfileRaw(stored)
             for profile in [Profile.openrouter, .chatgpt, .opencode, .openai] {
                 guard let model = ProviderProfiles.configuredModel(profile) else { continue }
                 let official = profile == .chatgpt && SIWCSelection.selectsSIWC(stored)
-                let effort = official ? HostStoredState.nonEmpty(stored, ChatGPTRoute.siwcEffortKey) : ProviderProfiles.configuredEffort(profile)
+                let effort = profileEffort(profile)
                 let textOnly = official ? stored[ChatGPTRoute.siwcTextOnlyKey] == "true" : ProviderProfiles.textOnly(profile)
                 if profile == .chatgpt {
                     if official {
@@ -150,31 +252,37 @@ enum RoutePicker {
                     }
                     routing["scope"] = SubscriptionSharing.scope(stored: stored).rawValue
                 } else if !ProviderProfiles.isConfigured(profile) { continue }
-                guard let row = row(profile, model: model, saved: effort) else { continue }
+                guard let row = row(profile, model: model, saved: effort, stored: stored, active: active) else { continue }
                 result.rows.append(row)
                 if let textOnly { routing[row.id] = textOnly }
             }
 
             // Only project endpoint identity and capabilities into the hash.
             // Neither the serialized server list nor masked keys belong here.
-            let servers = ProviderServers.list(stored) ?? []
-            let savedIDs = Set((ProviderServers.decode(stored) ?? []).map(\.id))
+            let servers = ProviderServers.decode(stored) ?? []
             for server in servers {
-                guard validID(server.id), savedIDs.contains(server.id), servers.filter({ $0.id == server.id }).count == 1,
+                guard validID(server.id), servers.filter({ $0.id == server.id }).count == 1,
                       ProviderServers.normalizeBase(server.baseURL) != nil,
                       !server.keyed || (!OpenRouterPinMap.trimmed(server.apiKey).isEmpty && ProviderServers.keySafe(server.baseURL)),
                       server.wireProtocol == nil || server.responses || server.wireProtocol == ProviderWireProtocol.chatCompletions.rawValue,
                       !server.responses || (try? ResponsesAdapter.endpoint(server.baseURL)) != nil,
-                      let row = row(server.carrier, server: server, model: server.model, saved: server.effort)
+                      let row = row(server.carrier, server: server, model: server.model, saved: server.effort,
+                                    stored: stored, active: active)
                 else { continue }
                 result.rows.append(row)
                 routing[row.id] = ["endpoint": server.baseURL, "keyed": server.keyed, "responses": server.responses,
                                    "native": server.nativeToolMedia ?? true, "text_only": server.textOnly] as Object
             }
-            let active = ProviderServers.activeServerID(stored).map { "server:" + $0 } ?? ProviderServers.activeProfileRaw(stored)
             if result.rows.contains(where: { $0.id == active }) { result.active = active }
             for key in [ProviderProfiles.activeProfileKey, KeychainHelper.llmProviderKey, ProviderProfiles.runtimeProtocolKey,
                         ProviderProfiles.runtimeNativeMediaKey, KeychainHelper.textOnlyModelEnabledKey,
+                        KeychainHelper.openRouterModelKey, KeychainHelper.openRouterReasoningEffortKey,
+                        ProviderProfiles.opencodeModelKey, ProviderProfiles.opencodeReasoningEffortKey,
+                        ProviderProfiles.openaiModelKey, ProviderProfiles.openaiEffortKey,
+                        ProviderProfiles.subscriptionModelKey, ProviderProfiles.subscriptionEffortKey,
+                        ChatGPTRoute.routeKey, ChatGPTRoute.siwcModelKey, ChatGPTRoute.siwcEffortKey,
+                        ChatGPTRoute.siwcGenerationKey, ProviderProfiles.subscriptionGenerationKey,
+                        SubscriptionSharing.accountFingerprintKey,
                         ProviderServers.customBindingKey, ProviderServers.localBindingKey] {
                 routing[key] = stored[key]
             }
@@ -213,21 +321,69 @@ enum RoutePicker {
               let basis = choice["basis"], SIWCStore.wellFormedMAC(basis),
               let provider = choice["provider"], let model = choice["model"], let effort = choice["effort"]
         else { throw invalid }
-        let stored = KeychainHelper.loadSnapshot()
+        let base = KeychainHelper.loadSnapshot()
+        let stored = projectedStore(base)
         let current = snapshot(stored)
         guard basis == current.basis else { throw stale }
         guard let row = current.rows.first(where: { $0.id.utf8.elementsEqual(provider.utf8) }),
               let selected = row.models.first(where: { $0.id.utf8.elementsEqual(model.utf8) }),
               selected.efforts.contains(effort) else { throw invalid }
+        guard let pending = try? SettingsPendingStore.read(), pending.slots.values.allSatisfy(\.isEmpty) else {
+            throw SetupAPICore.APIError(code: "conflict", message: SettingsWriter.pickerPendingMessage)
+        }
 
-        let level: String? = effort == "default" ? nil : effort
-        let changedModel = row.model != model
         try Task.checkCancellation()
+        // Only a validated selection can carry the projection to the writer.
+        // Its expected values still refer to the unprojected on-disk store.
+        capture.recordRoutePicker(provider)
+        let level: String? = effort == "default" ? nil : effort
+        let changedModel = !row.model.utf8.elementsEqual(model.utf8)
+        let savedModel = row.profileModel.utf8.elementsEqual(model.utf8)
+        let editingCurrent = current.active == provider && !changedModel
+        if provider == Profile.chatgpt.rawValue {
+            // These bindings are excluded from the generic route digest.
+            for key in SettingsKeyRoles.maintenanceKeys { _ = capture.load(key) }
+            _ = capture.load(KeychainHelper.openAICompatibleApiKeyKey)
+            if let op = current.official { capture.recordReactivation(op) }
+            else if let login = current.legacy { capture.expectSubscription(login) }
+            else { throw stale }
+        }
+        if editingCurrent, effort == row.effort { return nil }
+        if base != stored {
+            // Inference can copy runtime or carrier credentials into new
+            // slots. Guard their values privately like any transaction.
+            try KeychainHelper.transaction { $0 = stored }
+        }
+        // An effort edit on the running model must not copy a different
+        // remembered model, credential, vision flag or endpoint into use.
+        if editingCurrent, provider != Profile.openrouter.rawValue,
+           stored[KeychainHelper.llmProviderKey] == LLMProvider.openAICompatible.rawValue {
+            try capture.write([KeychainHelper.openAICompatibleReasoningEffortKey: level])
+            if let op = current.official, provider == Profile.chatgpt.rawValue {
+                try capture.write([ChatGPTRoute.siwcGenerationKey: op.projectedGeneration])
+            } else if let login = current.legacy, provider == Profile.chatgpt.rawValue,
+                      stored[ProviderProfiles.subscriptionGenerationKey] != login.generation {
+                try capture.write([ProviderProfiles.subscriptionGenerationKey: login.generation,
+                                   KeychainHelper.openAICompatibleApiKeyKey: login.generation])
+            }
+            if savedModel {
+                let key: String
+                switch Profile(rawValue: provider) {
+                case .opencode: key = ProviderProfiles.opencodeReasoningEffortKey
+                case .openai: key = ProviderProfiles.openaiEffortKey
+                case .chatgpt: key = current.official == nil ? ProviderProfiles.subscriptionEffortKey : ChatGPTRoute.siwcEffortKey
+                default: key = ProviderProfiles.customReasoningEffortKey
+                }
+                try capture.write([key: level])
+                if provider.hasPrefix("server:") { try KeychainHelper.transaction { try ProviderServers.reconcile(&$0) } }
+            }
+            return nil
+        }
         if provider.hasPrefix("server:") {
             let id = String(provider.dropFirst("server:".count))
             do {
                 let server = try ProviderServers.use(id)
-                if server.keyed, effort != row.effort {
+                if server.keyed, effort != effectiveEffort(server.effort, profile: .custom, model: model, responses: server.responses) {
                     try KeychainHelper.saveBatch([ProviderProfiles.customReasoningEffortKey: level,
                                                   KeychainHelper.openAICompatibleReasoningEffortKey: level])
                     try KeychainHelper.transaction { try ProviderServers.reconcile(&$0) }
@@ -266,31 +422,27 @@ enum RoutePicker {
             if row.effort != effort {
                 try KeychainHelper.saveBatch([KeychainHelper.openRouterReasoningEffortKey: level])
             }
+            if editingCurrent { return nil }
         case .opencode:
-            if changedModel {
+            if !savedModel {
                 guard let entry = OpenCodeGo.catalogEntry(for: model) else { throw invalid }
                 try KeychainHelper.saveBatch([ProviderProfiles.opencodeModelKey: model,
                                               ProviderProfiles.opencodeTextOnlyKey: entry.textOnly ? "true" : "false"])
             }
-            if changedModel || row.effort != effort {
+            if !savedModel || effectiveEffort(row.profileEffort, profile: profile, model: model,
+                                              responses: OpenCodeGo.usesResponses(model)) != effort {
                 try KeychainHelper.saveBatch([ProviderProfiles.opencodeReasoningEffortKey: level])
             }
         case .openai:
             try KeychainHelper.saveBatch([ProviderProfiles.openaiEffortKey: level])
         case .chatgpt:
-            // These bindings are excluded from the generic route digest
-            // for automatic maintenance. Here a specific login was chosen.
-            for key in SettingsKeyRoles.maintenanceKeys { _ = capture.load(key) }
             if let op = current.official {
-                capture.recordReactivation(op)
                 try KeychainHelper.saveBatch([ChatGPTRoute.siwcModelKey: model, ChatGPTRoute.siwcEffortKey: level,
                                               ChatGPTRoute.siwcGenerationKey: op.projectedGeneration])
                 guard let delta = SIWCSelection.reactivationDelta(stored: capture.snapshot()) else { throw stale }
                 try KeychainHelper.saveBatch(delta)
                 return nil
             }
-            guard let login = current.legacy else { throw stale }
-            capture.expectSubscription(login)
             try KeychainHelper.saveBatch([ProviderProfiles.subscriptionModelKey: model, ProviderProfiles.subscriptionEffortKey: level])
         case .custom, .local:
             throw invalid

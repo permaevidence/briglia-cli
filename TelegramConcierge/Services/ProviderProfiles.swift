@@ -551,7 +551,7 @@ enum ProviderProfiles {
         // startup (ConversationManager.configure).
     }
 
-    private static func migrateActiveProfile() {
+    static func migrateActiveProfile() {
         guard activeProfile() == nil else { return }
         // fromStoredValue silently defaults to .lmStudio — read raw so an
         // absent key (fresh install) is distinguishable from a real choice.

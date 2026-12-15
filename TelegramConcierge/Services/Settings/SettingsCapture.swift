@@ -30,6 +30,7 @@ final class SettingsCaptureBox: @unchecked Sendable {
     private var identityOp: SettingsIdentityOp?
     private var subscriptionOp: SettingsSubscriptionOp?
     private var siwcReactivation: SIWCSettingsOp?
+    private var routePickerProvider: String?
     private var expectations: [SettingsSubscriptionExpectation] = []
     private var wipeInstall = false
     private var telegramGuard: TelegramRemoveGuard?
@@ -150,6 +151,11 @@ final class SettingsCaptureBox: @unchecked Sendable {
         siwcReactivation = op
     }
 
+    func recordRoutePicker(_ provider: String) {
+        lock.lock(); defer { lock.unlock() }
+        routePickerProvider = provider
+    }
+
     func recordTelegramRemoveGuard(_ guardValue: TelegramRemoveGuard) {
         lock.lock(); defer { lock.unlock() }
         telegramGuard = guardValue
@@ -187,6 +193,7 @@ final class SettingsCaptureBox: @unchecked Sendable {
         change.identity = identityOp
         change.subscription = subscriptionOp
         change.siwc = siwcReactivation
+        change.routePickerProvider = routePickerProvider
         change.subscriptionExpectations = expectations
         change.wipeAgentMailInstall = wipeInstall
         change.telegramRemoveGuard = telegramGuard

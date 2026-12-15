@@ -122,6 +122,9 @@ extension SetupAPICore {
         var payload = okPayload()
         payload["request_id"] = id
         payload["state"] = found.state
+        if found.state == "uncertain" {
+            payload["in_flight"] = doc.callerRequests?.last(where: { $0.id == id })?.state == "in_flight"
+        }
         if let ticket = found.ticket { payload["ticket"] = ticket }
         if let what = found.what { payload["what"] = what }
         if let category = found.category { payload["category"] = category }

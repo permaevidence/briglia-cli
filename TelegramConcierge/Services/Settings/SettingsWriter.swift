@@ -49,6 +49,7 @@ final class SettingsWriter {
         "Your settings changed elsewhere after this was prepared (\(keys.prefix(6).joined(separator: ", "))); nothing was saved — check the current settings and try again."
     }
     nonisolated static let supersededMessage = "changed after you saved it; not applied"
+    nonisolated static let pickerPendingMessage = "Another settings change is waiting. Check it before choosing a route."
 
     enum Policy {
         /// Classify at the decision point: S now, D under the barrier or staged.
@@ -185,7 +186,8 @@ final class SettingsWriter {
         do { try SettingsSupersede.flushUnflushedInvalidations() } catch {
             return .refused(SettingsSupersede.unflushedMessage)
         }
-        if change.isNoop, change.expected.isEmpty, change.subscriptionExpectations.isEmpty, let reply = change.replyObject {
+        if change.routePickerProvider == nil, change.isNoop, change.expected.isEmpty,
+           change.subscriptionExpectations.isEmpty, let reply = change.replyObject {
             return SettingsCommitResult(state: .applied, reply: reply)
         }
         var dMode = policy == .immediate
@@ -269,6 +271,10 @@ final class SettingsWriter {
         if let why = SIWCTypeBoundary.violation(change) { throw SettingsCommitError.refused(why) }
         let ticket = UUID().uuidString
         try SettingsPendingStore.update { doc in
+            // Repeat under the pending-file lock after the barrier wait.
+            if change.routePickerProvider != nil, !doc.slots.values.allSatisfy(\.isEmpty) {
+                throw SettingsCommitError.refused(pickerPendingMessage)
+            }
             var slot = doc.slots[change.category] ?? SettingsPendingStore.Slot()
             if let old = slot.staged {
                 doc.appendResult(.init(ticket: old.ticket, clientRequestId: old.change.id, category: change.category,
@@ -685,6 +691,25 @@ final class SettingsWriter {
             guard epoch == change.epoch else { return .refused(epochMessage, code: "epoch") }
             if let why = admission() { return .refused(why, code: "admission") }
             let current = holding.store
+            if let provider = change.routePickerProvider {
+                guard change.validRoutePickerChange else { return .refused("Malformed route selection.", code: "conflict") }
+                let doc = try SettingsPendingStore.read()
+                if let pending {
+                    guard let claim = doc.slots[pending.category]?.active, claim.ticket == pending.ticket,
+                          claim.attempt == attempt, claim.change.id == change.id else {
+                        return .refused(pickerPendingMessage, code: "conflict")
+                    }
+                } else if !doc.slots.values.allSatisfy(\.isEmpty) {
+                    return .refused(pickerPendingMessage, code: "conflict")
+                }
+                if provider == "chatgpt" {
+                    let directory = SubscriptionSharing.storeDirectory(stored: current).standardizedFileURL.path
+                    guard SIWCSelection.selectsSIWC(current) == (change.siwc != nil),
+                          change.subscriptionExpectations.allSatisfy({
+                              URL(fileURLWithPath: $0.store).standardizedFileURL.path == directory
+                          }) else { return .refused(ChatGPTRoute.chooseAgainMessage, code: "conflict") }
+                }
+            }
             // (0.2.80) A bot removal's displayed-mask guard, against the
             // store as it is now, under its lock: before the generic
             // precondition check (which still runs after it), so a bot

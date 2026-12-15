@@ -82,11 +82,7 @@ struct SetupAPI: AsyncParsableCommand {
         }
         switch verb {
         case "status":
-            // Resolve legacy provider profiles in memory. Identification
-            // must not migrate settings or materialize either root.
-            let snapshot = SettingsCaptureBox(base: KeychainHelper.loadSnapshot())
-            let reply = await SettingsCapture.$current.withValue(snapshot) { await SetupAPICore.status() }
-            respond(reply)
+            respond(await SetupAPICore.status())
         // Host contract: stored facts for a managing program, strictly
         // read-only (HostDiscover); and the Telegram pairing session, a
         // dialogue of JSON lines on stdin and stdout (TelegramPairSession).
@@ -214,6 +210,11 @@ struct SetupAPI: AsyncParsableCommand {
                             : await SubscriptionSetup().perform(request, ownsLease: true)
                 }
                 replacementLock?.release()
+                // A concurrent delivery of this same selector ID can have
+                // reached the owner while we were checking the basis or
+                // the pending slot. Its record takes precedence on retry.
+                if change == nil, request["route_picker"] != nil, let callerID, let callerDigest,
+                   let known = SetupAPICore.knownCallerRequest(callerID, digest: callerDigest) { respond(known) }
                 // A change that does nothing still reaches the owner when it
                 // carries a caller id, so the id is recorded and a late
                 // retry can never apply it after all.
@@ -392,7 +393,13 @@ enum SetupAPICore {
     }
 
     static func status() async -> [String: Any] {
-        ProviderProfiles.ensureMigrated()
+        let projected = RoutePicker.projectedStore(KeychainHelper.loadSnapshot())
+        return await SettingsCapture.$current.withValue(SettingsCaptureBox(base: projected)) {
+            await projectedStatus()
+        }
+    }
+
+    private static func projectedStatus() async -> [String: Any] {
         var payload = base(ok: true)
         payload["version"] = adaCLIVersion
         // Provider operations for a managing program (Mac app plan H11, F10).
@@ -431,7 +438,7 @@ enum SetupAPICore {
             var entry: [String: Any] = ["configured": ProviderProfiles.isConfigured(profile)]
             if let model = ProviderProfiles.configuredModel(profile) { entry["model"] = model }
             if let endpoint = ProviderProfiles.configuredEndpoint(profile) { entry["endpoint"] = endpoint }
-            if let effort = ProviderProfiles.configuredEffort(profile) { entry["effort"] = effort }
+            if let effort = RoutePicker.profileEffort(profile) { entry["effort"] = effort }
             if let masked = ProviderProfiles.maskedKey(profile) { entry["masked_key"] = masked }
             if let textOnly = ProviderProfiles.textOnly(profile) { entry["text_only"] = textOnly }
             if profile == .openrouter, let host = openRouterHostStatus(KeychainHelper.loadSnapshot()) { entry["host"] = host }

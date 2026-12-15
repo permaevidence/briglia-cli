@@ -393,5 +393,6 @@ enum HostContractRoutePicker {
                   && (try? KeychainHelper.strictSnapshot()) == cleared)
         try SIWCSelftest.rewriteBound(store, client) { $0.requiresLogin = true }
         log.check("RP30 no fallback to the still signed-in legacy account", row(status(), "chatgpt").isEmpty)
+        try await corrections(log, store: store, client: client)
     }
 }

@@ -245,11 +245,12 @@ enum SettingsClient {
         // anything is changed (`owner_protocol_unsupported`), instead of
         // committing it without the id's protection.
         let requestType = change.requestDigest == nil ? "settings_commit" : "settings_commit_caller"
+        let verb = change.routePickerProvider == nil ? requestType : PreparedChange.routePickerVerb
         while true {
             do { try stillValid?() } catch { return .refused("this action was superseded; nothing was saved") }
             do {
                 let reply = try await Task.detached {
-                    try OwnerSocket.request(["type": requestType, "change": object], timeout: 300)
+                    try OwnerSocket.request(["type": verb, "change": object], timeout: 300)
                 }.value
                 return SettingsCommitResult(json: reply) ?? SettingsCommitResult(state: .error, message: "malformed owner answer")
             } catch OwnerSocket.Failure.unavailable {

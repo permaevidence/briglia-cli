@@ -196,6 +196,23 @@ struct PreparedChange: Codable {
     /// (`SettingsCallerRequests`). nil for every other change.
     var requestDigest: String?
 
+    /// Also travels with a waiting change, so the owner checks the same
+    /// preconditions again at idle. Forwarding requires a distinct verb.
+    var routePickerProvider: String?
+    static let routePickerVerb = "settings_commit_route_picker_v1"
+
+    var validRoutePickerChange: Bool {
+        guard let provider = routePickerProvider, !provider.isEmpty, origin == "setup-api",
+              category == "ai", acceptPending, SettingsCallerRequests.isValidID(id),
+              let requestDigest, SIWCStore.wellFormedMAC(requestDigest), routeDigest != nil,
+              subscription == nil, identity == nil else { return false }
+        let legacy = subscriptionExpectations.filter { $0.accountFingerprint != nil }
+        if provider != "chatgpt" { return siwc == nil && legacy.isEmpty }
+        if let siwc { return siwc.kind == .reactivate && legacy.isEmpty }
+        return legacy.count == 1 && legacy[0].requireUsable && legacy[0].requireNoPending
+            && !legacy[0].generation.isEmpty && SIWCStore.wellFormedMAC(legacy[0].accountFingerprint ?? "")
+    }
+
     var touchedKeys: Set<String> { Set(writes.keys).union(deletes) }
     var hasAuthEffect: Bool { subscription != nil || siwc?.kind == .activate }
     var isEmpty: Bool { writes.isEmpty && deletes.isEmpty && identity == nil && subscription == nil && siwc == nil && !wipeAgentMailInstall }
