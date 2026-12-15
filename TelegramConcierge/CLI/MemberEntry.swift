@@ -116,7 +116,7 @@ enum MemberEntry {
         MemberLeases.directory(profile: profile, generation: generation)
     }
 
-    static func enter(arguments: [String], settings: UpgradeCoordinator.Settings = .init()) {
+    static func enter(arguments: [String], settings: UpgradeCoordinator.Settings? = nil) {
         guard let role = classify(arguments) else { return }
         // Identification and migration own their own zero-write preflight.
         // Leave pending installs to the command gates (including setup-api's
@@ -134,7 +134,7 @@ enum MemberEntry {
         }
         if role != .recovery {
             guard SoloPublication.enter() else { fail(UpgradeBarrier.updatingMessage, code: 75) }
-            recoverBeforeEntry(role: role, settings: settings)
+            recoverBeforeEntry(role: role, settings: settings ?? .init())
         }
         if CoordinationMode.active { enter(role: role) }
     }
