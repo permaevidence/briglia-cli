@@ -226,15 +226,15 @@ BREAKS = [
     static let setupDefaultHostName = OpenRouterPresets.picker.first!.autoHostName!''',
         '''    static let setupDefaultHost = "together"
     static let setupDefaultHostName = "Together"''')], PIN),
-    ("P83-7 skip the first automatic Cloudflare pin for 1214",
-     "P83 a first pick pins Cloudflare when listed", [(PIN_RULES,
+    ("P83-7 skip the first automatic Fireworks pin for 1214",
+     "P83 a first pick pins Fireworks when listed", [(PIN_RULES,
         '        guard flags.presetHostPin else { return .unchanged }  // row 10',
         '        guard flags.presetHostPin, preset.key != "dsflash1214" else { return .unchanged }  // row 10')], PIN),
     ("P83-8 migration pins an already saved 1214",
      "P83 upgrading with a previously custom 1214 creates no pending pin", [(S + "OpenRouterPinMap.swift",
         '        try OpenRouterPinMap.store(map, into: &store)  // m4',
         '''        if let model, model == "deepseek/deepseek-v4.1-flash-1214" {
-            map.models[model] = Entry(hosts: ["cloudflare"], by: .preset, at: timestamp(now))
+            map.models[model] = Entry(hosts: ["fireworks"], by: .preset, at: timestamp(now))
         }
         try OpenRouterPinMap.store(map, into: &store)  // m4''')], PIN),
 

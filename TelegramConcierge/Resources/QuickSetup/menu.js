@@ -1091,7 +1091,7 @@
   ]; }
   // The OpenRouter setup default, as the server names it.
   function orDefaultLabel() { return (S && S.ai && S.ai.openrouter_default_label) || 'DeepSeek V4.1 Flash 1214'; }
-  function orDefaultHost() { return (S && S.ai && S.ai.openrouter_default_host) || 'Cloudflare'; }
+  function orDefaultHost() { return (S && S.ai && S.ai.openrouter_default_host) || 'Fireworks'; }
   function orIntroduction() {
     var stored = S && S.ai && S.ai.openrouter_stored_label;
     if (stored) return T('Briglia will keep using ', 'Briglia continuerà a usare ') + stored + '.';
@@ -1508,7 +1508,7 @@
     // One inline span: .notice is a flex row, so loose text/bold children would become columns.
     var storedLabel = S.ai.openrouter_stored_label;
     if (!p.configured && (storedLabel || !(S.ai.openrouter_pin || []).length)) {
-      // https://openrouter.ai/api/v1/endpoints/zdr listed Cloudflare for 1214 on 2026-12-14.
+      // https://openrouter.ai/api/v1/endpoints/zdr listed Fireworks for 1214 on 2026-12-14.
       // Setup only pins a confirmed host. Automatic routing makes no retention guarantee.
       var noticeText = storedLabel ? [
         T('Briglia will keep using ', 'Briglia continuerà a usare '), h('b', { text: storedLabel }), '.'

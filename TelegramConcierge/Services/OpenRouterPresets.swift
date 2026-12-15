@@ -14,12 +14,14 @@ enum OpenRouterPresets {
         let autoHostName: String?
     }
 
-    /// Owner decision 2026-12-14 (Telegram 9852). Together does not host
-    /// 1214. With Cloudflare pinned that day, two parallel tool calls worked,
-    /// reasoning replay passed with and without reasoning_content, all 3 of 3
-    /// repeated ~5k-token prefixes hit the prompt cache, and image input worked.
+    /// Owner decision 2026-12-14 (Telegram 9879, replacing 9852's Cloudflare).
+    /// Together does not host 1214. Fireworks is listed at the same price
+    /// and on OpenRouter's ZDR list; with Fireworks pinned that day, two
+    /// parallel tool calls worked, reasoning replay passed with and without
+    /// reasoning_content, 3 of 3 repeated ~5k-token prefixes hit the prompt
+    /// cache, and image input worked.
     private static let dsflash1214 = Preset(key: "dsflash1214", id: "deepseek/deepseek-v4.1-flash-1214",
-        label: "DeepSeek V4.1 Flash 1214", autoHost: "cloudflare", autoHostName: "Cloudflare")
+        label: "DeepSeek V4.1 Flash 1214", autoHost: "fireworks", autoHostName: "Fireworks")
 
     /// The 1017 snapshot auto-pins Together like the old default: on
     /// 2026-10-30 OpenRouter's public endpoint list showed Together serving

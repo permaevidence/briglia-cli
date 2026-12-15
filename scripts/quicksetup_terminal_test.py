@@ -7,7 +7,7 @@ HOME/XDG roots. Scenarios:
   1. interactive over a pipe: answers each prompt as it appears (a wrong
      OpenRouter key first), pairs through a mock /start, skips email, ends
      with Bree's greeting; secrets.json holds the name, OpenRouter on the
-     1214 default pinned to Cloudflare, the Telegram chat, setup complete;
+     1214 default pinned to Fireworks, the Telegram chat, setup complete;
   2. `--yes` with keys only in the environment, --telegram-chat-id and
      --no-tools: no prompt, no getUpdates scan, nothing on stdin;
   3. `--yes` missing keys → exit 2 naming the variables, nothing written;
@@ -68,7 +68,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
         SEEN["paths"].append(self.path)
         if self.path.endswith("/endpoints"):
             return self._send(200, {"data": {"endpoints": [{"provider_name": "Novita", "tag": "novita/fp8"},
-                                                           {"provider_name": "Cloudflare", "tag": "cloudflare"}]}})
+                                                           {"provider_name": "Fireworks", "tag": "fireworks"}]}})
         if self.path.startswith("/openrouter/"):
             return self._send(200 if self._or_ok() else 401, {"data": {"is_free_tier": False, "limit_remaining": 20}})
         m = re.match(r"/telegram/bot([^/]+)/(getMe|getChat|getUpdates)", self.path)
@@ -199,7 +199,7 @@ def scenario_interactive(base):
         check("interactive: every prompt appeared in order", ok, out[-1500:])
         check("interactive: exit 0", rc == 0, f"rc={rc} " + out[-1500:])
         for line in ["── Briglia quick setup ──", "✔ Hi, Sofia. (Your name is also the confirm word for /deleteuserdata.)",
-                     "Checking… ✔ The key works.", "hosted on Cloudflare. Change it anytime with /model or briglia menu.",
+                     "Checking… ✔ The key works.", "hosted on Fireworks. Change it anytime with /model or briglia menu.",
                      "✔ Web search: free with Parallel, no account.", "✔ Reading web pages: free with Jina, no key.",
                      "✔ Bot: @sofia_test_bot", "Now send /start to @sofia_test_bot in Telegram. Waiting…",
                      "✔ Paired with Sofia (@sofia). Only this account can talk to Bree.", "– Email skipped",
@@ -223,9 +223,9 @@ def scenario_interactive(base):
             entry = json.loads(store.get("openrouter_providers_by_model") or "{}").get("models", {}).get(DEFAULT_MODEL)
         except ValueError:
             entry = "corrupt"
-        check("interactive: saved name, OpenRouter on the 1214 default pinned to Cloudflare, chat, setup complete",
+        check("interactive: saved name, OpenRouter on the 1214 default pinned to Fireworks, chat, setup complete",
               store.get("user_name") == "Sofia" and store.get("active_provider_profile") == "openrouter"
-              and store.get("openrouter_model") == DEFAULT_MODEL and (entry or {}).get("hosts") == ["cloudflare"]
+              and store.get("openrouter_model") == DEFAULT_MODEL and (entry or {}).get("hosts") == ["fireworks"]
               and store.get("telegram_chat_id") == CHAT_ID and store.get("cli_setup_complete") == "true"
               and not store.get("openai_transcription_api_key") and not store.get("serper_api_key"),
               json.dumps({k: store.get(k) for k in ("user_name", "active_provider_profile", "openrouter_model", "telegram_chat_id", "cli_setup_complete")}) + " " + str(entry))

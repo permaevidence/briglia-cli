@@ -612,7 +612,7 @@ final class ORPinSuite {
         let menu = TelegramCommandMenu.modelMenu(catalog: .openrouter(rows), profile: "openrouter", current: ds1017)
         check("L the OpenRouter menu: 1214, 1017 and Other, each preset naming its host behaviour",
               menu.rows.map { $0.map(\.data) } == [["bm1:r:dsflash1214"], ["bm1:r:dsflash1017"], ["bm1:m:?"]]
-              && menu.rows[0][0].label.contains("Cloudflare") && menu.rows[1][0].label.hasPrefix("✓ DeepSeek V4.1 Flash 1017")
+              && menu.rows[0][0].label.contains("Fireworks") && menu.rows[1][0].label.hasPrefix("✓ DeepSeek V4.1 Flash 1017")
               && menu.rows[1][0].label.contains("chosen by OpenRouter") && menu.text.contains("older presets")
               && menu.rows.allSatisfy { $0[0].data.utf8.count <= 64 }, "\(menu.rows.map { $0[0].label })")
     }
@@ -682,7 +682,7 @@ final class ORPinSuite {
     /// prompt must fail the check even if the eventual model happens to match.
     func wizard0283() async {
         let replacement = "sk-or-v1-SYNTHETIC-replacement-0283"
-        Pin.fetchOverride = { _, _ in self.endpointsJSON(["cloudflare", "openai"]) }
+        Pin.fetchOverride = { _, _ in self.endpointsJSON(["fireworks", "openai"]) }
         defer { Pin.fetchOverride = nil }
 
         func run(_ label: String, store: [String: String], answers: [String], hidden: [Bool],
@@ -719,10 +719,10 @@ final class ORPinSuite {
         }
 
         check("P83 wizard introduction names the saved model or suggests the available default host",
-              SetupWizard.openRouterIntroduction(store: [:]) == "Briglia starts with DeepSeek V4.1 Flash 1214, suggested host Cloudflare (if available)."
+              SetupWizard.openRouterIntroduction(store: [:]) == "Briglia starts with DeepSeek V4.1 Flash 1214, suggested host Fireworks (if available)."
               && SetupWizard.openRouterIntroduction(store: orStore(model: haiku, key: false)) == "Briglia will keep using Claude Haiku 5.5.")
         await run("fresh", store: [:], answers: ["", replacement], hidden: [false, true], expected: ds1214)
-        check("P83 wizard first save uses the confirmed host", entry(ds1214)?.hosts == ["cloudflare"])
+        check("P83 wizard first save uses the confirmed host", entry(ds1214)?.hosts == ["fireworks"])
         // 0.2.82: Enter, replacement key, blank for the following step.
         // Only the first two lines belong to the OpenRouter prompts.
         await run("retired Haiku", store: orStore(model: haiku), answers: ["", replacement, ""],
@@ -820,10 +820,10 @@ final class ORPinSuite {
         await telegram0283()
         let picker = OpenRouterPresets.picker
         let first = OpenRouterPresets.Preset(key: "dsflash1214", id: ds1214, label: "DeepSeek V4.1 Flash 1214",
-                                             autoHost: "cloudflare", autoHostName: "Cloudflare")
+                                             autoHost: "fireworks", autoHostName: "Fireworks")
         check("P83 setup uses the first picker entry and its host",
               picker.first == first && ProviderProfiles.openRouterSetupDefaultModel == ds1214
-              && Pin.setupDefaultHost == "cloudflare" && Pin.setupDefaultHostName == "Cloudflare"
+              && Pin.setupDefaultHost == "fireworks" && Pin.setupDefaultHostName == "Fireworks"
               && MenuWorkflow.openRouterDefaultLabel == first.label)
         let wizard = SetupWizard.openRouterSelection(store: [:])
         let legacy = SetupWizard.openRouterSelection(store: orStore())
@@ -886,13 +886,13 @@ final class ORPinSuite {
         }
 
         reset(orStore(model: ds1017))
-        let picked = modelChange(ds1214, listing(ds1214, ["parasail", "cloudflare"]))
-        check("P83 a first pick pins Cloudflare when listed",
-              (try? picked.get()) == .pinnedPreset(model: ds1214, slug: "cloudflare")
-              && PM.effectivePin(snap(), model: ds1214) == ["cloudflare"])
+        let picked = modelChange(ds1214, listing(ds1214, ["parasail", "fireworks"]))
+        check("P83 a first pick pins Fireworks when listed",
+              (try? picked.get()) == .pinnedPreset(model: ds1214, slug: "fireworks")
+              && PM.effectivePin(snap(), model: ds1214) == ["fireworks"])
         reset(orStore(model: ds1017))
         let skipped = modelChange(ds1214, listing(ds1214, ["parasail"]))
-        check("P83 a first pick without Cloudflare saves 1214 unpinned",
+        check("P83 a first pick without Fireworks saves 1214 unpinned",
               (try? skipped.get()) != nil && PM.effectiveORModel(snap()) == ds1214 && entry(ds1214) == nil
               && PM.effectivePin(snap(), model: ds1214) == nil)
         reset(orStore(model: ds1214))
@@ -986,7 +986,7 @@ final class ORPinSuite {
               [pinA, toB, pinB, backA, off, remembered].joined(separator: " | "))
         let listingMenu = await say("/model")
         check("MF terminal /model on OpenRouter lists the presets with their host behaviour",
-              listingMenu.contains(ds1214) && listingMenu.contains("Cloudflare") && !listingMenu.contains(haiku)
+              listingMenu.contains(ds1214) && listingMenu.contains("Fireworks") && !listingMenu.contains(haiku)
               && listingMenu.contains(ds1017) && listingMenu.contains("Together") && listingMenu.contains("older presets"), listingMenu)
     }
 

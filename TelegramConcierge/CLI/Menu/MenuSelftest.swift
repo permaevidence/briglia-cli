@@ -121,7 +121,7 @@ final class MenuFakeWorld: @unchecked Sendable {
     var loginBlock: MenuLoginBlock?
     /// OpenRouter host lists by model (tags); a model not listed here is
     /// served by these two only. `orHostsFail` makes every listing fail.
-    var orHosts: [String: [String]] = [MenuWorkflow.openRouterDefaultModel: ["novita/fp8", "cloudflare", "deepinfra/fp8"]]
+    var orHosts: [String: [String]] = [MenuWorkflow.openRouterDefaultModel: ["novita/fp8", "fireworks", "deepinfra/fp8"]]
     var orHostsFail = false
     /// Delays the listing until released (stale-basis interleavings).
     var orHostsHold: MenuGate?

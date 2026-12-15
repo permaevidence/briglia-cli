@@ -49,7 +49,7 @@ GOOD = {"serper": "srp-good-0123456789abcdef", "jina": "jina_good_0123456789abcd
         "opencode": "oc-good-0123456789abcdef", "openrouter": "sk-or-good-0123456789abcdef"}
 OC_MODELS = [{"id": "glm-5.3-flash", "label": "GLM 5.3 Flash", "recommended": True}, {"id": "kimi-k3", "label": "Kimi K3"},
              {"id": "qwen3.8-max", "label": "Qwen 3.8 Max"}]
-OR_KNOWN = [("dsflash1214", "deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "Cloudflare"),
+OR_KNOWN = [("dsflash1214", "deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "Fireworks"),
               ("dsflash1017", "deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017", "Together"),
               ("default", "deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "Together"),
               ("haiku55", "anthropic/claude-haiku-5.5", "Claude Haiku 5.5", "Google Vertex"),
@@ -413,7 +413,7 @@ def main():
               page.locator(".lanecard").count() == 4 and "sel" in page.get_attribute(".lanecard[data-lane=openrouter]", "class")
               and page.get_attribute(".lanecard >> nth=0", "data-lane") == "openrouter"
               and page.is_visible(".lanecard[data-lane=openrouter] >> text=Recommended")
-              and "DeepSeek V4.1 Flash 1214, suggested host Cloudflare (if available)." in page.inner_text(".lanecard[data-lane=openrouter]")
+              and "DeepSeek V4.1 Flash 1214, suggested host Fireworks (if available)." in page.inner_text(".lanecard[data-lane=openrouter]")
               and not page.is_visible(".lanecard[data-lane=chatgpt] >> text=Easiest") and "sel" not in page.get_attribute(".lanecard[data-lane=chatgpt]", "class"))
         shot(page, "00b-lanes")
         # ChatGPT stays available: pick it for the rest of this walk-through.
@@ -608,7 +608,7 @@ def main():
         page.wait_for_selector("text=Come deve ragionare Briglia?")
         check("the AI choice is in Italian too, OpenRouter marked Consigliato",
               page.is_visible(".lanecard[data-lane=openrouter] >> text=Consigliato")
-              and "DeepSeek V4.1 Flash 1214, host suggerito Cloudflare (se disponibile)." in page.inner_text(".lanecard[data-lane=openrouter]"))
+              and "DeepSeek V4.1 Flash 1214, host suggerito Fireworks (se disponibile)." in page.inner_text(".lanecard[data-lane=openrouter]"))
         page.click(".lanecard[data-lane=chatgpt]")
         page.click("#lane-continue")
         page.wait_for_selector("text=Configuriamo Briglia")
@@ -754,13 +754,13 @@ def main():
                   and page.eval_on_selector("#or-default", "e => e.childNodes.length === 1 && e.firstChild.tagName === 'SPAN'")
                   and page.locator("#or-default > span > b").all_text_contents() == bold)
 
-        default_bold = ["DeepSeek V4.1 Flash 1214", "Cloudflare"]
-        check_or_notice("Briglia will use DeepSeek V4.1 Flash 1214. Suggested host: Cloudflare, which OpenRouter lists as Zero Data Retention. "
+        default_bold = ["DeepSeek V4.1 Flash 1214", "Fireworks"]
+        check_or_notice("Briglia will use DeepSeek V4.1 Flash 1214. Suggested host: Fireworks, which OpenRouter lists as Zero Data Retention. "
                         "If it isn't available, OpenRouter picks the host. You can change it later.", default_bold)
         shot(page, "65-openrouter-default")
         page.click("#lang-switch [aria-label=Italiano]")
         page.wait_for_selector("text=Collega OpenRouter")
-        check_or_notice("Briglia userà DeepSeek V4.1 Flash 1214. Host suggerito: Cloudflare, che OpenRouter indica come Zero Data Retention. "
+        check_or_notice("Briglia userà DeepSeek V4.1 Flash 1214. Host suggerito: Fireworks, che OpenRouter indica come Zero Data Retention. "
                         "Se non è disponibile, è OpenRouter a scegliere l'host. Puoi cambiarlo più tardi.", default_bold)
         page.click("#lang-switch [aria-label=English]")
         page.wait_for_selector("text=Connect OpenRouter")
@@ -901,7 +901,7 @@ def main():
               and "sel" in (cards.nth(0).get_attribute("class") or "")
               and page.is_visible("#or-other") and not page.is_visible("#f-or-model"), str(shown))
         check("picker: the per-model host toggle offers Briglia's host and Let OpenRouter choose",
-              page.is_visible("#or-host-briglia >> text=Briglia’s host (Cloudflare)") and page.is_visible("#or-host-auto"))
+              page.is_visible("#or-host-briglia >> text=Briglia’s host (Fireworks)") and page.is_visible("#or-host-auto"))
         page.click("#or-presets .choice[data-model='deepseek/deepseek-v4.1-flash-1017']")
         page.wait_for_selector("text=Briglia now thinks with deepseek/deepseek-v4.1-flash-1017 on OpenRouter.")
         pm = [c for c in o.calls if c.get("action") == "provider_model"][-1]

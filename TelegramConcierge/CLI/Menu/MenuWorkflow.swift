@@ -517,7 +517,7 @@ final class MenuWorkflow {
     var lane: MenuLane { plannedLane ?? activeLane ?? fallbackLane }
 
     /// The lane a new user is steered to (owner 2026-10-15): OpenRouter
-    /// (DeepSeek V4.1 Flash 1214, pinned to Cloudflare) on a fresh install —
+    /// (DeepSeek V4.1 Flash 1214, pinned to Fireworks) on a fresh install —
     /// nothing active, no provider set up by `briglia setup`, never signed
     /// in to ChatGPT. Every existing setup keeps the old ChatGPT fallback.
     var fallbackLane: MenuLane {
@@ -1907,7 +1907,7 @@ final class MenuWorkflow {
         // OpenRouter: the host pin is decided by setup-api's one model/pin
         // rule (OpenRouterProviderPin.reconcile) inside the same locked
         // write as the profile. A NEW setup on the default model asks for
-        // the default host (Cloudflare). The host list is read here, before
+        // the default host (Fireworks). The host list is read here, before
         // the settings barrier, and handed over.
         var extra: [String: Any] = [:]
         if lane == .openrouter {

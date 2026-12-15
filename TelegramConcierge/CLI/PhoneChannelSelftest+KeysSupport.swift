@@ -208,7 +208,7 @@ extension PhoneManagerLab {
     /// The fake host listing (no request leaves for OpenRouter).
     static func kpHosts(_ env: inout MenuEnvironment) {
         env.openRouterHosts = { _, _ in
-            .success([OpenRouterProviderPin.Endpoint(providerName: "Cloudflare", tag: "cloudflare", promptUSDPerM: 0.1, completionUSDPerM: 0.2,
+            .success([OpenRouterProviderPin.Endpoint(providerName: "Fireworks", tag: "fireworks", promptUSDPerM: 0.1, completionUSDPerM: 0.2,
                                                      cacheReadUSDPerM: nil, contextLength: 131072, uptimeLast30m: 99.9, status: 0)])
         }
     }
