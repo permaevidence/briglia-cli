@@ -1835,7 +1835,8 @@ extension ConversationManager {
 
         // The prompt can precede runtime convergence. Its idle gate needs
         // open admission, so wait only here, never inside the pause.
-        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        // Allow for Playwright's normal 30s handshake deferral plus time for verification.
+        let deadline = ProcessInfo.processInfo.systemUptime + 45
         while UpgradeReadiness.convergence > 0 {
             let left = deadline - ProcessInfo.processInfo.systemUptime
             guard left > 0, stillWanted(), !admissionPaused, stalledConfirmUpdateId == nil,
