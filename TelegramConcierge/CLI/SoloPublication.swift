@@ -46,18 +46,23 @@ enum UpgradeFiles {
     static func take(_ url: URL, shared: Bool = false, waitSeconds: Double = 0) -> ProfileFileLock.Outcome {
         do {
             let dir = try folder(url.deletingLastPathComponent(), create: true)
-            let result = dir.lockOutcome(url.lastPathComponent, waitSeconds: waitSeconds, create: true, shared: shared)
-            if case .acquired(let lock) = result {
-                lock.verifyName = { [fd = lock.fd] in
-                    var held = stat(), named = stat()
-                    return dir.stillNamed() && fstat(fd, &held) == 0 && held.st_nlink == 1
-                        && fstatat(dir.descriptor, url.lastPathComponent, &named, AT_SYMLINK_NOFOLLOW) == 0
-                        && HostDir.FileIdentity(held) == HostDir.FileIdentity(named)
-                }
-                guard lock.verifyName() else { lock.release(); return .failed("update lock changed") }
-            }
-            return result
+            return take(url, in: dir, waitSeconds: waitSeconds, create: true, shared: shared)
         } catch { return .failed("Cannot open the update folder safely.") }
+    }
+
+    fileprivate static func take(_ url: URL, in dir: HostDir, waitSeconds: Double,
+                                 create: Bool, shared: Bool) -> ProfileFileLock.Outcome {
+        let result = dir.lockOutcome(url.lastPathComponent, waitSeconds: waitSeconds, create: create, shared: shared)
+        if case .acquired(let lock) = result {
+            lock.verifyName = { [fd = lock.fd] in
+                var held = stat(), named = stat()
+                return dir.stillNamed() && fstat(fd, &held) == 0 && held.st_nlink == 1
+                    && fstatat(dir.descriptor, url.lastPathComponent, &named, AT_SYMLINK_NOFOLLOW) == 0
+                    && HostDir.FileIdentity(held) == HostDir.FileIdentity(named)
+            }
+            guard lock.verifyName() else { lock.release(); return .failed("update lock changed") }
+        }
+        return result
     }
 
     static func remove(_ url: URL) throws {
@@ -76,6 +81,27 @@ enum SoloPublication {
     static func enter() -> Bool {
         if let session { return session.verifyName() }
         guard case .acquired(let lock) = UpgradeFiles.take(path, shared: true) else { return false }
+        session = lock
+        return true
+    }
+
+    /// Only confirmed absence permits a solo diagnostic without a lock.
+    /// An existing lock must pass normal shared admission in the same
+    /// directory, without recreating anything that disappears.
+    static func enterDiagnostic() -> Bool {
+        if let session { return session.verifyName() }
+        let dir: HostDir
+        do {
+            dir = try UpgradeFiles.folder(path.deletingLastPathComponent(), create: false)
+        } catch UpgradeFiles.Missing.directory { return true }
+        catch { return false }
+        var info = stat()
+        if fstatat(dir.descriptor, path.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            return errno == ENOENT && dir.stillNamed()
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              case .acquired(let lock) = UpgradeFiles.take(path, in: dir, waitSeconds: 0, create: false, shared: true)
+        else { return false }
         session = lock
         return true
     }

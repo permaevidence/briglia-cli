@@ -423,11 +423,15 @@ enum IdentityMigration {
         do {
             try StoragePaths.ensureRootsChecked()
         } catch {
-            print("✖ Storage root cannot be used: \(error)\n"
-                  + "  Both `\(StoragePaths.configRootDisplay)` and `\(StoragePaths.dataRootDisplay)` must be directories owned by you "
-                  + "— move the offending object aside and retry. Diagnostics (`briglia doctor`) work meanwhile.")
+            reportStorageError(error)
             throw ExitCode(2)
         }
+    }
+
+    static func reportStorageError(_ error: Error) {
+        print("✖ Storage root cannot be used: \(error)\n"
+              + "  Both `\(StoragePaths.configRootDisplay)` and `\(StoragePaths.dataRootDisplay)` must be directories owned by you "
+              + "— move the offending object aside and retry. Diagnostics (`briglia doctor`) work meanwhile.")
     }
 
     // MARK: - Persona bridge (plan §4.4)

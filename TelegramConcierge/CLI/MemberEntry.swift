@@ -116,6 +116,26 @@ enum MemberEntry {
         MemberLeases.directory(profile: profile, generation: generation)
     }
 
+    /// Both service and toolchain default to status. An explicit toolchain
+    /// status may also name a pack and take --json or --packs.
+    private static func isDiagnostic(_ arguments: [String]) -> Bool {
+        switch arguments.first {
+        case "doctor": return true
+        case "service": return arguments.count == 1 || arguments == ["service", "status"]
+        case "toolchain":
+            let tail = arguments.dropFirst()
+            return tail.first == "status" || tail.allSatisfy { $0 == "--json" || $0 == "--packs" }
+        default: return false
+        }
+    }
+
+    /// Follow a relocated root, without opening a file or FIFO. Lookup
+    /// failures alone do not establish that the root is a non-directory.
+    private static func isNonDirectory(_ root: URL) -> Bool {
+        var info = stat()
+        return stat(root.path, &info) == 0 && info.st_mode & S_IFMT != S_IFDIR
+    }
+
     static func enter(arguments: [String], settings: UpgradeCoordinator.Settings? = nil) {
         guard let role = classify(arguments) else { return }
         // Identification and migration own their own zero-write preflight.
@@ -123,13 +143,28 @@ enum MemberEntry {
         // structured refusal). No member or publication directory yet.
         if arguments == ["setup-api", "status"] || arguments == ["setup-api", "migrate"] ||
             ["migrate", "__migrate-run", "__migrate-probe", "__migrate-gate"].contains(arguments.first ?? "") { return }
+        let diagnostic = isDiagnostic(arguments)
         let migration = IdentityMigration.status()
         if migration.pending {
             // Diagnostics remain usable. API verbs have their own JSON
             // migration_needed response, including the service verbs.
-            if arguments.first == "setup-api" || arguments.first == "doctor" ||
-                arguments == ["service", "status"] || arguments == ["toolchain", "status"] { return }
+            if arguments.first == "setup-api" || diagnostic { return }
             print(IdentityMigration.pendingMessage(migration))
+            exit(2)
+        }
+        if diagnostic, AssistantProfile.isDefault, !CoordinationMode.active {
+            // A non-directory cannot contain a publication lock. Let doctor
+            // report it. Solo diagnostics never create state or run recovery.
+            if arguments.first == "doctor", isNonDirectory(StoragePaths.dataRoot) { return }
+            guard SoloPublication.enterDiagnostic() else { fail(UpgradeBarrier.updatingMessage, code: 75) }
+            if !CoordinationMode.active { return }
+        }
+        if arguments.first == "trigger", AssistantProfile.isDefault,
+           let root = [StoragePaths.configRoot, StoragePaths.dataRoot].first(where: isNonDirectory) {
+            // Publication itself needs the data root. Diagnose a bad root
+            // before attempting admission, without creating or tightening it.
+            IdentityMigration.reportStorageError(PrivateStorage.StorageError(
+                description: "cannot create directory \(root.path): \(root.path) exists and is not a directory"))
             exit(2)
         }
         if role != .recovery {
