@@ -182,6 +182,91 @@ extension UpgradeIntentSelftest {
                     && a.intent.grants.count == 1 && b.intent.aliases.count == cases.count)
     }
 
+    func publicationChecks(_ log: HostCheckLog) throws {
+        let store = try isolatedStore()
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let now = Self.instant
+        let epoch = try store.startup(now: now).epoch
+        let id = epoch.issue(now: now)
+        let manifest = Self.manifest()
+        let selection = UpgradeObservation.verified(manifest, now: now, floor: nil).selection
+        guard let target = selection.cli else { throw ExitCode(1) }
+        let pair = UpgradeBarrier.Identity(binarySHA256: String(repeating: "a", count: 64),
+                                           bundleHash: String(repeating: "b", count: 64))
+        let evidence = UpgradeIntent.Evidence(target: target, pair: pair, executable: store.root.appendingPathComponent("cli").path)
+        var attempts = 0
+        let publication = IntentPublication(id: id, generation: epoch.generation, work: 0, evidence: evidence,
+                                             manifest: manifest, cancellation: UpgradeCancelFlag(),
+                                             clock: { attempts += 1; return now + attempts })
+        var installing = UpgradeIntent(id: id, generation: epoch.generation, now: now, selection: selection, authority: .terminal)
+        installing.evidence = evidence
+        installing.barrierID = publication.barrierID
+        installing.steps[0].state = .installing
+        try store.transaction(now: now) { files, _ in try files.save(installing) }
+
+        let url = store.root.appendingPathComponent("upgrade/intents/\(id).json")
+        func hold() throws -> ProfileFileLock {
+            let lock = store.root.appendingPathComponent("upgrade/intents.lock")
+            guard case .acquired(let held) = ProfileFileLock.take(lock) else { throw ExitCode(1) }
+            return held
+        }
+        var waits: [useconds_t] = []
+        let before = try Data(contentsOf: url)
+        let persistent = try hold()
+        defer { persistent.release() }
+        let busy = refuses(.busy) { try publication.placed(in: store) { waits.append($0) } }
+        persistent.release()
+        let after = try Data(contentsOf: url)
+        log.check("persistent intents.lock contention leaves installing unchanged after five waits",
+                  busy && attempts == 6 && waits == Array(repeating: 10_000, count: 5)
+                    && before == after && store.read(now: now).value?.active?.cli?.state == .installing)
+
+        attempts = 0
+        waits.removeAll()
+        let reader = try hold()
+        defer { reader.release() }
+        try publication.placed(in: store) { delay in
+            waits.append(delay)
+            reader.release()
+            guard case .acquired(let replacement) = MemoryReplacementLock.tryExclusive() else { throw ExitCode(1) }
+            replacement.release()
+        }
+        let saved = try store.lookup(now: now, id: id)?.intent
+        log.check("brief intents.lock contention publishes restart_pending for the matching intent",
+                  attempts == 2 && waits == [10_000] && saved?.id == id && saved?.generation == epoch.generation
+                    && saved?.barrierID == publication.barrierID && saved?.evidence == evidence
+                    && saved?.cli?.state == .restartPending && saved?.updated == now + 2)
+
+        attempts = 0
+        waits.removeAll()
+        let duplicate = refuses(.stale) { try publication.placed(in: store) { waits.append($0) } }
+        log.check("restart_pending is never published twice",
+                  duplicate && attempts == 1 && waits.isEmpty && store.read(now: now).value?.active?.updated == now + 2)
+
+        try store.transaction(now: now) { files, _ in try files.save(installing) }
+        attempts = 0
+        waits.removeAll()
+        let held = try hold()
+        defer { held.release() }
+        let stale = refuses(.stale) {
+            try publication.placed(in: store) { delay in
+                waits.append(delay)
+                held.release()
+                var superseded = installing
+                superseded.finish(.superseded, code: "superseded", now: now + 1)
+                try store.transaction(now: now + 1) { files, _ in try files.save(superseded) }
+            }
+        }
+        log.check("publication retry leaves a superseded intent untouched",
+                  stale && attempts == 2 && waits == [10_000] && store.read(now: now).value?.find(id)?.cli?.state == .superseded)
+
+        attempts = 0
+        waits.removeAll()
+        let missing = UpgradeIntentStore(root: store.root.appendingPathComponent("missing"))
+        let unreadable = refuses(.unreadable) { try publication.placed(in: missing) { waits.append($0) } }
+        log.check("unreadable intent store fails publication without retry", unreadable && attempts == 1 && waits.isEmpty)
+    }
+
     func durabilityChecks(_ log: HostCheckLog) throws {
         let store = try isolatedStore()
         let now = Self.instant

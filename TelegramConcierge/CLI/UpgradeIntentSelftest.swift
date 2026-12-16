@@ -97,6 +97,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         try directoryChecks(log)
         try selectionChecks(log)
         try durabilityChecks(log)
+        try publicationChecks(log)
         try await workerChecks(log)
         try await executionChecks(log)
         try await commandChecks(log)

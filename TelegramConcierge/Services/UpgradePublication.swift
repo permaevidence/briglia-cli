@@ -199,11 +199,16 @@ struct IntentPublication {
         catch { return .trust }
     }
 
-    private func advance(_ state: UpgradeIntent.State) throws {
+    private func advance(_ state: UpgradeIntent.State, in store: UpgradeIntentStore = .live) throws {
         let now = clock()
-        try UpgradeIntentStore.live.transaction(now: now) { files, view in
+        try store.transaction(now: now) { files, view in
             guard var record = view.active, record.id == id, record.generation == generation,
                   record.barrierID == barrierID else { throw UpgradeRefusal.stale }
+            if state == .restartPending {
+                guard view.epoch.generation == generation, record.cli?.state == .installing,
+                      record.evidence == evidence, record.evidence?.target.contentDigest == evidence.target.contentDigest,
+                      record.selection.cli == evidence.target else { throw UpgradeRefusal.stale }
+            }
             record.steps[0].state = state
             record.updated = now
             try files.save(record)
@@ -213,8 +218,19 @@ struct IntentPublication {
         try advance(.installing)
         UpgradeJournal.killPoint("installing")
     }
-    func placed() throws {
-        try advance(.restartPending)
+    func placed(in store: UpgradeIntentStore = .live,
+                wait: (useconds_t) throws -> Void = { _ = usleep($0) }) throws {
+        // Only lock acquisition can report busy here. Each transaction has
+        // released both locks before we wait. Leave uncertain writes to recovery.
+        let retries = 5
+        for attempt in 0...retries {
+            do {
+                try advance(.restartPending, in: store)
+                break
+            } catch UpgradeRefusal.busy where attempt < retries {
+                try wait(10_000)
+            }
+        }
         UpgradeJournal.killPoint("restart_pending")
     }
 }
