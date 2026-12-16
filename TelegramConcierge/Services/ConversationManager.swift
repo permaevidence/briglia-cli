@@ -1651,6 +1651,9 @@ class ConversationManager: ObservableObject {
     var upgradeCoordinatorTask: Task<Void, Never>?
     var upgradeStarting = false
     var ordinaryUpgradeRunning: Bool { upgradeStarting || upgradeCoordinatorTask != nil }
+    /// Keep the poller on controls even during the standalone feed check,
+    /// before the installer can close admission.
+    var standaloneTelegramUpgradeId: Int?
     var upgradeIngress = 0 { didSet { UpgradeWork.shared.changed() } }
     var upgradeQueryIngress = 0
     var upgradePollingProducers = false

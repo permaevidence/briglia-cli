@@ -267,6 +267,14 @@ actor TelegramBotService {
         persistOffsetNow()
     }
 
+    /// Only the poll owner can give back the unprocessed suffix of its
+    /// current batch. Leave the confirmed cursor and reset clock untouched.
+    func yieldFetchedTail(after confirmed: Int, through fetched: Int) {
+        guard offsetStateLoaded, retained.isEmpty, lastUpdateId == confirmed,
+              fetchedThroughId == fetched else { return }
+        fetchedThroughId = confirmed
+    }
+
     func configure(token: String) {
         self.botToken = token
     }

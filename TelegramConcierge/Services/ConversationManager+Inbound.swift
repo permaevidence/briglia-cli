@@ -270,7 +270,7 @@ extension ConversationManager {
                     // conversation and save it over the restored files.
                     // Channel messages stay queued server-side and are picked
                     // up on the first tick after the restore completes.
-                    if admissionPaused && !isRestoringMind {
+                    if (admissionPaused || standaloneTelegramUpgradeId != nil) && !isRestoringMind {
                         if isTelegramConfigured && stalledConfirmUpdateId == nil && !HostQuit.shared.accepted {
                             telegramIngress += 1
                             defer { telegramIngress -= 1 }
@@ -462,6 +462,15 @@ extension ConversationManager {
                                 print("[ConversationManager] NOT confirming update \(item.updateId) — a durable write failed; polling pauses until writes recover")
                             } else {
                                 await telegramService.confirmProcessed(updateId: item.updateId)
+                                // End a fresh batch at the accepted command. The
+                                // next poll (here or after exec) fetches its tail
+                                // from the confirmed cursor. A replay already
+                                // has its tail on disk behind a higher cursor.
+                                if standaloneTelegramUpgradeId == item.updateId, replay == nil,
+                                   index + 1 < polled.count, let last = polled.last {
+                                    await telegramService.yieldFetchedTail(after: item.updateId, through: last.updateId)
+                                    break
+                                }
                             }
                         }
                         }

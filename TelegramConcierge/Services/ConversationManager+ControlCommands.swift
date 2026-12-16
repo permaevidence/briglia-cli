@@ -420,7 +420,7 @@ extension ConversationManager {
             Self.markPhoneUpdateReply()
             let arg = text.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { !$0.isWhitespace })
             if await routeUpgrade(String(arg).trimmingCharacters(in: .whitespacesAndNewlines)) { return true }
-            await handleUpgradeCommand()
+            await handleUpgradeCommand(telegramUpdateId: telegramUpdateId)
             return true
         case "/upgradecheck":
             Self.markPhoneUpdateReply()
@@ -1714,7 +1714,7 @@ extension ConversationManager {
     /// installed binary + bundle, and re-exec in place. Refused mid-turn (the
     /// restart would discard the run) and on sudo-owned install dirs (no one
     /// is at the keyboard to answer a password prompt).
-    private func handleUpgradeCommand() async {
+    private func handleUpgradeCommand(telegramUpdateId: Int?) async {
         guard !upgradeWorkerClosing else { return }
         let startup = upgradeShutdown.begin()
         defer { upgradeShutdown.finish(startup) }
@@ -1805,11 +1805,13 @@ extension ConversationManager {
             }
             result?.save(now: self.upgradeClock())
             lock.release()
+            self.standaloneTelegramUpgradeId = nil
             self.upgradeCoordinatorTask = nil
             self.upgradeWaitingFor = []
             self.upgradeCancelFlag.reset()
         }
         upgradeCoordinatorTask = task
+        if !coordinated { standaloneTelegramUpgradeId = telegramUpdateId }
         upgradeStarting = false
         upgradeShutdown.finish(startup)
         // A terminal/app command collects its replies in a capture that closes
@@ -1822,6 +1824,34 @@ extension ConversationManager {
             await task.value
             upgradeHandlerAwaiting = false
         }
+    }
+
+    /// A successful return hands the admission pause to the installer.
+    private func pauseForStandaloneUpgrade(phoneValidity: PhoneRequestValidity?) async -> Bool {
+        func stillWanted() -> Bool {
+            !upgradeCancelFlag.value && !Task.isCancelled && !upgradeWorkerClosing
+                && !HostQuit.shared.accepted && phoneValidity?.isValid != false
+        }
+
+        // The prompt can precede runtime convergence. Its idle gate needs
+        // open admission, so wait only here, never inside the pause.
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while UpgradeReadiness.convergence > 0 {
+            let left = deadline - ProcessInfo.processInfo.systemUptime
+            guard left > 0, stillWanted(), !admissionPaused, stalledConfirmUpdateId == nil,
+                  activeRunId == nil, activeProcessingTask == nil, !isTurnActive, runMode != .starting else { return false }
+            try? await Task.sleep(nanoseconds: UInt64(min(0.05, left) * 1_000_000_000))
+        }
+        guard stillWanted(), !admissionPaused else { return false }
+        pauseAdmission()
+        await drainUpgradeIngress()
+        guard stillWanted(), admissionPaused, await upgradeBusyReason(initiating: true) == nil,
+              stillWanted(), admissionPaused, browserSettingsAppIngress == 0,
+              activeRunId == nil, activeProcessingTask == nil, !isTurnActive else {
+            resumeAdmission()
+            return false
+        }
+        return true
     }
 
     private func standaloneUpgrade(address: ChannelAddress?, phoneValidity: PhoneRequestValidity?, summary: OrdinaryUpgradeResult?) async {
@@ -1894,15 +1924,12 @@ extension ConversationManager {
             await say("⬇ Updating \(adaCLIVersion) → \(update.version)…")
             guard !upgradeWorkerClosing else { summary?.code = "cancelled_user"; return }
             guard !HostQuit.shared.accepted, !admissionPaused else { summary?.code = "busy_return"; return }
-            pauseAdmission()
-            defer { resumeAdmission() }
-            await drainUpgradeIngress()
-            guard !upgradeCancelFlag.value, !HostQuit.shared.accepted,
-                  await upgradeBusyReason(initiating: true) == nil, !upgradeWorkerClosing else {
+            guard await pauseForStandaloneUpgrade(phoneValidity: phoneValidity) else {
                 summary?.code = upgradeCancelFlag.value ? "cancelled_user" : "busy_return"
                 await say("Update cancelled or busy. Nothing was installed.")
                 return
             }
+            defer { resumeAdmission() }
             do {
                 let flag = upgradeCancelFlag
                 try await UpgradeService.downloadAndInstall(update, allowSudo: false, publication: {
