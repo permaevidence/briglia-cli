@@ -537,12 +537,17 @@ enum HostContractProviderOps {
         foreign.callerRequests?[0].message = "other outcome"
         foreign.callerRequests?[0].ticket = "other ticket"
         let changed = await replay([flight, foreign])
+        func conflictWithoutOutcome(_ reply: [String: Any]?) -> Bool {
+            let isConflict: Bool = code(reply) == "request_id_conflict"
+            let isRejected: Bool = reply?["ok"] as? Bool == false
+            let noOutcome: Bool = reply?["state"] == nil && reply?["ticket"] == nil && reply?["message"] == nil
+            return isConflict && isRejected && noOutcome
+        }
+        let mismatchCounts: Bool = mismatch.reads == 1 && mismatch.waits == 0
+        let changedCounts: Bool = changed.reads == 2 && changed.waits == 1
         log.check("PO13c digest conflicts before or during the wait reveal no outcome",
-                  mismatch.reads == 1 && mismatch.waits == 0 && changed.reads == 2 && changed.waits == 1
-                    && [mismatch.reply, changed.reply].allSatisfy {
-                        code($0) == "request_id_conflict" && $0?["ok"] as? Bool == false
-                            && $0?["state"] == nil && $0?["ticket"] == nil && $0?["message"] == nil
-                    })
+                  mismatchCounts && changedCounts && conflictWithoutOutcome(mismatch.reply)
+                    && conflictWithoutOutcome(changed.reply))
         var orphan = Document()
         orphan.lastResults = [.init(ticket: "old", clientRequestId: id, category: "ai", label: "AI model",
                                     state: "applied", message: nil, at: at)]
