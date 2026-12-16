@@ -640,8 +640,9 @@ def _section_release_signing():
 
 @section("upgrade-intent")
 def _section_upgrade_intent():
+    # Core checks, 68 crash cases and 16 follow-ups run sequentially and took up to 177s on the build Mac.
     result = run_selftest([os.path.abspath(ADA), "__upgrade-intent-selftest"],
-                          capture_output=True, text=True, timeout=150)
+                          capture_output=True, text=True, timeout=300)
     check("upgrade-intent-selftest", result.returncode == 0 and "upgrade intent checks passed" in result.stdout,
           (result.stdout + result.stderr)[-1500:])
 
