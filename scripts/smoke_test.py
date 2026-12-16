@@ -1054,16 +1054,29 @@ def _section_phone_channel():
     # and loopback relays, the real manager and the S1 core, and the
     # experimental switch off. Hermetic; private scratch home and preference
     # domain; it sets and unsets BRIGLIA_EXPERIMENTAL_PHONE for its children.
-    result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest"], capture_output=True,
-                          text=True, timeout=900)
-    bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
-    # One summary per child: the switch-on groups, the three exec-path
-    # groups of stage S8 (each ends its own process at the intercepted
-    # exec), the switch-off group, and the switch left to the setting
-    # (on by default; PHONE_MENU_DEFAULT_ON_PLAN §4.1).
-    check("phone-channel-selftest", result.returncode == 0 and not bad_lines
-          and result.stdout.count("phone channel checks passed") == 6,
-          ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+    # One summary per child. Main runs the switch-on groups together, then
+    # the default setting. Tail runs eight isolated exec groups, then off.
+    tail = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated",
+            "manager-exec-ordinary", "manager-exec-progress-solo", "manager-exec-progress-coordinated",
+            "manager-exec-progress-managed", "manager-exec-progress-revoked", "off"]
+    failures = []
+    for batch, count, groups in (("main", 2, ["manager-phoneswitch"]), ("tail", 9, tail)):
+        result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--smoke-batch", batch],
+                              capture_output=True, text=True, timeout=900)
+        bad_lines = [line for stream in (result.stdout, result.stderr) for line in stream.splitlines()
+                     if line.startswith("✖") or line.endswith("phone channel check(s) FAILED")]
+        children = re.split(r"^All [1-9][0-9]* phone channel checks passed$", result.stdout, flags=re.M)
+        headers = [re.findall(r"^— (.*)$", child, re.M) for child in children]
+        # Only the first main child has multiple groups. Keep its list in Swift.
+        if batch == "main" and headers[0] and not any(
+                name.startswith(("manager-phoneswitch", "manager-exec-", "off")) for name in headers[0]):
+            headers.pop(0)
+        if (result.returncode != 0 or bad_lines or len(children) - 1 != count
+                or result.stdout.count("phone channel checks passed") != count
+                or headers != [[name] for name in groups] + [[]]):
+            detail = "\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]
+            failures.append(f"{batch}: {detail}")
+    check("phone-channel-selftest", not failures, "\n".join(failures))
 
 
 @section("phone-deleteuserdata")

@@ -116,6 +116,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     static let killGroup = "manager-kill"
     static let afterKillGroup = "manager-afterkill"
 
+    enum SmokeBatch: String, ExpressibleByArgument { case main, tail }
+    @Option(name: .long, help: .hidden) var smokeBatch: SmokeBatch?
     @Flag(name: .long, help: .hidden) var child = false
     @Option(name: .long, help: .hidden) var only: String?
     @Option(name: .long, help: .hidden) var stopAfter: String?
@@ -128,9 +130,20 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             print("✖ development build required"); throw ExitCode(1)
         }
         setvbuf(stdout, nil, _IOLBF, 0)
-        let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? Self.groups
+        let wanted: [String]
+        if let smokeBatch {
+            guard !child, only == nil, stopAfter == nil else {
+                throw ValidationError("--smoke-batch cannot be combined with --child, --only or --stop-after")
+            }
+            wanted = Self.groups.filter { name in
+                let inTail = Self.execGroups.contains(name) || name == "off"
+                return smokeBatch == .tail ? inTail : !inTail
+            }
+        } else {
+            wanted = only.map { $0.split(separator: ",").map(String.init) } ?? Self.groups
+        }
         guard child else {
-            // Two children: the switch on (everything but `off`), then off.
+            // Switch on, default setting, one child per exec group, then off.
             let on = wanted.filter { $0 != "off" && $0 != Self.killGroup && !Self.execGroups.contains($0) && !Self.defaultGroups.contains($0) }
             if !on.isEmpty { try Self.reexecIsolated(only: on, stopAfter: stopAfter, phone: true) }
             let byDefault = wanted.filter { Self.defaultGroups.contains($0) }
