@@ -41,6 +41,8 @@ enum RoutePicker {
         var basis = OpenRouterPinMap.sha256("route_picker_v1:unavailable")
         var official: SIWCSettingsOp?
         var legacy: SettingsSubscriptionExpectation?
+        // Private commit precondition only. Never part of json or basis.
+        fileprivate var backingKey: String?
 
         var json: Object {
             var out: Object = ["providers": rows.map(\.json), "basis": basis]
@@ -61,6 +63,47 @@ enum RoutePicker {
     nonisolated static func validID(_ value: String) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !value.contains("://")
             && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+
+    // Match scheme and host case-insensitively, but keep the port and
+    // path (including escapes and case) distinct. Host affinity alone
+    // does not establish that a key belongs to the fixed Go endpoint.
+    private static func sameEndpoint(_ lhs: String?, _ rhs: String?) -> Bool {
+        func parts(_ raw: String?) -> URLComponents? {
+            guard let raw, let base = ProviderServers.normalizeBase(raw) else { return nil }
+            return URLComponents(string: base)
+        }
+        guard let a = parts(lhs), let b = parts(rhs), let host = a.percentEncodedHost else { return false }
+        return a.scheme?.lowercased() == b.scheme?.lowercased() && host.lowercased() == b.percentEncodedHost?.lowercased()
+            && a.port == b.port && a.percentEncodedPath.utf8.elementsEqual(b.percentEncodedPath.utf8)
+    }
+
+    /// Where the outgoing slot survives a replacement. A native route
+    /// can still have a dormant compatible slot left by an earlier hop.
+    /// Compare the actual bytes, never a mask, digest or trimmed secret.
+    private static func backingKey(_ base: [String: String], in stored: [String: String]) -> String? {
+        guard let slot = base[KeychainHelper.openAICompatibleApiKeyKey], !slot.isEmpty else { return nil }
+        let endpoint = base[KeychainHelper.openAICompatibleBaseURLKey]
+        let active = ProviderServers.activeProfileRaw(base).flatMap(Profile.init(rawValue:))
+        func matches(_ value: String?) -> Bool { value?.utf8.elementsEqual(slot.utf8) == true }
+        func belongs(to profile: Profile) -> Bool {
+            active == nil || active == .local || active == .openrouter || active == profile
+        }
+        if belongs(to: .opencode), sameEndpoint(endpoint, OpenCodeGo.baseURL),
+           matches(stored[ProviderProfiles.opencodeApiKeyKey]) { return ProviderProfiles.opencodeApiKeyKey }
+        if belongs(to: .openai), sameEndpoint(endpoint, "https://api.openai.com/v1"),
+           matches(stored[ProviderProfiles.openaiApiKeyKey]) { return ProviderProfiles.openaiApiKeyKey }
+        // The legacy login mirrors a generation, not an API key.
+        if belongs(to: .chatgpt), stored[ChatGPTRoute.routeKey] == nil,
+           sameEndpoint(endpoint, SubscriptionEndpoint.inference),
+           matches(stored[ProviderProfiles.subscriptionGenerationKey]) { return ProviderProfiles.subscriptionGenerationKey }
+        guard belongs(to: .custom) else { return nil }
+        if sameEndpoint(endpoint, stored[ProviderProfiles.customBaseURLKey]),
+           matches(stored[ProviderProfiles.customApiKeyKey]) { return ProviderProfiles.customApiKeyKey }
+        if ProviderServers.decode(stored)?.contains(where: {
+            matches($0.apiKey) && sameEndpoint(endpoint, $0.baseURL)
+        }) == true { return ProviderServers.listKey }
+        return nil
     }
 
     /// Run legacy inference in a disposable overlay. Pre-bind only the
@@ -91,6 +134,11 @@ enum RoutePicker {
                 store[ProviderProfiles.activeProfileKey] = Profile.opencode.rawValue
             }
         }
+        return projectedServers(store)
+    }
+
+    private nonisolated static func projectedServers(_ input: [String: String]) -> [String: String] {
+        var store = input
         guard let list = ProviderServers.decode(store) else { return store }
         let carriers: [Profile] = [.local, .custom]
         var reserved = Set(list.map(\.id))
@@ -202,8 +250,48 @@ enum RoutePicker {
         return Row(id: id, model: model, effort: current, models: models, profileModel: savedModel, profileEffort: saved)
     }
 
-    static func snapshot(_ stored: [String: String], migratingFrom base: [String: String]? = nil) -> Snapshot {
-        SettingsCapture.evaluate(store: stored) {
+    /// Keep ordinary provider status unchanged. Only the picker can commit
+    /// this overlay. Never seed over a partial profile, materialize a
+    /// different key, or duplicate an already backed key into a new profile.
+    private static func selection(_ projected: [String: String], from base: [String: String])
+        -> (store: [String: String], snapshot: Snapshot) {
+        var stored = projected
+        for key in [ProviderProfiles.opencodeApiKeyKey, ProviderProfiles.customApiKeyKey] {
+            guard let inferred = projected[key] else { continue }
+            if base[key]?.utf8.elementsEqual(inferred.utf8) == true {
+                if key == ProviderProfiles.customApiKeyKey,
+                   base[ProviderProfiles.customBaseURLKey] != projected[ProviderProfiles.customBaseURLKey] {
+                    stored = projectedServers(base)
+                }
+                continue
+            }
+            if base[key]?.isEmpty == false || backingKey(base, in: base) != nil || backingKey(base, in: projected) != key {
+                stored = projectedServers(base)
+                break
+            }
+        }
+        // Reconcile treats a bound carrier as authoritative. Never commit
+        // that merge if it would replace a different saved server key.
+        let servers = ProviderServers.decode(stored) ?? []
+        if base[ProviderServers.listKey] != stored[ProviderServers.listKey], let previous = ProviderServers.decode(base) {
+            for old in previous where old.keyed {
+                let retained = servers.contains {
+                    $0.id == old.id && $0.baseURL.utf8.elementsEqual(old.baseURL.utf8)
+                        && $0.apiKey?.utf8.elementsEqual((old.apiKey ?? "").utf8) == true
+                }
+                if !retained { return (base, choicesSnapshot(base, original: base, servers: [])) }
+            }
+        }
+        return (stored, choicesSnapshot(stored, original: base, servers: servers))
+    }
+
+    static func snapshot(_ projected: [String: String], migratingFrom base: [String: String]? = nil) -> Snapshot {
+        selection(projected, from: base ?? projected).snapshot
+    }
+
+    private static func choicesSnapshot(_ stored: [String: String], original: [String: String],
+                                        servers: [ProviderServers.Server]) -> Snapshot {
+        return SettingsCapture.evaluate(store: stored) {
             var result = Snapshot()
             var routing: Object = [:]
             let active = ProviderServers.activeServerID(stored).map { "server:" + $0 } ?? ProviderServers.activeProfileRaw(stored)
@@ -216,9 +304,9 @@ enum RoutePicker {
                     if official {
                         // Capture writes only net additions/changes. Inferred
                         // credentials cannot be carried by a SIWC operation.
-                        // Removing the previous runtime key is allowed.
-                        if let base, stored.contains(where: { key, value in
-                            base[key] != value && SettingsKeyRoles.role(key) == .credential
+                        // Deletions also need the outgoing-slot check below.
+                        if stored.contains(where: { key, value in
+                            original[key] != value && SettingsKeyRoles.role(key) == .credential
                         }) { continue }
                         guard let op = SIWCSettingsOp.reactivation(stored: stored) else { continue }
                         result.official = op
@@ -252,9 +340,16 @@ enum RoutePicker {
 
             // Only project endpoint identity and capabilities into the hash.
             // Neither the serialized server list nor masked keys belong here.
-            let servers = ProviderServers.decode(stored) ?? []
+            // A keyed server takes over the custom slots. A partial
+            // carrier may have no corresponding list entry to retain it.
+            let carrierKey = stored[ProviderProfiles.customApiKeyKey] ?? ""
+            let canReplaceCarrier = carrierKey.isEmpty || servers.contains {
+                $0.apiKey?.utf8.elementsEqual(carrierKey.utf8) == true
+                    && sameEndpoint($0.baseURL, stored[ProviderProfiles.customBaseURLKey])
+            }
             for server in servers {
                 guard validID(server.id), servers.filter({ $0.id == server.id }).count == 1,
+                      canReplaceCarrier || (!server.keyed && server.id != stored[ProviderServers.customBindingKey]),
                       ProviderServers.normalizeBase(server.baseURL) != nil,
                       !server.keyed || (!OpenRouterPinMap.trimmed(server.apiKey).isEmpty && ProviderServers.keySafe(server.baseURL)),
                       server.wireProtocol == nil || server.responses || server.wireProtocol == ProviderWireProtocol.chatCompletions.rawValue,
@@ -298,6 +393,27 @@ enum RoutePicker {
             let projection: Object = ["route_picker_v1": result.rows.map(\.json), "routing": routing]
             guard let digest = SettingsCallerRequests.digest(of: projection) else { return Snapshot() }
             result.basis = digest
+            // Apply the same restrictions to status and forced submissions.
+            // Keep credential equality out of the public change detector:
+            // rotating a key alone cannot change the basis (RP4).
+            result.backingKey = backingKey(original, in: stored)
+            if let slot = original[KeychainHelper.openAICompatibleApiKeyKey], !slot.isEmpty,
+               result.backingKey == nil {
+                let local = Set(servers.filter { !$0.keyed }.map { "server:" + $0.id })
+                result.rows = result.rows.compactMap { row in
+                    if row.id == Profile.openrouter.rawValue || local.contains(row.id) { return row }
+                    // The running model's effort-only path never activates
+                    // its profile. A model change would reload the saved key.
+                    guard row.id == active, row.id != Profile.chatgpt.rawValue,
+                          stored[KeychainHelper.llmProviderKey] == LLMProvider.openAICompatible.rawValue else { return nil }
+                    return Row(id: row.id, model: row.model, effort: row.effort,
+                               models: row.models.filter { $0.id.utf8.elementsEqual(row.model.utf8) },
+                               profileModel: row.profileModel, profileEffort: row.profileEffort)
+                }
+                result.official = nil
+                result.legacy = nil
+                if !result.rows.contains(where: { $0.id == active }) { result.active = nil }
+            }
             return result
         }
     }
@@ -315,8 +431,7 @@ enum RoutePicker {
               let provider = choice["provider"], let model = choice["model"], let effort = choice["effort"]
         else { throw invalid }
         let base = KeychainHelper.loadSnapshot()
-        let stored = projectedStore(base)
-        let current = snapshot(stored, migratingFrom: base)
+        let (stored, current) = selection(projectedStore(base), from: base)
         guard basis == current.basis else { throw stale }
         guard let row = current.rows.first(where: { $0.id.utf8.elementsEqual(provider.utf8) }),
               let selected = row.models.first(where: { $0.id.utf8.elementsEqual(model.utf8) }),
@@ -342,6 +457,9 @@ enum RoutePicker {
             else { throw stale }
         }
         if editingCurrent, effort == row.effort { return nil }
+        // The route digest guards credential presence only. If the saved
+        // copy rotates before commit (including at idle), refuse the switch.
+        if !editingCurrent, provider != Profile.openrouter.rawValue, let key = current.backingKey { _ = capture.load(key) }
         if base != stored {
             // Inference can copy runtime or carrier credentials into new
             // slots. Guard their values privately like any transaction.
@@ -376,6 +494,14 @@ enum RoutePicker {
             let id = String(provider.dropFirst("server:".count))
             do {
                 let server = try ProviderServers.use(id)
+                // A keyless server has no compatible runtime. Retire only
+                // a redundant mirror of the keyed carrier when leaving it,
+                // so later removal of that server leaves no orphan key.
+                if !server.keyed, current.backingKey == ProviderProfiles.customApiKeyKey,
+                   ProviderServers.carrierState(.custom, base) != nil,
+                   ProviderServers.activeProfileRaw(stored) == Profile.custom.rawValue {
+                    try KeychainHelper.delete(key: KeychainHelper.openAICompatibleApiKeyKey)
+                }
                 if server.keyed, effort != effectiveEffort(server.effort, profile: .custom, model: model, responses: server.responses) {
                     try KeychainHelper.saveBatch([ProviderProfiles.customReasoningEffortKey: level,
                                                   KeychainHelper.openAICompatibleReasoningEffortKey: level])
