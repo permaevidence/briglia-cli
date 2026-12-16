@@ -1348,6 +1348,20 @@ actor BackgroundProcessRegistry {
                                                redactionEnvironment: nil)
         var stderrLines = WatchLineAccumulator(capBytes: BackgroundProcessRegistry.watchLineCapBytes,
                                                redactionEnvironment: nil)
+        /// Both streams register each complete-line batch before ingest returns.
+        let pendingWatchEvaluations = DispatchGroup()
+
+        /// Called after both readers finish, so no more batches can enter.
+        /// Let the registry process outstanding matches before it tears down
+        /// watches. Capture only the handle, not the entry that owns the group.
+        func markTerminatedAfterWatches(exitCode: Int32, reason: Process.TerminationReason) {
+            pendingWatchEvaluations.notify(queue: .global(qos: .utility)) { [id] in
+                Task {
+                    await BackgroundProcessRegistry.shared.markTerminated(id: id, exitCode: exitCode, reason: reason)
+                }
+            }
+        }
+
         /// Stateful decoders: a multibyte character split across two pipe
         /// chunks must not discard the chunk (the old per-chunk
         /// String(data:encoding:) did exactly that). Touched only on ioQueue.
@@ -1519,9 +1533,12 @@ actor BackgroundProcessRegistry {
                 // Redacted before any cut, capped, truncation always marked.
                 let redacted = entry[keyPath: lineBuf].feed(s)
                 if !redacted.isEmpty {
-                    Task {
+                    let pending = entry.pendingWatchEvaluations
+                    pending.enter()
+                    Task { [handleId = entry.id, streamName] in
+                        defer { pending.leave() }
                         await BackgroundProcessRegistry.shared.evaluateWatches(
-                            handleId: self.entry.id, stream: self.streamName,
+                            handleId: handleId, stream: streamName,
                             lines: redacted)
                     }
                 }
@@ -1880,9 +1897,7 @@ actor BackgroundProcessRegistry {
                 // crossed the threshold only in its last carry flush).
                 entry.stdoutSpillPath = outSink.finalizeSpill() ?? entry.stdoutSpillPath
                 entry.stderrSpillPath = errSink.finalizeSpill() ?? entry.stderrSpillPath
-                Task {
-                    await BackgroundProcessRegistry.shared.markTerminated(id: entry.id, exitCode: exitCode, reason: reason)
-                }
+                entry.markTerminatedAfterWatches(exitCode: exitCode, reason: reason)
             }
         }
 
@@ -1934,16 +1949,13 @@ actor BackgroundProcessRegistry {
         entries[id] = entry
         UpgradeWork.shared.changed()
 
-        let entryId = entry.id
         Self.startExitMonitor(
             process: process,
             outReader: outReader, errReader: errReader,
             outPipe: outPipe, errPipe: errPipe, stdinWriteEnd: nil,
             pollNanos: 20_000_000
         ) { exitCode, reason in
-            Task {
-                await BackgroundProcessRegistry.shared.markTerminated(id: entryId, exitCode: exitCode, reason: reason)
-            }
+            entry.markTerminatedAfterWatches(exitCode: exitCode, reason: reason)
         }
 
         return (entry.jobUUID, process)
