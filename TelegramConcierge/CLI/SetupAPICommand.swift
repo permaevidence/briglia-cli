@@ -165,7 +165,7 @@ struct SetupAPI: AsyncParsableCommand {
                     guard let digest = SettingsCallerRequests.digest(of: object) else {
                         respond(SetupAPICore.transportError("the request object could not be serialized"), exitCode: 64)
                     }
-                    if let known = SetupAPICore.knownCallerRequest(id, digest: digest) { respond(known) }
+                    if let known = await SetupAPICore.knownCallerRequest(id, digest: digest, waitForOutcome: true) { respond(known) }
                     callerID = id
                     callerDigest = digest
                 }
@@ -214,7 +214,7 @@ struct SetupAPI: AsyncParsableCommand {
                 // reached the owner while we were checking the basis or
                 // the pending slot. Its record takes precedence on retry.
                 if change == nil, request["route_picker"] != nil, let callerID, let callerDigest,
-                   let known = SetupAPICore.knownCallerRequest(callerID, digest: callerDigest) { respond(known) }
+                   let known = await SetupAPICore.knownCallerRequest(callerID, digest: callerDigest, waitForOutcome: false) { respond(known) }
                 // A change that does nothing still reaches the owner when it
                 // carries a caller id, so the id is recorded and a late
                 // retry can never apply it after all.

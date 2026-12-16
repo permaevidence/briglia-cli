@@ -38,15 +38,50 @@ extension SetupAPICore {
 
     // MARK: request_id before preparation
 
-    /// The answer for an id the record already knows (nil: unknown, go
-    /// ahead). A read-only hint before anything is prepared; the owner
-    /// checks again under its commit token. An unreadable record is not
-    /// an answer here: the owner refuses then.
-    static func knownCallerRequest(_ id: String, digest: String) -> [String: Any]? {
-        guard let doc = try? SettingsPendingStore.read() else { return nil }
-        let known = SettingsCallerRequests.lookup(id, in: doc)
+    /// Keep the store's synchronous file read and process lock off the Swift executor.
+    private static func readCallerDocument() async -> SettingsPendingStore.Document? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: try? SettingsPendingStore.read())
+            }
+        }
+    }
+
+    /// Only an initially unknown or unreadable request can proceed to the
+    /// owner's admission check. Once a duplicate is seen, even losing the
+    /// record during the wait must answer that duplicate.
+    static func knownCallerRequest(
+        _ id: String, digest: String, waitForOutcome: Bool,
+        read: () async -> SettingsPendingStore.Document? = readCallerDocument,
+        now: () -> ContinuousClock.Instant = { .now },
+        sleepUntil: (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0, clock: .continuous) }
+    ) async -> [String: Any]? {
+        guard var doc = await read() else { return nil }
+        var known = SettingsCallerRequests.lookup(id, in: doc)
         guard known.state != "unknown" || known.digest != nil else { return nil }
         if known.digest != digest { return callerConflictReply(id) }
+
+        // A concurrent apply can see the admission before the writer saves
+        // its outcome. Tickets and settled results (even uncertain ones)
+        // take precedence over a stale in-flight record on every snapshot.
+        let deadline = now().advanced(by: .seconds(1))
+        var delayMS = 10
+        for _ in 0..<12 {
+            guard waitForOutcome, known.state == "uncertain",
+                  let record = doc.callerRequests?.last(where: { $0.id == id }),
+                  record.state == "in_flight", record.timedSelector != true,
+                  !doc.lastResults.contains(where: { $0.clientRequestId == id }) else { break }
+            let wake = now().advanced(by: .milliseconds(delayMS))
+            guard !Task.isCancelled, wake < deadline else { break }
+            do { try await sleepUntil(wake) } catch { break }
+            guard !Task.isCancelled, now() < deadline, let next = await read() else { break }
+            let outcome = SettingsCallerRequests.lookup(id, in: next)
+            guard let recorded = outcome.digest else { break }
+            if recorded != digest { return callerConflictReply(id) }
+            doc = next
+            known = outcome
+            delayMS = min(delayMS * 2, 100)
+        }
         return callerOutcomeReply(known, id: id, duplicate: true)
     }
 

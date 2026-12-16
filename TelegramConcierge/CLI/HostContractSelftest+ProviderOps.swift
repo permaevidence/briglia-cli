@@ -42,6 +42,7 @@ enum HostContractProviderOps {
         await offlineCancelRecovery(log)
         concurrentRetries(log)
         setupDefaultEndToEnd(log)
+        await earlyDuplicates(log)
     }
 
     // MARK: PO1 capabilities and the setup default
@@ -481,5 +482,105 @@ enum HostContractProviderOps {
                     && readBack?["choice"] as? String == "pinned" && readBack?["pins"] as? [String] == ["fireworks"]
                     && readBack?["names"] as? [String] == ["Fireworks"] && host?["model"] as? String == model,
                   "\(String(describing: reply)) \(String(describing: readBack))")
+    }
+
+    // MARK: PO13 early duplicate apply, with synthetic snapshots and no real waits
+
+    private static func earlyDuplicates(_ log: HostCheckLog) async {
+        typealias Document = SettingsPendingStore.Document
+        let id = "po13-retry-01"
+        let at = Date(timeIntervalSince1970: 0)
+        func snapshot(_ state: String, digest: String = "d", timed: Bool? = nil) -> Document {
+            var doc = Document()
+            doc.callerRequests = [.init(id: id, digest: digest, timedSelector: timed, state: state, at: at)]
+            return doc
+        }
+        let flight = snapshot("in_flight")
+        let applied = snapshot("applied")
+        func replay(_ docs: [Document?], wait: Bool = true, oversleep: Duration = .zero, cancel: Bool = false)
+            async -> (reply: [String: Any]?, reads: Int, waits: Int, elapsed: Duration) {
+            let start = ContinuousClock.now
+            var instant = start
+            var reads = 0, waits = 0
+            let reply = await SetupAPICore.knownCallerRequest(id, digest: "d", waitForOutcome: wait, read: {
+                defer { reads += 1 }
+                return docs[min(reads, docs.count - 1)]
+            }, now: { instant }, sleepUntil: { wake in
+                waits += 1
+                if cancel { throw CancellationError() }
+                instant = wake.advanced(by: oversleep)
+            })
+            return (reply, reads, waits, start.duration(to: instant))
+        }
+        func uncertain(_ reply: [String: Any]?) -> Bool {
+            reply?["duplicate"] as? Bool == true && reply?["ok"] as? Bool == false
+                && reply?["request_id"] as? String == id && reply?["state"] as? String == "uncertain"
+                && code(reply) == "uncertain" && reply?["in_flight"] == nil
+        }
+
+        let saved = await replay([flight, flight, applied])
+        log.check("PO13a early duplicate observes the recorded success",
+                  saved.reads == 3 && saved.waits == 2 && saved.reply?["ok"] as? Bool == true
+                    && saved.reply?["duplicate"] as? Bool == true && saved.reply?["state"] as? String == "applied"
+                    && saved.reply?["request_id"] as? String == id)
+        let unresolved = await replay([flight])
+        let late = await replay([flight, applied], oversleep: .seconds(1))
+        let cancelled = await replay([flight, applied], cancel: true)
+        log.check("PO13b attempt limit, deadline and cancellation preserve uncertainty",
+                  uncertain(unresolved.reply) && unresolved.waits == 12 && unresolved.reads == 13
+                    && unresolved.elapsed > .zero && unresolved.elapsed <= .seconds(1)
+                    && uncertain(late.reply) && late.waits == 1 && late.reads == 1
+                    && uncertain(cancelled.reply) && cancelled.waits == 1 && cancelled.reads == 1)
+
+        let mismatch = await replay([snapshot("in_flight", digest: "other")])
+        var foreign = snapshot("applied", digest: "other")
+        foreign.callerRequests?[0].message = "other outcome"
+        foreign.callerRequests?[0].ticket = "other ticket"
+        let changed = await replay([flight, foreign])
+        log.check("PO13c digest conflicts before or during the wait reveal no outcome",
+                  mismatch.reads == 1 && mismatch.waits == 0 && changed.reads == 2 && changed.waits == 1
+                    && [mismatch.reply, changed.reply].allSatisfy {
+                        code($0) == "request_id_conflict" && $0?["ok"] as? Bool == false
+                            && $0?["state"] == nil && $0?["ticket"] == nil && $0?["message"] == nil
+                    })
+        var orphan = Document()
+        orphan.lastResults = [.init(ticket: "old", clientRequestId: id, category: "ai", label: "AI model",
+                                    state: "applied", message: nil, at: at)]
+        let unreadable = await replay([flight, nil, applied])
+        let evicted = await replay([flight, Document(), applied])
+        let unverified = await replay([flight, orphan, applied])
+        log.check("PO13d unreadable or evicted duplicates stay uncertain",
+                  [unreadable, evicted, unverified].allSatisfy {
+                      uncertain($0.reply) && $0.reads == 2 && $0.waits == 1 && $0.reply?["ticket"] == nil
+                  })
+
+        let settled = await replay([applied])
+        let terminal = await replay([snapshot("uncertain")])
+        let timed = await replay([snapshot("in_flight", timed: true)])
+        let afterPreparation = await replay([flight], wait: false)
+        log.check("PO13e settled outcomes, timed selectors and later checks skip the wait",
+                  settled.reply?["state"] as? String == "applied" && settled.reply?["duplicate"] as? Bool == true
+                    && uncertain(terminal.reply) && uncertain(timed.reply) && uncertain(afterPreparation.reply)
+                    && [settled, terminal, timed, afterPreparation].allSatisfy { $0.reads == 1 && $0.waits == 0 })
+        var result = flight
+        result.lastResults = orphan.lastResults
+        result.lastResults[0].state = "uncertain"
+        let recorded = await replay([result])
+        var change = PreparedChange(origin: "setup-api", label: "AI model", epoch: 0)
+        change.id = id
+        change.requestDigest = "d"
+        result.slots["ai"] = .init(staged: .init(ticket: "current", change: change, stagedAt: at), active: nil)
+        let pending = await replay([flight, result])
+        log.check("PO13f current tickets and settled results outrank stale admissions",
+                  recorded.waits == 0 && uncertain(recorded.reply) && recorded.reply?["ticket"] as? String == "old"
+                    && pending.waits == 1 && pending.reply?["state"] as? String == "pending"
+                    && pending.reply?["ticket"] as? String == "current" && pending.reply?["duplicate"] as? Bool == true)
+        let missing = await replay([Document()])
+        let damaged = await replay([nil])
+        let aged = await replay([snapshot("pending")])
+        log.check("PO13g only initial misses or read failures defer to admission",
+                  missing.reply == nil && damaged.reply == nil && aged.reply?["state"] as? String == "unknown"
+                    && aged.reply?["duplicate"] as? Bool == true && aged.reply?["ok"] as? Bool == false
+                    && [missing, damaged, aged].allSatisfy { $0.reads == 1 && $0.waits == 0 })
     }
 }
