@@ -1059,8 +1059,17 @@ enum HostContractDaemon {
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
             if link(source.path, binary.path) != 0 { try FileManager.default.copyItem(at: source, to: binary) }
+            #if os(Linux)
+            let resources = SelftestBundle.resolved(beside: source).resolvingSymlinksInPath()
+            let installed = dir.appendingPathComponent(BundleCheck.bundleName)
+            try copyResourceDirectory(from: resources, to: installed)
+            guard let hash = UpgradeBarrier.bundleHash(resources), UpgradeBarrier.bundleHash(installed) == hash else {
+                throw RuntimeError("Incomplete disposable resource bundle copy")
+            }
+            #else
             try FileManager.default.copyItem(at: SelftestBundle.resolved(beside: source).resolvingSymlinksInPath(),
                                              to: dir.appendingPathComponent(BundleCheck.bundleName))
+            #endif
         } catch { log.check("DU3 disposable installation", false, String(describing: error)); return }
         for mode in ["ok", "fail"] {
             unlink(HostFiles.exit.path)
@@ -1078,6 +1087,31 @@ enum HostContractDaemon {
         }
         unlink(HostFiles.exit.path)
     }
+
+    #if os(Linux)
+    // The smoke build can be root-owned. Copy bytes without asking Foundation
+    // to restore the builder's directory metadata as the daemon test user.
+    private static func copyResourceDirectory(from source: URL, to destination: URL) throws {
+        guard RuntimeFS.kind(source.path) == .directory else {
+            throw RuntimeError("Expected resource directory at \(source.path)")
+        }
+        guard mkdir(destination.path, 0o700) == 0 else {
+            throw RuntimeError("Cannot create \(destination.path): \(String(cString: strerror(errno)))")
+        }
+        for name in try FileManager.default.contentsOfDirectory(atPath: source.path) {
+            let entry = source.appendingPathComponent(name, isDirectory: false)
+            let target = destination.appendingPathComponent(name, isDirectory: false)
+            switch RuntimeFS.kind(entry.path) {
+            case .directory:
+                try copyResourceDirectory(from: entry, to: target)
+            case .regular:
+                try PrivateStorage.copyFileAtomically(from: entry, to: target, mode: 0o600)
+            default:
+                throw RuntimeError("Unexpected resource entry at \(entry.path)")
+            }
+        }
+    }
+    #endif
 
     private static func leases(_ log: HostCheckLog) {
         unlink(HostFiles.exit.path)
