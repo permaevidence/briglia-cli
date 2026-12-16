@@ -1771,7 +1771,9 @@ extension ConversationManager {
         let coordinated = CoordinationMode.active
         guard stalledConfirmUpdateId == nil, !upgradeCancelFlag.value, !Task.isCancelled else {
             result?.code = stalledConfirmUpdateId == nil ? "cancelled_user" : "unwritable"
-            try? await sendText("Update cancelled or deferred until storage recovers.")
+            try? await sendText(stalledConfirmUpdateId != nil
+                ? "✖ Briglia can't persist state to disk right now (writes failing — check disk space); /upgrade is deferred until storage recovers."
+                : "Update cancelled or deferred until storage recovers.")
             return
         }
         let address = replyAddress
