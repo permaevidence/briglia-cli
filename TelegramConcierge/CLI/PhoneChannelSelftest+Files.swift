@@ -301,8 +301,13 @@ extension PhoneManagerLab {
                 download = "download \(other)"
             }
         }
+        // Retry time starts at the DELETE response. Finish both refusals
+        // at the original clock time before releasing the hosts.
+        let acknowledged = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
+        await service.upkeepFilesForTesting()
         let refusedWindow = hosts.flatMap { host in host.requests.filter { $0.method == "DELETE" } }
         let refusedOnlyFO1 = refusedWindow.allSatisfy { $0.path.contains(fo1SHA) && $0.status == 500 }
+        let refusedDeletes = hosts.map { host in host.requests.filter { $0.method == "DELETE" && $0.status == 500 }.count }
         for host in hosts { host.faults = FakeBlobHost.Faults() }
         log.check("FO1 a document for the app chat: uploaded to the first two hosts (URL and fallback, named by the hash), posted as kind 15 with its name and class, the caption after it; the phone opens it (every DELETE refused meanwhile was for this file)",
                   !threw && arrived && urls.count == 2 && urls[0].hasPrefix(hosts[0].base) && urls[1].hasPrefix(hosts[1].base)
@@ -317,7 +322,6 @@ extension PhoneManagerLab {
                   "\(signers) \(String(describing: record))")
 
         // FO3: deleted on both hosts once the phone acknowledged.
-        let acknowledged = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
         // (S11) A DELETE the hosts refused during FO1 is tried again after
         // the backoff's first minute: the clock is moved past it.
         clock.advance(seconds: PhoneBlobs.deleteBackoffSeconds[0])
@@ -328,6 +332,7 @@ extension PhoneManagerLab {
         let onlyThisFile = hosts.allSatisfy { $0.requests.filter { $0.method == "DELETE" }.allSatisfy { $0.path.contains(sha) } }
         log.check("FO3 the phone acknowledged it: deleted on both hosts with each upload's own key (once each; refused during FO1, then after the retry time), then the local bytes and the record; no DELETE of anything else",
                   acknowledged && deletes == [1, 1] && onlyThisFile && hosts[0].stored[sha] == nil && hosts[1].stored[sha] == nil
+                      && refusedDeletes == [1, 1, 0]
                       && !FileManager.default.fileExists(atPath: local) && service.blobs.known?.isEmpty == true,
                   "acknowledged \(acknowledged) deletes \(deletes) only this file \(onlyThisFile) local \(FileManager.default.fileExists(atPath: local)) \(String(describing: service.blobs.known))")
 
