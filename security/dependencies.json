@@ -573,7 +573,7 @@
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "packs/packs.json",
-   "version": "159.0.8154.59",
+   "version": "159.0.8154.107",
    "watch": "chrome-for-testing"
   },
   {
@@ -589,7 +589,7 @@
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "packs/packs.json",
-   "version": "159.0.8154.59",
+   "version": "159.0.8154.107",
    "watch": "chrome-for-testing"
   },
   {
@@ -669,7 +669,7 @@
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "packs/packs.json",
-   "version": "3.14.10",
+   "version": "3.14.11",
    "watch": "osv"
   },
   {

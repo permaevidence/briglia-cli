@@ -25,13 +25,13 @@ under the user's data folder. Each keeps its own licence:
 
 | Tool | Version | Licence | Source |
 |---|---|---|---|
-| Python (python-build-standalone) | 3.14.10 | PSF-2.0, plus each locked package's own licence | github.com/astral-sh/python-build-standalone |
+| Python (python-build-standalone) | 3.14.11 | PSF-2.0, plus each locked package's own licence | github.com/astral-sh/python-build-standalone |
 | PDFium through pypdfium2 | (python pack) | BSD-3-Clause and Apache-2.0 | github.com/bblanchon/pdfium-binaries, pypi.org/project/pypdfium2 |
 | ffmpeg (macOS) | 9.1 | GPL-3.0 | Martin Riedl's static builds, ffmpeg.martin-riedl.de |
 | pandoc | 3.14 | GPL-2.0-or-later | github.com/jgm/pandoc |
 | LibreOffice (Linux) | 26.8.3.1 | MPL-2.0 (with Apache-2.0 code); LibreOffice and The Document Foundation are TDF trademarks | download.documentfoundation.org |
-| Chrome headless shell | 159.0.8154.59 | BSD-3-Clause, with the licences listed in its LICENSE file | Chrome for Testing, storage.googleapis.com |
-| Chromium (Linux Browse fallback) | 159.0.8154.59 | BSD-3-Clause, with the licences listed in its LICENSE file | Chrome for Testing, storage.googleapis.com |
+| Chrome headless shell | 159.0.8154.107 | BSD-3-Clause, with the licences listed in its LICENSE file | Chrome for Testing, storage.googleapis.com |
+| Chromium (Linux Browse fallback) | 159.0.8154.107 | BSD-3-Clause, with the licences listed in its LICENSE file | Chrome for Testing, storage.googleapis.com |
 | ripgrep | 16.0.0 | MIT or Unlicense | github.com/BurntSushi/ripgrep |
 | Inter, Source Serif 4 | 4.1, 4.005R | SIL Open Font License 1.1 | github.com/rsms/inter, github.com/adobe-fonts/source-serif |
 | DejaVu fonts | 2.37 | Bitstream Vera and DejaVu licence | github.com/dejavu-fonts/dejavu-fonts |

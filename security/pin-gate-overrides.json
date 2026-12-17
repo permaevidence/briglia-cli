@@ -1,13 +1,4 @@
 {
   "schema": 1,
-  "overrides": [
-    {
-      "component": "toolpack:python",
-      "blocker": "CVE-2026-124249",
-      "reason": "CPython http.cookiejar: a site can delete other sites' cookies in a shared cookie jar; no code execution or disclosure; Briglia's skills make no web requests. No fixed CPython 3.14 release exists (3.14.10 is the newest; python-build-standalone 20261201 still ships it). Ends at the first python-build-standalone build with 3.14.11 (bump the pin). Owner approval: Telegram msg 9224, 2026-12-06 15:57 EST.",
-      "approvedBy": "Matteo",
-      "approvedOn": "2026-12-06",
-      "expires": "2027-01-05"
-    }
-  ]
+  "overrides": []
 }
