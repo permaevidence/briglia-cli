@@ -1,4 +1,13 @@
 {
   "schema": 1,
-  "overrides": []
+  "overrides": [
+    {
+      "component": "toolpack:python",
+      "blocker": "CVE-2026-147483",
+      "reason": "CPython 3.14.11 http.client can split responses with conflicting lengths behind a proxy or similar setup. Bundled document scripts make no direct HTTP requests and bundled dependencies install offline. User scripts and online package operations may be exposed. Ends early when a fixed standalone build is available. No renewal without approval.",
+      "approvedBy": "Matteo",
+      "approvedOn": "2026-12-17",
+      "expires": "2026-12-31"
+    }
+  ]
 }
