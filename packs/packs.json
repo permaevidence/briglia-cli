@@ -2331,7 +2331,7 @@
     },
     {
       "id": "chrome-headless-shell",
-      "version": "159.0.8154.107",
+      "version": "159.0.8154.112",
       "names": {
         "en": "HTML to PDF printer (Chrome headless shell)",
         "it": "Stampa da HTML a PDF (Chrome headless shell)"
@@ -2355,7 +2355,7 @@
             {
               "name": "chrome-headless-shell-mac-arm64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.107/mac-arm64/chrome-headless-shell-mac-arm64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/mac-arm64/chrome-headless-shell-mac-arm64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -2364,8 +2364,8 @@
                   "to": "chs"
                 }
               ],
-              "sha256": "9a9c2cff56c9ffc05461394b616f8783e4fa78fafc8b25a719f73230589dcc89",
-              "size": 105902845,
+              "sha256": "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
+              "size": 105866992,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -2383,14 +2383,14 @@
             {
               "path": "chs/LICENSE.headless_shell",
               "type": "file",
-              "size": 2081858,
-              "sha256": "59cde70a5aa243f853cb971782b72121b8656b5ed9705c230ce07253fb8038ce"
+              "size": 2080667,
+              "sha256": "052c441b0a923e3827a079cbae63c4277bec2902a5bb3e842998da0acd4640be"
             },
             {
               "path": "chs/chrome-headless-shell",
               "type": "file",
-              "size": 180188928,
-              "sha256": "5efb461efb22a3599a3552255ab5a4d7a0243a9a31af8829443b58450fbe9782"
+              "size": 180172416,
+              "sha256": "c01383e99875e796823e462bc00809b55b04d0047abd57f0bfecd5364a7b58d1"
             },
             {
               "path": "chs/headless_command_resources.pak",
@@ -2401,8 +2401,8 @@
             {
               "path": "chs/headless_lib_data.pak",
               "type": "file",
-              "size": 692612,
-              "sha256": "d4c41270e6da199b58ee186a4277759aa3caf4a66d6ea353f249242002292dda"
+              "size": 692558,
+              "sha256": "b896aa86fd1bc9464f92e44f29e6e3c2e9e04c9c4509350cfd2a29aef67ef464"
             },
             {
               "path": "chs/headless_lib_strings.pak",
@@ -2420,25 +2420,25 @@
               "path": "chs/libEGL.dylib",
               "type": "file",
               "size": 51296,
-              "sha256": "042d7e5575eb6140367b4b435e9fa5d8f0eb9d54df9c7343ab51e95a4df3ab16"
+              "sha256": "adf7a79ac52d8eeb305025303e15daca695576e0d3845ba324e04ab608d6ef8a"
             },
             {
               "path": "chs/libGLESv2.dylib",
               "type": "file",
               "size": 51296,
-              "sha256": "1b00275015af609a47be715196744cfddc43bd0107d3807a660be98611293859"
+              "sha256": "954c5e3bf366d3b546638f0aab3a3a5eb93111a5e4823bc70183322f6fa1120c"
             },
             {
               "path": "chs/libvk_swiftshader.dylib",
               "type": "file",
-              "size": 16755904,
-              "sha256": "e4ecd01b1e30686eb4576b59d997eabce8a24fb5c5a736d46e0b7d483c869f0d"
+              "size": 16689856,
+              "sha256": "4111e85332af2394084aa5a1c878479107081d3214709fe87bb7c97b5fd1feac"
             },
             {
               "path": "chs/libvulkan.dylib",
               "type": "file",
               "size": 450816,
-              "sha256": "f077b18e283281610f9ddd1ef61a1753d13ddb383ea85fc59c3439d493182fff"
+              "sha256": "7633e065a17604b1f2f4c5d7a1ce78e6399961a07d83d40e162a0405be242be8"
             },
             {
               "path": "chs/resources",
@@ -2468,7 +2468,7 @@
               "path": "chs/resources/accessibility/reading_mode_gdocs_helper_manifest.json",
               "type": "file",
               "size": 2376,
-              "sha256": "7537e1872856a2e5de4f7f6d5ba2ab5c3000b1f5835d10207e568ae032cd73c6"
+              "sha256": "11d3e84255473a4bdadbea20785c5a3b85da759a54ae053f4305f23a8e7def95"
             },
             {
               "path": "chs/v8_context_snapshot.arm64.bin",
@@ -2483,8 +2483,8 @@
               "sha256": "d717d915e31e7c27948b80b36ab34e2d897888114c5c7d0af835f93eb53e58f5"
             }
           ],
-          "installedBytes": 216529370,
-          "peakBytes": 323480791
+          "installedBytes": 216445565,
+          "peakBytes": 323361133
         },
         "linux-x64": {
           "provider": "private",
@@ -2494,7 +2494,7 @@
             {
               "name": "chrome-headless-shell-linux64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.107/linux64/chrome-headless-shell-linux64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-headless-shell-linux64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -2503,8 +2503,8 @@
                   "to": "chs"
                 }
               ],
-              "sha256": "1d9dc38e80e56bf5e2924cb884b0a28323657c10def0a600649c95b48a245fad",
-              "size": 131925368,
+              "sha256": "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
+              "size": 131970436,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -2522,14 +2522,14 @@
             {
               "path": "chs/LICENSE.headless_shell",
               "type": "file",
-              "size": 2293456,
-              "sha256": "fe9fd59e07a27efa69c816d4726b68564df93cd4b666eb81ac75df9dd61e2f92"
+              "size": 2292265,
+              "sha256": "d0bfa47bb631dadcf3b3003aefdc173685636f23899c369c918ee39d9821b53d"
             },
             {
               "path": "chs/chrome-headless-shell",
               "type": "file",
-              "size": 216247632,
-              "sha256": "48c2a2119e527ef14e1d084676edf2be23aa61ad00e84fac4010b70a4d51176a"
+              "size": 216292688,
+              "sha256": "a8b58fe0879807d121e7e969032a896f890492a4a2ca125918cee67bff6665f9"
             },
             {
               "path": "chs/deb.deps",
@@ -2546,8 +2546,8 @@
             {
               "path": "chs/headless_lib_data.pak",
               "type": "file",
-              "size": 695289,
-              "sha256": "5339175ad861c0d89148d1e64ed68017d7d22c9a27ca34563ccb8843edadd588"
+              "size": 695165,
+              "sha256": "db03742f8ce27f1cfb705f8ea5bcef94009cee48804770211c19ed67e0866228"
             },
             {
               "path": "chs/headless_lib_strings.pak",
@@ -2880,26 +2880,26 @@
             {
               "path": "chs/libEGL.so",
               "type": "file",
-              "size": 235992,
-              "sha256": "39dd4d93be11a43cc1f3258aa14f16f798a6dc3da9d3ad24749dfb998c93b1da"
+              "size": 235912,
+              "sha256": "c8297f82dd5d33a86f0a2dd780b6d4e9d0b9a65776b4a9cfee73f176d4e8f332"
             },
             {
               "path": "chs/libGLESv2.so",
               "type": "file",
-              "size": 235992,
-              "sha256": "d72fa48b7471cf28e82db75640a1cbb5e5eb07c85ec46e107417bf5c53f6803d"
+              "size": 235912,
+              "sha256": "04dcb384c1dd066c61cc37f39842d11109ebf2b320d955cbbe1a77325435f60f"
             },
             {
               "path": "chs/libvk_swiftshader.so",
               "type": "file",
-              "size": 4582696,
-              "sha256": "8fb53782c6c8438f4a7b26c95da6834eda73def5865aa25adf178ecd70de41a8"
+              "size": 4582616,
+              "sha256": "06a23d4e3abf6cc5c56f9508dfdd4fadb2ea678a03939ae04659ef01548e9c1d"
             },
             {
               "path": "chs/libvulkan.so.1",
               "type": "file",
-              "size": 618808,
-              "sha256": "149b250b122d497c33cf314c8e9fba1f66fb5e42cc930a79be214425b0184af0"
+              "size": 618728,
+              "sha256": "c3860c382c28337175ea13f69fd7a5c94afbe836ea2ad5cfc9ef92d2f3aed7f0"
             },
             {
               "path": "chs/locales",
@@ -3100,8 +3100,8 @@
             {
               "path": "chs/locales/de.pak",
               "type": "file",
-              "size": 735963,
-              "sha256": "50cb6cb26465d2d1994471317dc6208f068323cc77bd838ad93e74ee6ed40c52"
+              "size": 735957,
+              "sha256": "82e52383213807d32c7b74df3615835f487249dbf183df6b352db1a29ba5b4d5"
             },
             {
               "path": "chs/locales/de_FEMININE.pak",
@@ -3484,8 +3484,8 @@
             {
               "path": "chs/locales/id.pak",
               "type": "file",
-              "size": 643623,
-              "sha256": "af71b53298090f5bec048c0b19fd6c0e49a7cb6013ef829492e99d51da554b36"
+              "size": 643612,
+              "sha256": "2d10156bab6e4508f190c2bd6675afd209f9403c0d7dd58e5a0ec636a1755ae3"
             },
             {
               "path": "chs/locales/id_FEMININE.pak",
@@ -4204,8 +4204,8 @@
             {
               "path": "chs/locales/zh-TW.pak",
               "type": "file",
-              "size": 595160,
-              "sha256": "a16fe237b4c7a59cb0b45b9399ae8c4f2e048c6c233bd9d5ce7227a57facfb78"
+              "size": 595192,
+              "sha256": "c95b3c5d9db63c59d7d220a2b82ae4dcbf17236583e3177633ba34f66da33c92"
             },
             {
               "path": "chs/locales/zh-TW_FEMININE.pak",
@@ -4244,8 +4244,8 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 294152963,
-          "peakBytes": 427126907
+          "installedBytes": 294196399,
+          "peakBytes": 427215411
         },
         "linux-arm64": {
           "provider": "private",
@@ -4255,7 +4255,7 @@
             {
               "name": "chrome-headless-shell-linux-arm64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.107/linux-arm64/chrome-headless-shell-linux-arm64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux-arm64/chrome-headless-shell-linux-arm64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -4264,8 +4264,8 @@
                   "to": "chs"
                 }
               ],
-              "sha256": "d7ed30fd4414c0d0dbd05f2b250f741a3cf78905e1785ad7bfac1b1b59c689a7",
-              "size": 130052307,
+              "sha256": "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00",
+              "size": 130065932,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -4283,14 +4283,14 @@
             {
               "path": "chs/LICENSE.headless_shell",
               "type": "file",
-              "size": 2293456,
-              "sha256": "fe9fd59e07a27efa69c816d4726b68564df93cd4b666eb81ac75df9dd61e2f92"
+              "size": 2292265,
+              "sha256": "d0bfa47bb631dadcf3b3003aefdc173685636f23899c369c918ee39d9821b53d"
             },
             {
               "path": "chs/chrome-headless-shell",
               "type": "file",
-              "size": 203951504,
-              "sha256": "c5ca51b108c33dad8d7b0a4b8a11246543f92b73801096f67a6d2d0680648468"
+              "size": 203885968,
+              "sha256": "0a0ae9cdeed19e69c21ff4a5df6c499531f949a2ee4e514fe26ad8071ccfd19b"
             },
             {
               "path": "chs/deb.deps",
@@ -4307,8 +4307,8 @@
             {
               "path": "chs/headless_lib_data.pak",
               "type": "file",
-              "size": 695289,
-              "sha256": "5339175ad861c0d89148d1e64ed68017d7d22c9a27ca34563ccb8843edadd588"
+              "size": 695165,
+              "sha256": "db03742f8ce27f1cfb705f8ea5bcef94009cee48804770211c19ed67e0866228"
             },
             {
               "path": "chs/headless_lib_strings.pak",
@@ -4641,26 +4641,26 @@
             {
               "path": "chs/libEGL.so",
               "type": "file",
-              "size": 242176,
-              "sha256": "4f62c1357d0c277a96160994075fef2f0d2231309c63e8e5ef6dbcf4c943dd4e"
+              "size": 242288,
+              "sha256": "1c63c188b540c6aff8cd78b98161fa80a4a6b34ffea1c472472c88a66c980de6"
             },
             {
               "path": "chs/libGLESv2.so",
               "type": "file",
-              "size": 242184,
-              "sha256": "0b6dfc928c3fa1a04dc292351f7156d0f14f789d4719a32d96124721d6868e62"
+              "size": 242296,
+              "sha256": "8f05e4dca81d6a0bf3ec2f72dfc41e26767f2fd3322d6c136a9dbb41e0ce2546"
             },
             {
               "path": "chs/libvk_swiftshader.so",
               "type": "file",
-              "size": 17591296,
-              "sha256": "632f5f8fef33a005be847a6e7beb5cbc651c38f7ce4ae9237f7724a6735ffa60"
+              "size": 17591360,
+              "sha256": "c307dcbde630b98a879e23b871aeebcf7ac8c29dd31f935e95978fccb5e73c30"
             },
             {
               "path": "chs/libvulkan.so.1",
               "type": "file",
-              "size": 635448,
-              "sha256": "fb050e674ede80c782a6fbfe6f49c1338068454a8c626e2f1450e3d24c0e92a1"
+              "size": 635560,
+              "sha256": "9663280b4bbd231514ce7b7b0c2d9674112b9d97cd36aabc9fff5d56e4ab6b25"
             },
             {
               "path": "chs/locales",
@@ -4861,8 +4861,8 @@
             {
               "path": "chs/locales/de.pak",
               "type": "file",
-              "size": 735963,
-              "sha256": "50cb6cb26465d2d1994471317dc6208f068323cc77bd838ad93e74ee6ed40c52"
+              "size": 735957,
+              "sha256": "82e52383213807d32c7b74df3615835f487249dbf183df6b352db1a29ba5b4d5"
             },
             {
               "path": "chs/locales/de_FEMININE.pak",
@@ -5245,8 +5245,8 @@
             {
               "path": "chs/locales/id.pak",
               "type": "file",
-              "size": 643623,
-              "sha256": "af71b53298090f5bec048c0b19fd6c0e49a7cb6013ef829492e99d51da554b36"
+              "size": 643612,
+              "sha256": "2d10156bab6e4508f190c2bd6675afd209f9403c0d7dd58e5a0ec636a1755ae3"
             },
             {
               "path": "chs/locales/id_FEMININE.pak",
@@ -5965,8 +5965,8 @@
             {
               "path": "chs/locales/zh-TW.pak",
               "type": "file",
-              "size": 595160,
-              "sha256": "a16fe237b4c7a59cb0b45b9399ae8c4f2e048c6c233bd9d5ce7227a57facfb78"
+              "size": 595192,
+              "sha256": "c95b3c5d9db63c59d7d220a2b82ae4dcbf17236583e3177633ba34f66da33c92"
             },
             {
               "path": "chs/locales/zh-TW_FEMININE.pak",
@@ -6005,14 +6005,14 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 294893838,
-          "peakBytes": 425994721
+          "installedBytes": 294827402,
+          "peakBytes": 425941910
         }
       }
     },
     {
       "id": "chromium",
-      "version": "159.0.8154.107",
+      "version": "159.0.8154.112",
       "names": {
         "en": "Built-in web browser (Chrome for Testing)",
         "it": "Browser integrato (Chrome for Testing)"
@@ -6039,7 +6039,7 @@
             {
               "name": "chrome-linux64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.107/linux64/chrome-linux64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-linux64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -6048,8 +6048,8 @@
                   "to": "chrome"
                 }
               ],
-              "sha256": "76051ef38b0273029d6593f9a6667e626dc7b7ae1651d036c62986782777bc6c",
-              "size": 208992101,
+              "sha256": "6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb",
+              "size": 209036698,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -6113,8 +6113,8 @@
             {
               "path": "chrome/chrome",
               "type": "file",
-              "size": 311455048,
-              "sha256": "3b144b923d30801b61554fb2fd27a70a3811450d0e3e2c1b4451d472c031c662"
+              "size": 311512392,
+              "sha256": "24768d3628534b47574b567b2c08b74ccf8ee00a13c60bc1ad5937a47e609467"
             },
             {
               "path": "chrome/chrome-wrapper",
@@ -6138,7 +6138,7 @@
               "path": "chrome/chrome_crashpad_handler",
               "type": "file",
               "size": 2039704,
-              "sha256": "19ec229796a53bdfb0adcf74eed1ba4396ef4f6825f9290f53b0582cf3c94fd6"
+              "sha256": "5aa7e36306d4a6fcb933842b2ecc8c08e633d4a01920a9319bfcc4b2fadefd43"
             },
             {
               "path": "chrome/chrome_sandbox",
@@ -6483,26 +6483,26 @@
             {
               "path": "chrome/libEGL.so",
               "type": "file",
-              "size": 235992,
-              "sha256": "39dd4d93be11a43cc1f3258aa14f16f798a6dc3da9d3ad24749dfb998c93b1da"
+              "size": 235912,
+              "sha256": "c8297f82dd5d33a86f0a2dd780b6d4e9d0b9a65776b4a9cfee73f176d4e8f332"
             },
             {
               "path": "chrome/libGLESv2.so",
               "type": "file",
-              "size": 235992,
-              "sha256": "d72fa48b7471cf28e82db75640a1cbb5e5eb07c85ec46e107417bf5c53f6803d"
+              "size": 235912,
+              "sha256": "04dcb384c1dd066c61cc37f39842d11109ebf2b320d955cbbe1a77325435f60f"
             },
             {
               "path": "chrome/libvk_swiftshader.so",
               "type": "file",
-              "size": 4582696,
-              "sha256": "8fb53782c6c8438f4a7b26c95da6834eda73def5865aa25adf178ecd70de41a8"
+              "size": 4582616,
+              "sha256": "06a23d4e3abf6cc5c56f9508dfdd4fadb2ea678a03939ae04659ef01548e9c1d"
             },
             {
               "path": "chrome/libvulkan.so.1",
               "type": "file",
-              "size": 618808,
-              "sha256": "149b250b122d497c33cf314c8e9fba1f66fb5e42cc930a79be214425b0184af0"
+              "size": 618728,
+              "sha256": "c3860c382c28337175ea13f69fd7a5c94afbe836ea2ad5cfc9ef92d2f3aed7f0"
             },
             {
               "path": "chrome/locales",
@@ -6703,8 +6703,8 @@
             {
               "path": "chrome/locales/de.pak",
               "type": "file",
-              "size": 735963,
-              "sha256": "50cb6cb26465d2d1994471317dc6208f068323cc77bd838ad93e74ee6ed40c52"
+              "size": 735957,
+              "sha256": "82e52383213807d32c7b74df3615835f487249dbf183df6b352db1a29ba5b4d5"
             },
             {
               "path": "chrome/locales/de_FEMININE.pak",
@@ -7087,8 +7087,8 @@
             {
               "path": "chrome/locales/id.pak",
               "type": "file",
-              "size": 643623,
-              "sha256": "af71b53298090f5bec048c0b19fd6c0e49a7cb6013ef829492e99d51da554b36"
+              "size": 643612,
+              "sha256": "2d10156bab6e4508f190c2bd6675afd209f9403c0d7dd58e5a0ec636a1755ae3"
             },
             {
               "path": "chrome/locales/id_FEMININE.pak",
@@ -7807,8 +7807,8 @@
             {
               "path": "chrome/locales/zh-TW.pak",
               "type": "file",
-              "size": 595160,
-              "sha256": "a16fe237b4c7a59cb0b45b9399ae8c4f2e048c6c233bd9d5ce7227a57facfb78"
+              "size": 595192,
+              "sha256": "c95b3c5d9db63c59d7d220a2b82ae4dcbf17236583e3177633ba34f66da33c92"
             },
             {
               "path": "chrome/locales/zh-TW_FEMININE.pak",
@@ -7841,8 +7841,8 @@
             {
               "path": "chrome/resources.pak",
               "type": "file",
-              "size": 25537817,
-              "sha256": "27acf2fe7e812586648e520d1f060176554b97a1c6509fbd0512d337d18b2314"
+              "size": 25537693,
+              "sha256": "5485108677178bfd33715fb5967dc44e102b47b6c5cfe95e41ae1e3caa089404"
             },
             {
               "path": "chrome/resources/accessibility",
@@ -7868,7 +7868,7 @@
               "path": "chrome/resources/accessibility/reading_mode_gdocs_helper_manifest.json",
               "type": "file",
               "size": 2376,
-              "sha256": "7537e1872856a2e5de4f7f6d5ba2ab5c3000b1f5835d10207e568ae032cd73c6"
+              "sha256": "11d3e84255473a4bdadbea20785c5a3b85da759a54ae053f4305f23a8e7def95"
             },
             {
               "path": "chrome/resources/inspector_overlay",
@@ -7905,8 +7905,8 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 432715585,
-          "peakBytes": 642756262
+          "installedBytes": 432772500,
+          "peakBytes": 642857774
         },
         "linux-arm64": {
           "provider": "private",
@@ -7916,7 +7916,7 @@
             {
               "name": "chrome-linux-arm64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.107/linux-arm64/chrome-linux-arm64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux-arm64/chrome-linux-arm64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -7925,8 +7925,8 @@
                   "to": "chrome"
                 }
               ],
-              "sha256": "622b5569caf0799a88ce7bea5c962c885f2bf61f9519d2e51dae33c9a9f5b2d4",
-              "size": 207256884,
+              "sha256": "e843c235a8544e90d5db31d8113d49b3cffc40e57e3701280791a455c2994b5d",
+              "size": 207265436,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -7991,7 +7991,7 @@
               "path": "chrome/chrome",
               "type": "file",
               "size": 301206920,
-              "sha256": "d78af40ab8323d07bda91480f9a1cae29074672ca1f09a8475a4b4ec82956f82"
+              "sha256": "a02c543ffb87158244bd003075a46158e148f21c6c84ae05e85f0bff14ccd965"
             },
             {
               "path": "chrome/chrome-wrapper",
@@ -8014,8 +8014,8 @@
             {
               "path": "chrome/chrome_crashpad_handler",
               "type": "file",
-              "size": 1591000,
-              "sha256": "c0876f05564bfbf90d506f125fb454d0f5cb4b648a4e0502377493a4a1ab4eaa"
+              "size": 1591448,
+              "sha256": "b14bfa3dbe87f96920473870e5fb32fd5bc439ca4701b28c62531548dc9c0d68"
             },
             {
               "path": "chrome/chrome_sandbox",
@@ -8360,26 +8360,26 @@
             {
               "path": "chrome/libEGL.so",
               "type": "file",
-              "size": 242176,
-              "sha256": "4f62c1357d0c277a96160994075fef2f0d2231309c63e8e5ef6dbcf4c943dd4e"
+              "size": 242288,
+              "sha256": "1c63c188b540c6aff8cd78b98161fa80a4a6b34ffea1c472472c88a66c980de6"
             },
             {
               "path": "chrome/libGLESv2.so",
               "type": "file",
-              "size": 242184,
-              "sha256": "0b6dfc928c3fa1a04dc292351f7156d0f14f789d4719a32d96124721d6868e62"
+              "size": 242296,
+              "sha256": "8f05e4dca81d6a0bf3ec2f72dfc41e26767f2fd3322d6c136a9dbb41e0ce2546"
             },
             {
               "path": "chrome/libvk_swiftshader.so",
               "type": "file",
-              "size": 17591296,
-              "sha256": "632f5f8fef33a005be847a6e7beb5cbc651c38f7ce4ae9237f7724a6735ffa60"
+              "size": 17591360,
+              "sha256": "c307dcbde630b98a879e23b871aeebcf7ac8c29dd31f935e95978fccb5e73c30"
             },
             {
               "path": "chrome/libvulkan.so.1",
               "type": "file",
-              "size": 635448,
-              "sha256": "fb050e674ede80c782a6fbfe6f49c1338068454a8c626e2f1450e3d24c0e92a1"
+              "size": 635560,
+              "sha256": "9663280b4bbd231514ce7b7b0c2d9674112b9d97cd36aabc9fff5d56e4ab6b25"
             },
             {
               "path": "chrome/locales",
@@ -8580,8 +8580,8 @@
             {
               "path": "chrome/locales/de.pak",
               "type": "file",
-              "size": 735963,
-              "sha256": "50cb6cb26465d2d1994471317dc6208f068323cc77bd838ad93e74ee6ed40c52"
+              "size": 735957,
+              "sha256": "82e52383213807d32c7b74df3615835f487249dbf183df6b352db1a29ba5b4d5"
             },
             {
               "path": "chrome/locales/de_FEMININE.pak",
@@ -8964,8 +8964,8 @@
             {
               "path": "chrome/locales/id.pak",
               "type": "file",
-              "size": 643623,
-              "sha256": "af71b53298090f5bec048c0b19fd6c0e49a7cb6013ef829492e99d51da554b36"
+              "size": 643612,
+              "sha256": "2d10156bab6e4508f190c2bd6675afd209f9403c0d7dd58e5a0ec636a1755ae3"
             },
             {
               "path": "chrome/locales/id_FEMININE.pak",
@@ -9684,8 +9684,8 @@
             {
               "path": "chrome/locales/zh-TW.pak",
               "type": "file",
-              "size": 595160,
-              "sha256": "a16fe237b4c7a59cb0b45b9399ae8c4f2e048c6c233bd9d5ce7227a57facfb78"
+              "size": 595192,
+              "sha256": "c95b3c5d9db63c59d7d220a2b82ae4dcbf17236583e3177633ba34f66da33c92"
             },
             {
               "path": "chrome/locales/zh-TW_FEMININE.pak",
@@ -9718,8 +9718,8 @@
             {
               "path": "chrome/resources.pak",
               "type": "file",
-              "size": 21877037,
-              "sha256": "c5c6aec10599d5c467c4122bbfdff1e6132f13533d778cfa4bb42e24ab3b7338"
+              "size": 21876913,
+              "sha256": "27bd5c798f7f02df9dc8d09bb5f37bbf16b7733d90950dc7d9c870ca6aefe8ba"
             },
             {
               "path": "chrome/resources/accessibility",
@@ -9745,7 +9745,7 @@
               "path": "chrome/resources/accessibility/reading_mode_gdocs_helper_manifest.json",
               "type": "file",
               "size": 2376,
-              "sha256": "7537e1872856a2e5de4f7f6d5ba2ab5c3000b1f5835d10207e568ae032cd73c6"
+              "sha256": "11d3e84255473a4bdadbea20785c5a3b85da759a54ae053f4305f23a8e7def95"
             },
             {
               "path": "chrome/resources/inspector_overlay",
@@ -9782,8 +9782,8 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 429471176,
-          "peakBytes": 637776636
+          "installedBytes": 429471915,
+          "peakBytes": 637785927
         }
       }
     },
