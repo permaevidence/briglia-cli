@@ -1837,8 +1837,9 @@ extension ConversationManager {
 
         // The prompt can precede runtime convergence. Its idle gate needs
         // open admission, so wait only here, never inside the pause.
-        // Allow for Playwright's normal 30s handshake deferral plus time for verification.
-        let deadline = ProcessInfo.processInfo.systemUptime + 45
+        // A fresh browser install and registry reload can take over a minute.
+        // This cancellable wait ends as soon as startup converges, up to 120 seconds.
+        let deadline = ProcessInfo.processInfo.systemUptime + 120
         while UpgradeReadiness.convergence > 0 {
             let left = deadline - ProcessInfo.processInfo.systemUptime
             guard left > 0, stillWanted(), !admissionPaused, stalledConfirmUpdateId == nil,
