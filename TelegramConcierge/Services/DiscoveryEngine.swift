@@ -146,27 +146,43 @@ extension DiscoverySearch {
 
         var walk = base + ["--files", "-0"]
         if shallow { walk += ["--max-depth", "1"] }
-        walk += ["--", resolved]
         if mode == nil {
-            try await runChild(executable, managed: managed, args: walk, format: .paths)
+            try await runChild(executable, managed: managed, args: walk + ["--", resolved], format: .paths)
             return
         }
 
-        // The walk applies project ignores and type selection. Pin its root
-        // before launch and never give the second child a name to reopen.
+        // Walk "." from the child's working directory so a rename after
+        // launch cannot redirect its ignore lookups to another tree.
         let directory = open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard directory >= 0 else { throw Failure.partial("Cannot read the search root.") }
         defer { close(directory) }
+        var pinned = stat()
+        guard fstat(directory, &pinned) == 0 else { throw Failure.partial("Cannot verify the search root.") }
+        let sameSpelling = root.utf8.elementsEqual(resolved.utf8)
+        func verifyRoot() throws {
+            var current = stat()
+            func matches() -> Bool {
+                current.st_mode & S_IFMT == S_IFDIR &&
+                    current.st_dev == pinned.st_dev && current.st_ino == pinned.st_ino
+            }
+            guard lstat(resolved, &current) == 0, matches(),
+                  sameSpelling || (fstatat(AT_FDCWD, root, &current, 0) == 0 && matches()) else {
+                // Even earlier rows would now identify files in a different tree.
+                throw Failure.invalid("Search root changed. Retry the search.")
+            }
+        }
         var searched = false
-        try await runChild(executable, managed: managed, args: walk, format: .walk) { paths in
+        func searchFiles(_ paths: [String]) async throws {
             for path in paths {
                 try self.checkTime()
-                guard let input = self.openInput(path, under: directory) else {
+                guard let input = try self.openInput(path, under: directory, verifyRoot: verifyRoot) else {
                     self.incomplete("An eligible file changed or could not be read.")
                     continue
                 }
                 defer { try? input.handle.close() }
+                try verifyRoot()
                 guard try self.isText(input.handle.fileDescriptor) else { continue }
+                try verifyRoot()
                 // Sort by the opened object too. A later attributes lookup
                 // through the original name could follow a replaced parent.
                 self.inputDate = input.date
@@ -176,14 +192,25 @@ extension DiscoverySearch {
                 searched = true
             }
         }
-        // Even an empty eligible set must reject a bad regex. The child
-        // receives closed stdin, never the caller's terminal.
-        if !searched && reason == nil {
-            try await runChild(executable, managed: managed, args: base + search + ["-"], format: format)
+        do {
+            try await runChild(executable, managed: managed, args: walk + ["--", "."], format: .walk,
+                               verifyRoot: verifyRoot, batch: searchFiles)
+            // Even an empty eligible set must reject a bad regex. The child
+            // receives closed stdin, never the caller's terminal.
+            if !searched && reason == nil {
+                try verifyRoot()
+                try await runChild(executable, managed: managed, args: base + search + ["-"], format: format)
+            }
+        } catch {
+            // A timeout or read failure can otherwise return earlier rows.
+            if !Task.isCancelled { try verifyRoot() }
+            throw error
         }
+        try verifyRoot()
     }
 
-    private func openInput(_ path: String, under rootFD: Int32) -> (handle: FileHandle, date: Date)? {
+    private func openInput(_ path: String, under rootFD: Int32,
+                           verifyRoot: () throws -> Void) throws -> (handle: FileHandle, date: Date)? {
         guard let relative = relativePath(path) else { return nil }
         let parts = relative.utf8.split(separator: 47, omittingEmptySubsequences: false)
         guard let leaf = parts.last, !parts.contains(where: { $0.isEmpty || $0.first == 46 }) else { return nil }
@@ -193,6 +220,7 @@ extension DiscoverySearch {
         for component in parts.dropLast() {
             let name = String(decoding: component, as: UTF8.self)
             guard !DiscoveryTools.bakedInIgnores.contains(name) else { return nil }
+            try verifyRoot()
             let next = openat(parent, name, flags | O_DIRECTORY)
             guard next >= 0 else { return nil }
             if parent != rootFD { close(parent) }
@@ -200,6 +228,7 @@ extension DiscoverySearch {
         }
         let name = String(decoding: leaf, as: UTF8.self)
         var prior = stat(), actual = stat()
+        try verifyRoot()
         guard fstatat(parent, name, &prior, AT_SYMLINK_NOFOLLOW) == 0,
               prior.st_mode & S_IFMT == S_IFREG else { return nil }
         let fd = openat(parent, name, flags | O_NONBLOCK)
@@ -223,15 +252,47 @@ extension DiscoverySearch {
     private func isText(_ fd: Int32) throws -> Bool {
         var chunk = [UInt8](repeating: 0, count: DiscoveryBuffers.chunk)
         var offset: off_t = 0
+        var littleEndian: Bool?
+        var expectingLowSurrogate = false
+        func malformed() -> Bool {
+            incomplete("Skipped malformed UTF-16 text.")
+            return false
+        }
         while true {
-            try checkTime()
-            let n = pread(fd, &chunk, DiscoveryBuffers.chunk, offset)
-            if n < 0 && errno == EINTR { continue }
-            if n < 0 { incomplete("Could not read all eligible files."); return false }
-            if n == 0 { return true }
-            try buffers.observe(chunk: n)
-            if memchr(&chunk, 0, n) != nil { return false }
-            offset += off_t(n)
+            // Fill the even-sized chunk across short reads so neither the
+            // BOM nor a code unit can straddle two screening passes.
+            var count = 0
+            while count < chunk.count {
+                try checkTime()
+                let n = chunk.withUnsafeMutableBufferPointer {
+                    pread(fd, $0.baseAddress! + count, $0.count - count, offset + off_t(count))
+                }
+                if n < 0 && errno == EINTR { continue }
+                if n < 0 { incomplete("Could not read all eligible files."); return false }
+                if n == 0 { break }
+                count += n
+            }
+            try buffers.observe(chunk: count)
+            if offset == 0 && count >= 2 {
+                if chunk[0] == 0xff && chunk[1] == 0xfe { littleEndian = true }
+                if chunk[0] == 0xfe && chunk[1] == 0xff { littleEndian = false }
+            }
+            if let littleEndian {
+                // rg decodes the original BOM-bearing stdin. Screen for
+                // decoded NUL and validate pairs, including across chunks.
+                guard count.isMultiple(of: 2) else { return malformed() }
+                var i = offset == 0 ? 2 : 0
+                while i < count {
+                    let hi = chunk[littleEndian ? i + 1 : i]
+                    let lo = chunk[littleEndian ? i : i + 1]
+                    guard expectingLowSurrogate == (0xdc...0xdf).contains(hi) else { return malformed() }
+                    if hi == 0 && lo == 0 { return false }
+                    expectingLowSurrogate = (0xd8...0xdb).contains(hi)
+                    i += 2
+                }
+            } else if memchr(&chunk, 0, count) != nil { return false }
+            if count < chunk.count { return expectingLowSurrogate ? malformed() : true }
+            offset += off_t(count)
         }
     }
 }

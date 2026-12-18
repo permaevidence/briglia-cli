@@ -122,4 +122,34 @@ final class DiscoveryLauncher {
         if state == "system" { checks.check(executables.contains(path), "system fallback") }
         checks.check(owner.types("pack_request") == 0, "selection requested an install")
     }
+
+    func verifyComplexInclude(executor: ToolExecutor, checks: DiscoveryChecks) async throws {
+        checks.current = "automatic/managed-include"
+        try fixtures.text("managed/.ignore", "skip.txt\n")
+        try fixtures.text("managed/sub/a.txt", "HIT one\n")
+        try fixtures.text("managed/sub/b.txt", "before\nHIT two\n")
+        try fixtures.text("managed/sub/skip.txt", "HIT ignored\n")
+        try fixtures.text("managed/sub/data.txt", "HIT binary\0\n")
+        let spec = """
+        {"id":"managed-include","tool":"grep",
+         "args":{"path":"managed","pattern":"HIT","include":"sub/*.txt"},
+         "expect":{"backend":"ripgrep","complete":true,"total":2,"lines":[
+           {"file":"sub/a.txt","line":1,"text":"HIT one"},
+           {"file":"sub/b.txt","line":2,"text":"HIT two"}]}}
+        """
+        let row = try JSONDecoder().decode(DiscoveryCase.self, from: Data(spec.utf8))
+        let call = try row.call(in: fixtures)
+        let deps = DiscoveryTestDependencies(fixtures: fixtures, fault: "preferred")
+        deps.systemDirectories = try prepare("preferred", checks: checks)
+        let content = await DiscoveryTools.$testing.withValue(deps) { await executor.executeGrep(call) }
+        let wire = try ProviderToolResultRenderer.wireText(for: ToolResultMessage(toolCallId: call.id, content: content))
+        try checks.verify(wire, row: row, engine: "automatic", path: row.path(in: fixtures))
+        let children = deps.processes
+        let trace = try String(contentsOf: fixtures.url("trace"), encoding: .utf8)
+        checks.check(trace == "managed\nmanaged\nmanaged\n" && deps.attempts == Array(repeating: launcher, count: 3) &&
+                     children.count == 3 && children.allSatisfy { $0.executableURL?.path == launcher && !$0.isRunning } &&
+                     children.first?.arguments?.contains("--files") == true &&
+                     children.dropFirst().allSatisfy { $0.arguments?.last == "-" }, "expected managed walk and two inputs")
+        checks.check(!deps.usedNative && owner.types("pack_request") == 0, "unexpected fallback or install request")
+    }
 }

@@ -10,13 +10,16 @@ extension DiscoverySearch {
     /// gets at most one read per poll, including when stderr is already full.
     func runChild(_ executable: String, managed: Bool, args: [String], format: DiscoveryStream.Format,
                   input: (handle: FileHandle, path: String)? = nil,
+                  verifyRoot: (() throws -> Void)? = nil,
                   batch: (([String]) async throws -> Void)? = nil) async throws {
         try checkTime()
         let child = DiscoveryTools.searchProcess(executable, arguments: args)
+        if format == .walk { child.currentDirectoryURL = URL(fileURLWithPath: resolved, isDirectory: true) }
         if let input { child.standardInput = input.handle }
         let out = Pipe(), err = Pipe()
         child.standardOutput = out
         child.standardError = err
+        try verifyRoot?()
         do { try child.run() } catch {
             if startedSearch { throw Failure.partial("Could not launch the next search batch.") }
             throw Failure.unavailable("Ripgrep launch failed.")
@@ -46,6 +49,7 @@ extension DiscoverySearch {
         var fds = [out, err].map { pollfd(fd: $0.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0) }
         let readFailure = Failure.partial("Could not read the search engine output.")
         do {
+            try verifyRoot?()
             while fds[0].fd >= 0 || fds[1].fd >= 0 {
                 try checkTime()
                 let ready = poll(&fds, 2, 10)
@@ -70,6 +74,7 @@ extension DiscoverySearch {
                         try buffers.observe(chunk: n, record: stream.record.count)
                     } else {
                         sawOutput = true
+                        try verifyRoot?()
                         try chunk.withUnsafeBufferPointer { try stream.consume($0.baseAddress!, count: n) }
                         if let batch, buffers.paths >= 32 * 1024 {
                             buffers.walker = chunk.count + stream.record.count
@@ -86,6 +91,7 @@ extension DiscoverySearch {
                 try? await Task.sleep(nanoseconds: 2_000_000)
             }
             try checkTime()
+            try verifyRoot?()
         } catch {
             if child.isRunning { await ProcessTree.terminate(child, graceNanos: 100_000_000) }
             if ownsGroup && !child.isRunning && kill(pid, 0) == -1 && errno == ESRCH {
@@ -222,6 +228,10 @@ final class DiscoveryStream {
     }
 
     private func sourcePath(_ raw: String) -> String? {
+        if format == .walk && raw.utf8.first != 47 {
+            let relative = raw.utf8.starts(with: [46, 47]) ? String(decoding: raw.utf8.dropFirst(2), as: UTF8.self) : raw
+            return (search.resolved == "/" ? "/" : search.resolved + "/") + relative
+        }
         guard let inputPath else { return raw }
         return raw == "<stdin>" ? inputPath : nil
     }

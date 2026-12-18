@@ -19,10 +19,12 @@ struct DiscoveryRegressions {
         case "native", "ripgrep":
             try await scope()
             try await encoding()
+            if mode == "ripgrep" { try await utf16Includes() }
             try await replies()
             try await cancellation()
         case "reader":
             try await replacement()
+            try await rootReplacement()
             try await cleanup()
         default: return
         }
@@ -147,6 +149,49 @@ struct DiscoveryRegressions {
         }
     }
 
+    private func utf16Includes() async throws {
+        let path = fixtures.url("utf16").path
+        let line = "HIT AĀA 🌿"
+        let files = ["le", "be"].map { path + "/sub/" + $0 + ".txt" }
+        for order in ["le", "be"] {
+            func encoded(_ text: String) -> Data {
+                var bytes = Data()
+                for unit in ("\u{feff}" + text).utf16 {
+                    let hi = UInt8(unit >> 8), lo = UInt8(truncatingIfNeeded: unit)
+                    bytes.append(order == "le" ? lo : hi)
+                    bytes.append(order == "le" ? hi : lo)
+                }
+                return bytes
+            }
+            // Split a surrogate pair across reads. The second line also has
+            // adjacent zero bytes that belong to different code units.
+            let prefix = String(repeating: "a", count: DiscoveryBuffers.chunk / 2 - 2)
+            try fixtures.write("utf16/sub/\(order).txt", encoded(prefix + "🌿\r\n" + line + "\r\n"))
+            try fixtures.write("utf16/sub/binary-\(order).txt", encoded("HIT\n\0tail"))
+            let broken = encoded("HIT\n🌿")
+            try fixtures.write("broken/sub/odd-\(order).txt", broken.dropLast())
+            try fixtures.write("broken/sub/high-\(order).txt", broken.dropLast(2))
+        }
+        for output in ["content", "count", "files_with_matches"] {
+            let args = ["include": "sub/*.txt", "output_mode": output]
+            let json = try await request("utf16-" + output, path, "HIT", args)
+            let content = output == "content"
+            checks.check(json["complete"] as? Bool == true &&
+                         json[content ? "total_matches" : "total_files"] as? Int == 2, "UTF-16 coverage")
+            if output == "files_with_matches" {
+                checks.check(json["files"] as? [String] == files, "UTF-16 file identities")
+            } else {
+                let rows = json[content ? "matches" : "files"] as? [JSON] ?? []
+                checks.check(rows.compactMap { $0["file"] as? String } == files && rows.allSatisfy {
+                    content ? ($0["line"] as? Int == 2 && $0["text"] as? String == line) : $0["count"] as? Int == 1
+                }, "UTF-16 lines or counts")
+            }
+            let bad = try await request("broken-" + output, fixtures.url("broken").path, "HIT", args)
+            checks.check((bad["error"] as? String)?.contains("UTF-16") == true &&
+                         bad["matches"] == nil && bad["files"] == nil, "malformed UTF-16 searched or silently skipped")
+        }
+    }
+
     private func replies() async throws {
         let name = "reply-" + fixtures.secret
         let path = fixtures.url(name).path
@@ -235,6 +280,73 @@ struct DiscoveryRegressions {
             let rejected = try await request("stale-" + folder, path, "HIT", ["include": "sub/*"], script: stale)
             checks.check((rejected["error"] as? String)?.contains("changed") == true && rejected["matches"] == nil,
                          "opened a symlink from a stale walk")
+        }
+    }
+
+    private func rootReplacement() async throws {
+        let quote = PackLaunchers.shQuote
+        for phase in ["walk", "empty", "restored", "input"] {
+            let name = "root-" + phase
+            let path = fixtures.url(name).path
+            let other = fixtures.url(name + "-other").path
+            let old = path + "-old"
+            for folder in [name, name + "-other"] {
+                try fixtures.text(folder + "/.ignore", folder == name ? "private.txt\n" : "public.txt\n")
+                try fixtures.text(folder + "/sub/private.txt", "HIT private\n")
+                try fixtures.text(folder + "/sub/public.txt", "HIT public\n")
+            }
+            if phase == "input" { try fixtures.text(name + "/sub/second.txt", "HIT second\n") }
+            let swap = """
+            /bin/mv \(quote(path)) \(quote(old))
+            /bin/mv \(quote(other)) \(quote(path))
+            """
+            let walk: String
+            switch phase {
+            case "restored":
+                // Withhold all output until the original name is back.
+                let saved = quote(fixtures.url(name + "-paths").path)
+                walk = """
+                \(swap)
+                \(quote(pinned)) "$@" > \(saved)
+                /bin/mv \(quote(path)) \(quote(other))
+                /bin/mv \(quote(old)) \(quote(path))
+                /bin/cat \(saved)
+                """
+            case "empty": walk = swap + "\nexit 1"
+            case "input": walk = "exec \(quote(pinned)) \"$@\""
+            default:
+                // Force the replacement's real ignore rules even if the
+                // ordinary walker is anchored to its working directory.
+                walk = """
+                \(swap)
+                exec \(quote(pinned)) --files -0 -- \(quote(path))
+                """
+            }
+            let trace = name + "-reads"
+            try fixtures.text(trace, "")
+            let script = """
+            case " $* " in
+              *" --files "*)
+                \(walk)
+                exit 0 ;;
+            esac
+            echo read >> \(quote(fixtures.url(trace).path))
+            \(phase == "input" ? swap : "")
+            exec \(quote(pinned)) "$@"
+            """
+            let json = try await request(name, path, "HIT", ["include": "sub/*.txt"], script: script)
+            let reads = try String(contentsOf: fixtures.url(trace), encoding: .utf8)
+            if phase == "restored" && json["error"] == nil {
+                // An early identity check can also reject the swap at launch.
+                let rows = json["matches"] as? [JSON]
+                checks.check(reads == "read\n" && json["complete"] as? Bool == true && rows?.count == 1 &&
+                             rows?.first?["text"] as? String == "HIT public" &&
+                             rows?.first?["file"] as? String == path + "/sub/public.txt", "walk switched roots")
+            } else {
+                checks.check((json["error"] as? String)?.contains("root changed") == true &&
+                             json["matches"] == nil && json["files"] == nil, "accepted a replaced root")
+                checks.check(reads == (phase == "input" ? "read\n" : ""), "searched a stale path")
+            }
         }
     }
 

@@ -70,6 +70,7 @@ struct DiscoverySelftest: AsyncParsableCommand {
                 if checks.failed == failures { print("✔ \(checks.current) contract") }
             }
             if stress == nil {
+                if let launcher { try await launcher.verifyComplexInclude(executor: executor, checks: checks) }
                 try await DiscoveryRegressions(mode: mode, fixtures: fixtures, executor: executor, checks: checks).run()
             }
             print("discovery \(mode) rows=\(selected.count)")
