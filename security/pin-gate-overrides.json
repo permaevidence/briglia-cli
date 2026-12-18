@@ -12,7 +12,7 @@
     {
       "component": "toolpack:python",
       "blocker": "CVE-2026-19552",
-      "reason": "CLI 0.2.84 only. CPython 3.14.11 ssl.get_server_certificate with ca_certs can accept a certificate for the wrong host. No direct calls found in Briglia or bundled dependencies. User scripts may be exposed. Ends early when a fixed standalone build is available. No renewal without approval.",
+      "reason": "CLI 0.2.85 only. CPython 3.14.11 ssl.get_server_certificate with ca_certs can accept a certificate for the wrong host. No direct calls found in Briglia or bundled dependencies. User scripts may be exposed. Ends early when a fixed standalone build is available. No renewal without approval.",
       "approvedBy": "Matteo",
       "approvedOn": "2026-12-18",
       "expires": "2026-12-31"
