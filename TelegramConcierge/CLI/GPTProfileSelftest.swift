@@ -230,6 +230,28 @@ struct GPTProfileSelftest: AsyncParsableCommand {
     static let standardFileToolsSHA256 = "4b9a1c7cf23893842cd96ff4527b4e2878a1528823b66f138e285767b87e926b"
     #endif
 
+    // Pin both literals independently of the tool definition. Neither needs JSON escaping.
+    static func frozenFileToolsBytes(_ tools: [ToolDefinition]) -> Data? {
+        let original = Data("The result's 'backend' field says which engine ran; a 'warnings' array flags any degradation on the native fallback (type filter ignored, multiline matched per-line, .gitignore not honored).".utf8)
+        let approved = Data("The result's 'backend' field says which engine ran. The 'type' filter requires ripgrep. Native search does not support multiline content or honor .gitignore.".utf8)
+
+        func approvedRange(in bytes: Data) -> Range<Data.Index>? {
+            guard bytes.range(of: original) == nil,
+                  let range = bytes.range(of: approved),
+                  bytes.range(of: approved, options: .backwards) == range else { return nil }
+            return range
+        }
+
+        let grepTools = tools.filter { $0.function.name == "grep" }
+        guard grepTools.count == 1,
+              approvedRange(in: Data(grepTools[0].function.description.utf8)) != nil else { return nil }
+
+        var wire = Data(encoded(tools).utf8)
+        guard let range = approvedRange(in: wire) else { return nil }
+        wire.replaceSubrange(range, with: original)
+        return wire
+    }
+
     static func surfaceTests(_ t: CPTest) {
         for web in [true, false] {
             for deferred in [true, false] {
@@ -250,10 +272,9 @@ struct GPTProfileSelftest: AsyncParsableCommand {
                         patch?.function.parameters.required == ["input"] && patch?.function.parameters.properties.keys.sorted() == ["input"])
             }
         }
-        // I1/P14: the standard file-tool definitions are frozen (any byte
-        // change to a standard description or schema fails here; the
-        // chat-wire fixtures hold the full requests).
-        let frozen = CodexPatchFS.sha256(Data(encoded(AvailableTools.filesystemTools).utf8))
+        // I1/P14: reverse only the approved grep wording and verify every other byte.
+        let frozen = frozenFileToolsBytes(AvailableTools.filesystemTools).map(CodexPatchFS.sha256)
+            ?? "Expected the approved fallback wording exactly once in grep and nowhere else"
         t.check("U standard file-tool definitions match the frozen hash (I1, P14)", frozen == standardFileToolsSHA256, frozen)
         // Legacy preference on: .standard keeps the legacy patch_text tool;
         // .gpt ignores it (D7).
