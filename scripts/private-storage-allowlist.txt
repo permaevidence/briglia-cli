@@ -116,6 +116,8 @@ TelegramConcierge/Services/ConversationManager.swift :: try FileManager.default.
 TelegramConcierge/Services/DiffUtil.swift :: let proc = Process() :: diff(1) reads its two temp inputs and writes nothing
 TelegramConcierge/Services/DiffUtil.swift :: try (new.data(using: .utf8) ?? Data()).write(to: newURL, options: .atomic) :: diff(1) input pair under NSTemporaryDirectory, outside both roots, removed on return
 TelegramConcierge/Services/DiffUtil.swift :: try (old.data(using: .utf8) ?? Data()).write(to: oldURL, options: .atomic) :: diff(1) input pair under NSTemporaryDirectory, outside both roots, removed on return
+TelegramConcierge/Services/DiscoveryEngine.swift :: let fd = openat(parent, name, flags | O_NONBLOCK) :: openInput opens an existing file read-only (O_RDONLY, O_NOFOLLOW, no O_CREAT) and verifies its regular-file type and identity before passing it to ripgrep as stdin.
+TelegramConcierge/Services/DiscoveryEngine.swift :: let next = openat(parent, name, flags | O_DIRECTORY) :: openInput opens an existing child folder read-only (O_RDONLY, O_DIRECTORY, O_NOFOLLOW, no O_CREAT) to resolve the next path component relative to its descriptor.
 TelegramConcierge/Services/DiscoveryTools.swift :: let process = Process() :: rg/find search processes: read-only
 TelegramConcierge/Services/FileDescriptionService.swift :: try data.write(to: url, options: .atomic) :: selftest-only seam (_testStoreURL, a temp file the selftest supplies); production stores descriptions in UserDefaults, not in a file
 TelegramConcierge/Services/FireOutbox.swift :: try FileManager.default.moveItem(at: fileURL, to: dest) :: quarantine move of a 0600 record within the 0700 fire-outbox directory; the mode travels with the file
