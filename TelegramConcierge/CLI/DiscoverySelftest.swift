@@ -106,6 +106,19 @@ struct DiscoverySelftest: AsyncParsableCommand {
         }
         let result = ToolResultMessage(toolCallId: call.id, content: await task.value)
         let wire = try ProviderToolResultRenderer.wireText(for: result)
+        let peaks = deps.peaks
+        checks.check(peaks.chunk <= 65_536 && peaks.stderr <= 65_536, "read or retained stderr exceeds 64 KiB")
+        checks.check(peaks.record <= 4_194_304, "serialized record exceeds 4 MiB")
+        checks.check(peaks.native <= 4_194_304 + 65_536, "native subject exceeds its buffer")
+        checks.check(peaks.payload <= 16_777_216, "aggregate discovery payload exceeds 16 MiB")
+        if let size = row.bytes, size <= 4_194_304 {
+            checks.check(peaks.record == size, "counter missed an in-budget serialized record")
+        }
+        if fault == "stderr" { checks.check(peaks.stderr == 65_536, "stderr counter missed saturation") }
+        if fault == "queue" || row.size != nil {
+            checks.check(peaks.chunk > 0 && max(peaks.record, peaks.native) >= 131_072 &&
+                         peaks.payload >= max(peaks.record, peaks.native), "reader counters inactive under load")
+        }
         let processes = deps.processes
         if let launcher {
             try launcher.verify(processes, attempts: deps.attempts, checks: checks)
@@ -168,6 +181,21 @@ final class DiscoveryTestDependencies: @unchecked Sendable {
     var executable: String?
     var systemDirectories: [String]?
     private let lock = NSLock()
+    struct Peaks {
+        var chunk = 0, record = 0, native = 0, stderr = 0, payload = 0
+    }
+    private var observed = Peaks()
+    var peaks: Peaks { lock.lock(); defer { lock.unlock() }; return observed }
+
+    func observe(chunk: Int, record: Int, native: Int, stderr: Int, payload: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        observed.chunk = max(observed.chunk, chunk)
+        observed.record = max(observed.record, record)
+        observed.native = max(observed.native, native)
+        observed.stderr = max(observed.stderr, stderr)
+        observed.payload = max(observed.payload, payload)
+    }
     private var paths: [String] = []
     private var launches: [Process] = []
     private var native = false

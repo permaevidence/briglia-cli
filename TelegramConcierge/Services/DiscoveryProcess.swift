@@ -1,0 +1,223 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+extension DiscoverySearch {
+    /// Multiplex both pipes with one reusable buffer. Each ready descriptor
+    /// gets at most one read per poll, including when stderr is already full.
+    func runChild(_ executable: String, managed: Bool, args: [String], format: DiscoveryStream.Format,
+                  batch: (([String]) async throws -> Void)? = nil) async throws {
+        try checkTime()
+        let child = DiscoveryTools.searchProcess(executable, arguments: args)
+        let out = Pipe(), err = Pipe()
+        child.standardOutput = out
+        child.standardError = err
+        do { try child.run() } catch {
+            if startedSearch { throw Failure.partial("Could not launch the next search batch.") }
+            throw Failure.unavailable("Ripgrep launch failed.")
+        }
+        let first = !startedSearch
+        let initialTotal = results.total
+        startedSearch = true
+        register?(child)
+        testing?.didStart(child)
+        let priorStderr = buffers.stderr
+        defer {
+            try? out.fileHandleForReading.close()
+            try? err.fileHandleForReading.close()
+            buffers.stderr = priorStderr
+            unregister?(child)
+        }
+
+        let stream = DiscoveryStream(format, self)
+        var diagnostic = Data()
+        var sawOutput = false
+        var sawError = false
+        var chunk = [UInt8](repeating: 0, count: DiscoveryBuffers.chunk)
+        var fds = [out, err].map { pollfd(fd: $0.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        let readFailure = Failure.partial("Could not read the search engine output.")
+        do {
+            while fds[0].fd >= 0 || fds[1].fd >= 0 {
+                try checkTime()
+                let ready = poll(&fds, 2, 10)
+                if ready < 0 && errno == EINTR { continue }
+                if ready < 0 { throw readFailure }
+                if ready == 0 {
+                    await Task.yield()
+                    continue
+                }
+                for i in fds.indices where fds[i].fd >= 0 && fds[i].revents != 0 {
+                    let n = read(fds[i].fd, &chunk, DiscoveryBuffers.chunk)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n >= 0 else { throw readFailure }
+                    if n == 0 { fds[i].fd = -1; continue }
+                    if i == 1 {
+                        sawError = true
+                        let keep = min(n, DiscoveryBuffers.chunk - buffers.stderr)
+                        diagnostic.append(contentsOf: chunk.prefix(keep))
+                        buffers.stderr += keep
+                        try buffers.observe(chunk: n, record: stream.record.count)
+                    } else {
+                        sawOutput = true
+                        try stream.consume(chunk.prefix(n))
+                        if let batch, buffers.paths >= 32 * 1024 {
+                            buffers.walker = chunk.count + stream.record.count
+                            try await batch(stream.paths)
+                            stream.paths.removeAll(keepingCapacity: true)
+                            buffers.paths = 0
+                            buffers.walker = 0
+                        }
+                    }
+                }
+            }
+            while child.isRunning {
+                try checkTime()
+                try? await Task.sleep(nanoseconds: 2_000_000)
+            }
+            try checkTime()
+        } catch {
+            if child.isRunning { await ProcessTree.terminate(child, graceNanos: 100_000_000) }
+            // Let Foundation reap before handing the result to the caller.
+            // A cancelled task's sleep throws immediately.
+            while child.isRunning { await Task.yield() }
+            throw error
+        }
+
+        stream.finish()
+        guard child.terminationReason == .exit else { throw Failure.partial("Search engine interrupted.") }
+        let code = child.terminationStatus
+        if managed && first && !sawOutput {
+            if code == PackRun.exitInstalling || code == PackRun.exitFailure {
+                startedSearch = false
+                let state = code == PackRun.exitInstalling ? "installing" : "unavailable or refused"
+                throw Failure.unavailable("Managed ripgrep \(state).")
+            }
+        }
+        if code != 0 && code != 1 || sawError {
+            // Diagnostics may include arbitrary file contents, args and
+            // secrets. Only report a classification, never the raw bytes.
+            let diagnosticText = String(decoding: diagnostic, as: UTF8.self).lowercased()
+            if diagnosticText.contains("regex parse error") || diagnosticText.contains("regex error") {
+                throw Failure.invalid("Invalid regex pattern. Check ripgrep syntax.")
+            }
+            if type != nil && (diagnosticText.contains("file type") || diagnosticText.contains("unknown type")) {
+                throw Failure.invalid("Unsupported ripgrep type. Use an include glob.")
+            }
+            incomplete("Ripgrep search error reading files or walking directories.")
+        }
+        if code == 0 && (!stream.validOutput || (format == .json && results.total == initialTotal)) {
+            incomplete("Missing or malformed search engine records.")
+        }
+        if let batch, !stream.paths.isEmpty {
+            try await batch(stream.paths)
+            buffers.paths = 0
+        }
+    }
+}
+
+/// Paths are NUL-terminated. A count is path NUL decimal LF. Only JSON
+/// records use LF on its own, so file names can contain arbitrary newlines.
+final class DiscoveryStream {
+    enum Format { case walk, paths, counts, json }
+    let format: Format
+    let search: DiscoverySearch
+    private(set) var record = Data()
+    private var skipping = false
+    private var countPath: String?
+    private var delimiter: UInt8
+    private(set) var validOutput = false
+    var paths: [String] = []
+
+    init(_ format: Format, _ search: DiscoverySearch) {
+        self.format = format
+        self.search = search
+        delimiter = format == .json ? 10 : 0
+    }
+
+    func consume(_ bytes: ArraySlice<UInt8>) throws {
+        var rest = bytes
+        let capacity = format == .json ? DiscoveryBuffers.record : DiscoveryBuffers.path
+        try search.buffers.observe(chunk: bytes.count, record: record.count)
+        while !rest.isEmpty {
+            let end = rest.firstIndex(of: delimiter) ?? rest.endIndex
+            if !skipping {
+                if record.count + (end - rest.startIndex) > capacity {
+                    skipping = true
+                    search.incomplete("Oversized search record skipped.")
+                    record.removeAll()
+                } else {
+                    record.append(contentsOf: rest[..<end])
+                    try search.buffers.observe(chunk: bytes.count, record: record.count)
+                }
+            }
+            if end == rest.endIndex { break }
+            try search.checkTime()
+            if format == .counts && delimiter == 0 {
+                countPath = skipping ? nil : path()
+                delimiter = 10
+            } else {
+                if !skipping {
+                    #if canImport(ObjectiveC)
+                    try autoreleasepool { try emit() }
+                    #else
+                    try emit()
+                    #endif
+                }
+                if format == .counts { delimiter = 0; countPath = nil }
+            }
+            record.removeAll(keepingCapacity: true)
+            skipping = false
+            rest = rest[(end + 1)...]
+        }
+    }
+
+    func finish() {
+        if skipping || !record.isEmpty || (format == .counts && delimiter != 0) {
+            search.incomplete("Incomplete search record.")
+        }
+    }
+
+    private func path() -> String? {
+        guard let raw = String(data: record, encoding: .utf8),
+              search.direct ? raw.utf8.elementsEqual(search.resolved.utf8) : search.relativePath(raw) != nil else {
+            search.incomplete("Invalid path record.")
+            return nil
+        }
+        return raw
+    }
+
+    private func emit() throws {
+        switch format {
+        case .json:
+            if try search.jsonRecord(record) { validOutput = true }
+            else { search.incomplete("Malformed search record.") }
+        case .counts:
+            if record.last == 13 { record.removeLast() }
+            guard let path = countPath, let display = search.displayPath(path),
+                  let n = Int(String(decoding: record, as: UTF8.self)), n > 0 else {
+                search.incomplete("Malformed count record.")
+                return
+            }
+            validOutput = true
+            try search.add(.init(file: search.file(display), count: n))
+        case .walk, .paths:
+            guard let path = path() else { return }
+            validOutput = true
+            guard let display = search.displayPath(path) else { return }
+            if format == .walk {
+                let cost = path.utf8.count + 1
+                guard search.buffers.paths + cost <= DiscoveryBuffers.batch else {
+                    throw DiscoverySearch.Failure.partial("Path batch limit reached.")
+                }
+                search.buffers.paths += cost
+                try search.buffers.observe(record: record.count)
+                paths.append(path)
+            } else {
+                try search.add(.init(file: search.file(display)))
+            }
+        }
+    }
+}
