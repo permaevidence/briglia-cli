@@ -11,6 +11,7 @@ import Foundation
 /// - list_dir uses FileManager, respects a baked-in ignore list.
 /// - list_recent_files simply reads FilesLedger.
 enum DiscoveryTools {
+    @TaskLocal static var testing: DiscoveryTestDependencies?
 
     static let maxResults = 100
     static let maxResultsHardCap = 500
@@ -266,7 +267,7 @@ enum DiscoveryTools {
             var parsedLines = 0
             var perFileMatchCounts: [String: Int] = [:]
             let wantContext = contextBefore > 0 || contextAfter > 0
-            let redactor = BashTools.SecretRedactor()
+            let redactor = testing?.redactor ?? BashTools.SecretRedactor()
             for line in out.split(separator: "\n", omittingEmptySubsequences: true) {
                 parsedLines += 1
                 if parsedLines > parseBound { totalExact = false; break }
@@ -421,6 +422,7 @@ enum DiscoveryTools {
         contextAfter: Int,
         maxResults: Int
     ) -> OpResult {
+        testing?.enteredNative()
         var options: NSRegularExpression.Options = []
         if caseInsensitive { options.insert(.caseInsensitive) }
         if multiline { options.insert(.dotMatchesLineSeparators) }
@@ -442,7 +444,7 @@ enum DiscoveryTools {
             warnings.append("multiline is not supported by the native backend in content mode — the pattern was matched line by line")
         }
         var timedOut = false
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = Date().addingTimeInterval(testing?.timeout ?? 30)
 
         struct Candidate { let url: URL; let mtime: Date }
         var candidates: [Candidate] = []
@@ -453,11 +455,7 @@ enum DiscoveryTools {
             candidates = [Candidate(url: url, mtime: mtime ?? .distantPast)]
         } else {
             let root = URL(fileURLWithPath: searchPath, isDirectory: true)
-            let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            )
+            let enumerator = searchEnumerator(at: root)
             while let item = enumerator?.nextObject() as? URL {
                 if Task.isCancelled {
                     return OpResult(content: jsonError("grep was cancelled"))
@@ -490,7 +488,7 @@ enum DiscoveryTools {
                 }
                 if Date() >= deadline { timedOut = true; truncated = true; break }
                 if (outputMode == .filesWithMatches ? files.count : counts.count) >= maxResults { truncated = true; break }
-                guard let data = try? Data(contentsOf: candidate.url, options: .mappedIfSafe) else { continue }
+                guard let data = try? readCandidate(candidate.url) else { continue }
                 if data.prefix(4096).contains(0) { continue }
                 guard let text = String(data: data, encoding: .utf8) else { continue }
                 let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -554,7 +552,7 @@ enum DiscoveryTools {
         var appendedMatches = 0   // only actual match lines count toward the cap
         var truncated = false
         let wantContext = contextBefore > 0 || contextAfter > 0
-        let redactor = BashTools.SecretRedactor()
+        let redactor = testing?.redactor ?? BashTools.SecretRedactor()
 
         for candidate in candidates {
             if Task.isCancelled {
@@ -562,7 +560,7 @@ enum DiscoveryTools {
             }
             if Date() >= deadline { timedOut = true; truncated = true; break }
             if appendedMatches >= maxResults { truncated = true; break }
-            guard let data = try? Data(contentsOf: candidate.url, options: .mappedIfSafe) else { continue }
+            guard let data = try? readCandidate(candidate.url) else { continue }
             if data.prefix(4096).contains(0) { continue }
             guard let text = String(data: data, encoding: .utf8) else { continue }
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -669,6 +667,7 @@ enum DiscoveryTools {
             return rgResult
         }
 
+        testing?.enteredNative()
         let regex: NSRegularExpression
         do {
             regex = try NSRegularExpression(pattern: globToRegex(matchPattern))
@@ -678,16 +677,12 @@ enum DiscoveryTools {
 
         let rootURL = URL(fileURLWithPath: root, isDirectory: true)
         let rootPrefix = root.hasSuffix("/") ? root : root + "/"
-        let enumerator = FileManager.default.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )
+        let enumerator = searchEnumerator(at: rootURL)
 
         struct Hit { let path: String; let mtime: Date }
         var hits: [Hit] = []
         var timedOut = false
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = Date().addingTimeInterval(testing?.timeout ?? 30)
         while let item = enumerator?.nextObject() as? URL {
             if Task.isCancelled {
                 return OpResult(content: jsonError("glob was cancelled"))
@@ -1001,8 +996,25 @@ enum DiscoveryTools {
 
     // MARK: - Helpers
 
+    private static func readCandidate(_ url: URL) throws -> Data {
+        try testing?.beforeRead(url)
+        return try Data(contentsOf: url, options: .mappedIfSafe)
+    }
+
+    private static func searchEnumerator(at root: URL,
+                                         errorHandler: ((URL, Error) -> Bool)? = nil) -> FileManager.DirectoryEnumerator? {
+        if testing?.canEnumerate(root, errorHandler: errorHandler) == false { return nil }
+        return FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles],
+            errorHandler: errorHandler
+        )
+    }
+
     private static func locateExecutable(_ name: String) async -> String? {
-        let candidatePaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        if let testing, testing.systemDirectories == nil { return testing.executable }
+        let candidatePaths = testing?.systemDirectories ?? ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         for dir in candidatePaths {
             let p = "\(dir)/\(name)"
             if FileManager.default.isExecutableFile(atPath: p) { return p }
@@ -1033,6 +1045,7 @@ enum DiscoveryTools {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = args
+        testing?.configure(process)
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
@@ -1043,12 +1056,13 @@ enum DiscoveryTools {
             return ("", "failed to spawn \(executable): \(error.localizedDescription)", -1)
         }
         register?(process)
+        testing?.didStart(process)
         defer { unregister?(process) }
 
         let outTask = Task.detached { (try? outPipe.fileHandleForReading.readToEnd()) ?? Data() }
         let errTask = Task.detached { (try? errPipe.fileHandleForReading.readToEnd()) ?? Data() }
 
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        let deadline = Date().addingTimeInterval(testing?.timeout ?? timeoutSeconds)
         while process.isRunning && Date() < deadline {
             if Task.isCancelled {
                 await ProcessTree.terminate(process, graceNanos: 100_000_000)

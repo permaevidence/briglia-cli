@@ -870,6 +870,14 @@ def _section_fstools():
           (result.stdout + result.stderr)[-1500:])
 
 
+@section("discovery")
+def _section_discovery():
+    result = run_selftest([sys.executable, os.path.join(REPO_ROOT, "scripts", "discovery_test.py"),
+                           os.path.abspath(ADA)], capture_output=True, text=True, timeout=300)
+    check("discovery-selftest", result.returncode == 0 and "discovery checks=" in result.stdout,
+          (result.stdout + result.stderr)[-1500:])
+
+
 @section("midturn")
 def _section_midturn():
     # 3c5-bis. Typed mid-turn annotation hardening (MIDTURN_NONCE_PLAN v2):

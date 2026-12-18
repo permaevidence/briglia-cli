@@ -111,6 +111,7 @@ struct AdaCLI: AsyncParsableCommand {
                       // }BGPRUNE
                       WebAgentSelftest.self, ProviderSelftest.self, OpenRouterPinSelftest.self, ServiceSelftest.self,
                       FsToolsSelftest.self, DeleteUserDataSelftest.self,
+                      DiscoverySelftest.self,
                       PruneArchiveSelftest.self, PruneRetentionSelftest.self, KeepSummariesSelftest.self, LiveMenuSelftest.self, SummaryBoundsSelftest.self, ArchiveFullChunkSelftest.self, UserContextMaintenanceSelftest.self, DiffPipeSelftest.self, CodexPatchSelftest.self, GPTProfileSelftest.self, ProcessPipeSelftest.self, URLSessionTeardownSelftest.self, SubagentCompactionSelftest.self, ChronologySelftest.self, WebSubagentSelftest.self, WebBackendSelftest.self, MidturnAnnotationSelftest.self, MidturnWakeSelftest.self, MidturnRoundDeliverySelftest.self, ImageRejectionSelftest.self, ImageOrientationSelftest.self, RemindersLoadSelftest.self, TelegramAudioSelftest.self, InboundAdapterSelftest.self, StatusSpendSelftest.self, CachePrefixSelftest.self, PersonaSnapshotSelftest.self, StopVisibilitySelftest.self, BackgroundArchiveSelftest.self, MCPSurfaceSelftest.self, MCPLifecycleSelftest.self, MCPServerRequestSelftest.self, StorageSelftest.self,
                       PlaywrightSelftest.self,
                       SecretStoreSelftest.self, ReleaseSigningSelftest.self,
