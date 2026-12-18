@@ -9,9 +9,11 @@ extension DiscoverySearch {
     /// Multiplex both pipes with one reusable buffer. Each ready descriptor
     /// gets at most one read per poll, including when stderr is already full.
     func runChild(_ executable: String, managed: Bool, args: [String], format: DiscoveryStream.Format,
+                  input: (handle: FileHandle, path: String)? = nil,
                   batch: (([String]) async throws -> Void)? = nil) async throws {
         try checkTime()
         let child = DiscoveryTools.searchProcess(executable, arguments: args)
+        if let input { child.standardInput = input.handle }
         let out = Pipe(), err = Pipe()
         child.standardOutput = out
         child.standardError = err
@@ -19,6 +21,10 @@ extension DiscoverySearch {
             if startedSearch { throw Failure.partial("Could not launch the next search batch.") }
             throw Failure.unavailable("Ripgrep launch failed.")
         }
+        // A launcher can exit while a descendant still holds our pipes.
+        // Only remember a distinct child-led group observed while live.
+        let pid = child.processIdentifier
+        let ownsGroup = pid > 1 && pid != getpgrp() && getpgid(pid) == pid
         let first = !startedSearch
         let initialTotal = results.total
         startedSearch = true
@@ -32,7 +38,7 @@ extension DiscoverySearch {
             unregister?(child)
         }
 
-        let stream = DiscoveryStream(format, self)
+        let stream = DiscoveryStream(format, self, inputPath: input?.path)
         var diagnostic = Data()
         var sawOutput = false
         var sawError = false
@@ -82,6 +88,9 @@ extension DiscoverySearch {
             try checkTime()
         } catch {
             if child.isRunning { await ProcessTree.terminate(child, graceNanos: 100_000_000) }
+            if ownsGroup && !child.isRunning && kill(pid, 0) == -1 && errno == ESRCH {
+                _ = kill(-pid, SIGKILL)
+            }
             // Bound the wait for Foundation's reaper after escalation. A
             // cancelled task's sleep throws immediately, so yield instead.
             let reapUntil = ProcessInfo.processInfo.systemUptime + 1
@@ -143,6 +152,7 @@ final class DiscoveryStream {
     enum Format { case walk, paths, counts, json }
     let format: Format
     let search: DiscoverySearch
+    let inputPath: String?
     private(set) var record = Data()
     private var skipping = false
     private var countPath: String?
@@ -150,9 +160,10 @@ final class DiscoveryStream {
     private(set) var validOutput = false
     var paths: [String] = []
 
-    init(_ format: Format, _ search: DiscoverySearch) {
+    init(_ format: Format, _ search: DiscoverySearch, inputPath: String?) {
         self.format = format
         self.search = search
+        self.inputPath = inputPath
         delimiter = format == .json ? 10 : 0
     }
 
@@ -201,7 +212,8 @@ final class DiscoveryStream {
     }
 
     private func path() -> String? {
-        guard let raw = String(data: record, encoding: .utf8),
+        guard let value = String(data: record, encoding: .utf8),
+              let raw = sourcePath(value),
               search.direct ? raw.utf8.elementsEqual(search.resolved.utf8) : search.relativePath(raw) != nil else {
             search.incomplete("Invalid path record.")
             return nil
@@ -209,14 +221,19 @@ final class DiscoveryStream {
         return raw
     }
 
+    private func sourcePath(_ raw: String) -> String? {
+        guard let inputPath else { return raw }
+        return raw == "<stdin>" ? inputPath : nil
+    }
+
     private func emit() throws {
         switch format {
         case .json:
-            if try search.jsonRecord(record) { validOutput = true }
+            if try search.jsonRecord(record, sourcePath: sourcePath) { validOutput = true }
             else { search.incomplete("Malformed search record.") }
         case .counts:
             if record.last == 13 { record.removeLast() }
-            guard let path = countPath, let display = search.displayPath(path),
+            guard let path = countPath, let display = try search.displayPath(path),
                   let n = Int(String(decoding: record, as: UTF8.self)), n > 0 else {
                 search.incomplete("Malformed count record.")
                 return
@@ -226,7 +243,7 @@ final class DiscoveryStream {
         case .walk, .paths:
             guard let path = path() else { return }
             validOutput = true
-            guard let display = search.displayPath(path) else { return }
+            guard let display = try search.displayPath(path) else { return }
             if format == .walk {
                 let cost = path.utf8.count + 1
                 guard search.buffers.paths + cost <= DiscoveryBuffers.batch else {

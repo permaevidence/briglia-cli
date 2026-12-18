@@ -69,6 +69,9 @@ struct DiscoverySelftest: AsyncParsableCommand {
                 }
                 if checks.failed == failures { print("✔ \(checks.current) contract") }
             }
+            if stress == nil {
+                try await DiscoveryRegressions(mode: mode, fixtures: fixtures, executor: executor, checks: checks).run()
+            }
             print("discovery \(mode) rows=\(selected.count)")
         }
         if let stress { reportMemory(stress) }
@@ -205,6 +208,14 @@ final class DiscoveryTestDependencies: @unchecked Sendable {
     var attempts: [String] { lock.lock(); defer { lock.unlock() }; return paths }
     var processes: [Process] { lock.lock(); defer { lock.unlock() }; return launches }
     var started: Bool { processes.contains { $0.processIdentifier > 0 } }
+    enum Matcher: String { case native, glob }
+    private(set) var interrupted = false
+
+    func matching(_ matcher: Matcher) {
+        guard fault == "cancel-" + matcher.rawValue else { return }
+        interrupted = true
+        withUnsafeCurrentTask { $0?.cancel() }
+    }
 
     init(fixtures: DiscoveryFixtures, fault: String) {
         self.fixtures = fixtures
@@ -231,7 +242,12 @@ final class DiscoveryTestDependencies: @unchecked Sendable {
     func didStart(_ process: Process) {
         lock.lock()
         launches.append(process)
+        let cancel = fault == "cancel-batch" && launches.count == 2 && launches.allSatisfy { $0.isRunning }
         lock.unlock()
+        if cancel {
+            interrupted = true
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
     }
 
     func enteredNative() {

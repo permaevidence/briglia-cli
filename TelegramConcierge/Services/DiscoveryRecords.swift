@@ -70,7 +70,7 @@ private struct DiscoveryEvent: Decodable {
 }
 
 extension DiscoverySearch {
-    func jsonRecord(_ record: Data) throws -> Bool {
+    func jsonRecord(_ record: Data, sourcePath: (String) -> String?) throws -> Bool {
         let event: DiscoveryEvent
         do {
             event = try JSONDecoder().decode(DiscoveryEvent.self, from: record)
@@ -81,7 +81,7 @@ extension DiscoverySearch {
         case "match", "context": break
         default: return false
         }
-        guard let path = event.path, let display = displayPath(path), let first = event.line,
+        guard let path = event.path.flatMap(sourcePath), let display = try displayPath(path), let first = event.line,
               first > 0, first < Int.max - DiscoveryTools.parseBound, let field = event.lines else { return false }
         let match = event.kind == "match"
         let file = file(display)
@@ -89,6 +89,9 @@ extension DiscoverySearch {
             // Invalid UTF-8 cannot be repaired without changing byte offsets.
             // Retain a verified location without manufacturing an excerpt.
             guard let bytes = field.bytes, let data = Data(base64Encoded: bytes) else { return false }
+            guard event.spans.allSatisfy({ $0.start >= 0 && $0.end >= $0.start && $0.end <= data.count }) else {
+                return false
+            }
             try add(.init(file: file, line: first, text: DiscoveryPreview.unavailable, match: match))
             if data.dropLast().contains(10) { incomplete("Could not decode a multiline record.") }
             return true

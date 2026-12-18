@@ -36,7 +36,7 @@ final class DiscoveryBuffers {
     private var readSize = 0
 
     // Charge both read and decoded representations, including while a row
-    // is added. Reserve another copy of the path batch for argv. A walk's
+    // is added. Reserve another copy of the path batch for processing. A walk's
     // partial path and read buffer move into walker while a batch executes.
     func observe(chunk: Int? = nil, record: Int? = nil, native: Int? = nil) throws {
         if let chunk { readSize = chunk }
@@ -55,12 +55,15 @@ final class DiscoveryBuffers {
 struct DiscoveryResults {
     struct File {
         let path: String
+        let display: String
         let date: Date
         let order: Int
 
-        init(_ path: String, order: Int) {
+        init(_ path: String, display: String, order: Int, inputDate: Date?) {
             self.path = path
+            self.display = display
             self.order = order
+            if let inputDate { date = inputDate; return }
             let attributes = try? FileManager.default.attributesOfItem(atPath: path)
             date = attributes?[.modificationDate] as? Date ?? .distantPast
         }
@@ -83,7 +86,8 @@ struct DiscoveryResults {
                 }
                 return size
             }
-            return bytes(file.path) + bytes(text) + 96
+            let original = file.display.utf8.elementsEqual(file.path.utf8) ? 0 : file.path.utf8.count
+            return original + bytes(file.display) + bytes(text) + 96
         }
     }
 
@@ -98,7 +102,8 @@ struct DiscoveryResults {
 extension DiscoverySearch {
     func file(_ path: String) -> DiscoveryResults.File {
         if let last = results.last, last.path.utf8.elementsEqual(path.utf8) { return last }
-        let file = DiscoveryResults.File(path, order: results.parsed)
+        let file = DiscoveryResults.File(path, display: MarkerNeutralizer.escape(redactor.redact(path)),
+                                         order: results.parsed, inputDate: inputDate)
         results.last = file
         return file
     }
@@ -149,7 +154,7 @@ extension DiscoverySearch {
         let countKey = content ? "match_count" : mode == .count ? "file_count" : "count"
         let totalKey = content ? "total_matches" : "total_files"
         var metadata: [String: Any] = [
-            "success": true, "backend": engine, "pattern": pattern, "path": root,
+            "success": true, "backend": engine, "pattern": redactor.redact(pattern), "path": redactor.redact(root),
             "project_ignores": !direct && engine == "ripgrep", "complete": reason == nil,
             "truncated": results.clipped, totalKey: results.total, countKey: results.matches
         ]
@@ -166,47 +171,47 @@ extension DiscoverySearch {
         if !notices.isEmpty { metadata["warnings"] = [notices.joined(separator: " ")] }
 
         // Discard context whose only match fell outside the newest slice.
-        var included = IndexSet()
+        var distance = [Int](repeating: Int.max, count: results.rows.count)
         for (i, row) in results.rows.enumerated() where row.match {
-            included.insert(i)
+            distance[i] = 0
             if !context { continue }
             var j = i
             while j > 0 {
                 j -= 1
                 let prior = results.rows[j]
                 if prior.file.order != row.file.order || prior.match || row.line - prior.line > before { break }
-                included.insert(j)
+                distance[j] = min(distance[j], row.line - prior.line)
             }
             j = i + 1
             while j < results.rows.count {
                 let next = results.rows[j]
                 if next.file.order != row.file.order || next.match || next.line - row.line > after { break }
-                included.insert(j)
+                distance[j] = min(distance[j], next.line - row.line)
                 j += 1
             }
         }
-        var items: [Any] = []
-        for i in included {
+        let included = distance.indices.filter { distance[$0] != Int.max }
+        func item(_ i: Int) -> Any {
             let row = results.rows[i]
             switch mode {
             case .content:
-                var item: [String: Any] = ["file": row.file.path, "line": row.line, "text": row.text]
+                var item: [String: Any] = ["file": row.file.display, "line": row.line, "text": row.text]
                 if context { item["kind"] = row.match ? "match" : "context" }
-                items.append(item)
-            case .count: items.append(["file": row.file.path, "count": row.count])
-            default: items.append(row.file.path)
+                return item
+            case .count: return ["file": row.file.display, "count": row.count]
+            default: return row.file.display
             }
         }
 
         // Fit whole, unmodified entries around mandatory coverage fields.
         // Generic JSON compaction can shorten an excerpt or evict warnings.
-        func encode(_ n: Int) throws -> String {
+        func encode(_ indices: [Int]) throws -> String {
             var object = metadata
-            object[key] = Array(items.prefix(n))
+            object[key] = indices.map(item)
             let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
             return MarkerNeutralizer.escape(String(decoding: data, as: UTF8.self))
         }
-        let full = try encode(items.count)
+        let full = try encode(included)
         guard case .truncated(_, let path) = TruncationService.process(full) else {
             return Result(content: full)
         }
@@ -214,18 +219,23 @@ extension DiscoverySearch {
         metadata["tool_output_original_bytes"] = full.utf8.count
         metadata["tool_output_truncated_keys"] = [key]
         metadata["\(key)_tool_output_truncated"] = true
-        metadata["\(key)_total"] = items.count
-        if !path.isEmpty { metadata["full_output_path"] = path }
-        var lo = 0, hi = items.count
+        metadata["\(key)_total"] = included.count
+        if !path.isEmpty { metadata["full_output_path"] = redactor.redact(path) }
+        // Select hits first, then nearest context. Restore file and line
+        // order for the wire, even when only some of the hits fit.
+        let priority = included.sorted { (distance[$0], $0) < (distance[$1], $1) }
+        func compacted(_ n: Int) throws -> String {
+            metadata["\(key)_returned"] = n
+            return try encode(priority.prefix(n).sorted())
+        }
+        var lo = 0, hi = included.count
         while lo < hi {
             let mid = (lo + hi + 1) / 2
-            metadata["\(key)_returned"] = mid
-            if try encode(mid).utf8.count <= TruncationService.maxBytes { lo = mid }
+            if try compacted(mid).utf8.count <= TruncationService.maxBytes { lo = mid }
             else { hi = mid - 1 }
         }
-        metadata["\(key)_returned"] = lo
-        let compact = try encode(lo)
-        guard compact.utf8.count <= TruncationService.maxBytes else {
+        let compact = try compacted(lo)
+        guard (lo > 0 || included.isEmpty), compact.utf8.count <= TruncationService.maxBytes else {
             throw Failure.invalid("Search metadata exceeds the reply limit. Shorten the pattern.")
         }
         return Result(content: compact)

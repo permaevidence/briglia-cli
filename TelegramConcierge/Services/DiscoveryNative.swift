@@ -95,7 +95,7 @@ extension DiscoverySearch {
 
     private func candidate(_ path: String, expected: stat, regex: NSRegularExpression?,
                            options: NSRegularExpression.MatchingOptions) throws {
-        guard let display = displayPath(path) else { return }
+        guard let display = try displayPath(path) else { return }
         guard let regex else { try add(.init(file: file(display))); return }
         let failure = "Could not read all eligible files."
         do { try testing?.beforeRead(URL(fileURLWithPath: path)) }
@@ -122,36 +122,39 @@ extension DiscoverySearch {
             defer { record.removeAll(keepingCapacity: true); skipping = false }
             if skipping { following = max(0, following - 1); return }
             if terminated && record.last == 13 { record.removeLast() }
-            let valid = String(data: record, encoding: .utf8)
-            let text: String
-            if let valid { text = valid }
-            else if record.count <= DiscoveryBuffers.native / 3 {
-                text = String(decoding: record, as: UTF8.self)
-                try buffers.observe(native: text.utf8.count)
-            } else {
-                incomplete("Invalid UTF-8 exceeds the native decoding limit.")
-                return
-            }
-            let range = NSRange(location: 0, length: text.utf16.count)
-            var found: NSRange?
-            regex.enumerateMatches(in: text, options: options, range: range) { result, flags, stop in
-                if flags.contains(.internalError) {
-                    self.incomplete("Regex engine error.")
-                    stop.pointee = true
-                } else if let result {
-                    found = result.range
-                    hits += 1
-                    if !self.multiline || self.mode == .filesWithMatches { stop.pointee = true }
+            let text = String(data: record, encoding: .utf8)
+            var matched = false
+            var hit: Range<String.Index>?
+            if let text {
+                let range = NSRange(location: 0, length: text.utf16.count)
+                regex.enumerateMatches(in: text, options: options, range: range) { result, flags, stop in
+                    if flags.contains(.progress) { self.testing?.matching(.native) }
+                    if flags.contains(.internalError) {
+                        self.incomplete("Regex engine error.")
+                        stop.pointee = true
+                    } else if let result {
+                        matched = true
+                        hits += 1
+                        if self.mode == .content { hit = Range(result.range, in: text) }
+                        if !self.multiline || self.mode == .filesWithMatches { stop.pointee = true }
+                    }
+                    if Task.isCancelled || ProcessInfo.processInfo.systemUptime >= self.deadline { stop.pointee = true }
                 }
-                if Task.isCancelled || ProcessInfo.processInfo.systemUptime >= self.deadline { stop.pointee = true }
+            } else if !multiline && !insensitive && !pattern.isEmpty &&
+                        NSRegularExpression.escapedPattern(for: pattern) == pattern {
+                // A literal can be verified in the original bytes. Repairing
+                // UTF-8 before running ICU could manufacture a regex match.
+                matched = record.range(of: Data(pattern.utf8)) != nil
+                if matched { hits += 1 }
+            } else {
+                incomplete("Invalid UTF-8 prevented native regex matching. Try a literal or ripgrep.")
             }
             try checkTime()
-            guard mode == .content, found != nil || following > 0 || before > 0 else { return }
-            let hit = found.flatMap { Range($0, in: text) }
-            let safe = valid != nil && (found == nil || hit != nil)
-            let preview = safe ? previews.text(text[...], hit: hit) : DiscoveryPreview.unavailable
-            let item = DiscoveryResults.Row(file: file(display), line: number, text: preview, match: found != nil)
-            if found != nil {
+            guard mode == .content, matched || following > 0 || before > 0 else { return }
+            var preview = DiscoveryPreview.unavailable
+            if let text, !matched || hit != nil { preview = previews.text(text[...], hit: hit) }
+            let item = DiscoveryResults.Row(file: file(display), line: number, text: preview, match: matched)
+            if matched {
                 for i in pending.indices {
                     let prior = pending[(oldest + i) % pending.count]
                     if number - prior.line <= before { try add(prior) }

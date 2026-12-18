@@ -1,7 +1,7 @@
 import Foundation
 
 /// One request owns its deadline, engine decision and result budget, including
-/// the walk and all explicit-file batches of a filtered search.
+/// the walk and all descriptor inputs of a filtered search.
 final class DiscoverySearch {
     typealias Mode = DiscoveryTools.GrepOutputMode
     typealias Result = DiscoveryTools.OpResult
@@ -30,8 +30,10 @@ final class DiscoverySearch {
     let deadline: TimeInterval
     let testing = DiscoveryTools.testing
     let buffers = DiscoveryBuffers()
-    lazy var previews = DiscoveryPreview(redactor: testing?.redactor ?? BashTools.SecretRedactor())
+    lazy var redactor = testing?.redactor ?? BashTools.SecretRedactor()
+    lazy var previews = DiscoveryPreview(redactor: redactor)
     var results = DiscoveryResults()
+    var inputDate: Date?
     var engine = "ripgrep"
     var fallback: String?
     var reason: String?
@@ -71,9 +73,14 @@ final class DiscoverySearch {
         }
     }
 
-    private static func error(_ message: String) -> Result {
-        let data = try? JSONSerialization.data(withJSONObject: ["error": message])
-        return Result(content: String(decoding: data ?? Data(), as: UTF8.self))
+    static func error(_ message: String) -> Result {
+        let redactor = DiscoveryTools.testing?.redactor ?? BashTools.SecretRedactor()
+        let safe = MarkerNeutralizer.escape(redactor.redact(message))
+        guard let data = try? JSONSerialization.data(withJSONObject: ["error": safe]),
+              data.count <= TruncationService.maxBytes else {
+            return Result(content: #"{"error":"Search failed. Shorten the path or pattern."}"#)
+        }
+        return Result(content: String(decoding: data, as: UTF8.self))
     }
 
     private init(root: String, direct: Bool, pattern: String, mode: Mode?, include: String?,
@@ -132,13 +139,14 @@ final class DiscoverySearch {
         return nil
     }
 
-    func displayPath(_ path: String) -> String? {
+    func displayPath(_ path: String) throws -> String? {
         if direct { return path.utf8.elementsEqual(resolved.utf8) ? root : nil }
         guard let relative = relativePath(path) else { return nil }
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
         guard let last = parts.last, !last.isEmpty, !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") }),
               !parts.dropLast().contains(where: { DiscoveryTools.bakedInIgnores.contains(String($0)) }),
-              !shallow || parts.count == 1, filter?.matches(relative, name: String(last)) != false else { return nil }
+              !shallow || parts.count == 1,
+              try filter?.matches(relative, name: String(last), search: self) != false else { return nil }
         return (root.hasSuffix("/") ? root : root + "/") + relative
     }
 }
@@ -204,8 +212,21 @@ struct DiscoveryFilter {
         self.regex = regex
     }
 
-    func matches(_ relative: String, name: String) -> Bool {
+    func matches(_ relative: String, name: String, search: DiscoverySearch) throws -> Bool {
         let value = basename ? name : relative
-        return regex.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)) != nil
+        var matched = false
+        var failed = false
+        regex.enumerateMatches(in: value, options: .reportProgress,
+                               range: NSRange(location: 0, length: value.utf16.count)) { result, flags, stop in
+            if flags.contains(.progress) { search.testing?.matching(.glob) }
+            failed = flags.contains(.internalError)
+            matched = result != nil
+            if failed || matched || Task.isCancelled || ProcessInfo.processInfo.systemUptime >= search.deadline {
+                stop.pointee = true
+            }
+        }
+        try search.checkTime()
+        if failed { throw DiscoverySearch.Failure.partial("Glob matching failed. Simplify the pattern.") }
+        return matched
     }
 }

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 extension DiscoverySearch {
     func selectEngine() async throws {
@@ -129,12 +134,10 @@ extension DiscoverySearch {
                 try await runChild(executable, managed: managed, args: base + search + [resolved], format: format)
                 return
             }
-            // A plain basename is an rg file type, which respects ignore
-            // rules. Multiple --type selectors would form a union, so use
-            // the walk below for intersections and root-relative filters.
-            if let name = filter?.source, type == nil, !name.hasPrefix("."),
-               name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
-                   (97...122).contains($0) || [45, 46, 95].contains($0) }) {
+            // Simple basename globs (including **/ followed by a basename)
+            // are rg types. Keep these searches on a single directory walk.
+            // Multiple --type selectors would form a union, not an intersection.
+            if let name = filter?.ripgrepBasename, type == nil {
                 let selector = ["--type-add", "briglia:\(name)", "--type", "briglia"]
                 try await runChild(executable, managed: managed, args: base + selector + search + [resolved], format: format)
                 return
@@ -149,30 +152,27 @@ extension DiscoverySearch {
             return
         }
 
-        // Backpressure is the pipe itself. Pause the eligible-path walk
-        // while a batch runs. Only these already-filtered files are explicit
-        // inputs (rg would otherwise let a positive glob reopen an ignore).
+        // The walk applies project ignores and type selection. Pin its root
+        // before launch and never give the second child a name to reopen.
+        let directory = open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw Failure.partial("Cannot read the search root.") }
+        defer { close(directory) }
         var searched = false
         try await runChild(executable, managed: managed, args: walk, format: .walk) { paths in
-            var batch: [String] = []
-            var bytes = 0
             for path in paths {
-                guard RuntimeFS.kind(path) == .regular,
-                      let real = PackStore.realPath(path), real.utf8.elementsEqual(path.utf8) else {
-                    self.incomplete("An eligible file changed during the walk.")
+                try self.checkTime()
+                guard let input = self.openInput(path, under: directory) else {
+                    self.incomplete("An eligible file changed or could not be read.")
                     continue
                 }
-                if bytes + path.utf8.count + 1 > 64 * 1024 || batch.count >= 512 {
-                    try await self.runChild(executable, managed: managed, args: base + search + batch, format: format)
-                    searched = true
-                    batch.removeAll(keepingCapacity: true)
-                    bytes = 0
-                }
-                batch.append(path)
-                bytes += path.utf8.count + 1
-            }
-            if !batch.isEmpty {
-                try await self.runChild(executable, managed: managed, args: base + search + batch, format: format)
+                defer { try? input.handle.close() }
+                guard try self.isText(input.handle.fileDescriptor) else { continue }
+                // Sort by the opened object too. A later attributes lookup
+                // through the original name could follow a replaced parent.
+                self.inputDate = input.date
+                defer { self.inputDate = nil }
+                try await self.runChild(executable, managed: managed, args: base + search + ["-"],
+                                        format: format, input: (input.handle, path))
                 searched = true
             }
         }
@@ -181,5 +181,67 @@ extension DiscoverySearch {
         if !searched && reason == nil {
             try await runChild(executable, managed: managed, args: base + search + ["-"], format: format)
         }
+    }
+
+    private func openInput(_ path: String, under rootFD: Int32) -> (handle: FileHandle, date: Date)? {
+        guard let relative = relativePath(path) else { return nil }
+        let parts = relative.utf8.split(separator: 47, omittingEmptySubsequences: false)
+        guard let leaf = parts.last, !parts.contains(where: { $0.isEmpty || $0.first == 46 }) else { return nil }
+        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        var parent = rootFD
+        defer { if parent != rootFD { close(parent) } }
+        for component in parts.dropLast() {
+            let name = String(decoding: component, as: UTF8.self)
+            guard !DiscoveryTools.bakedInIgnores.contains(name) else { return nil }
+            let next = openat(parent, name, flags | O_DIRECTORY)
+            guard next >= 0 else { return nil }
+            if parent != rootFD { close(parent) }
+            parent = next
+        }
+        let name = String(decoding: leaf, as: UTF8.self)
+        var prior = stat(), actual = stat()
+        guard fstatat(parent, name, &prior, AT_SYMLINK_NOFOLLOW) == 0,
+              prior.st_mode & S_IFMT == S_IFREG else { return nil }
+        let fd = openat(parent, name, flags | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        guard fstat(fd, &actual) == 0, actual.st_mode & S_IFMT == S_IFREG,
+              actual.st_dev == prior.st_dev, actual.st_ino == prior.st_ino else {
+            close(fd)
+            return nil
+        }
+        #if canImport(Glibc)
+        let time = actual.st_mtim
+        #else
+        let time = actual.st_mtimespec
+        #endif
+        let date = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
+        return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), date)
+    }
+
+    // Explicit inputs, including stdin, bypass rg's directory binary
+    // detection. Screen the same descriptor without advancing its offset.
+    private func isText(_ fd: Int32) throws -> Bool {
+        var chunk = [UInt8](repeating: 0, count: DiscoveryBuffers.chunk)
+        var offset: off_t = 0
+        while true {
+            try checkTime()
+            let n = pread(fd, &chunk, DiscoveryBuffers.chunk, offset)
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 { incomplete("Could not read all eligible files."); return false }
+            if n == 0 { return true }
+            try buffers.observe(chunk: n)
+            if memchr(&chunk, 0, n) != nil { return false }
+            offset += off_t(n)
+        }
+    }
+}
+
+private extension DiscoveryFilter {
+    var ripgrepBasename: String? {
+        let name = source.hasPrefix("**/") ? String(source.dropFirst(3)) : source
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("**"),
+              name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                  (97...122).contains($0) || [42, 45, 46, 95].contains($0) }) else { return nil }
+        return name
     }
 }

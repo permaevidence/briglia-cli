@@ -60,12 +60,13 @@ enum DiscoveryTools {
         unregisterProcess: ((Process) -> Void)? = nil
     ) async -> OpResult {
         let path = FilesystemTools.normalizePath(searchPath)
+        guard path.utf8.count <= DiscoveryBuffers.path else { return DiscoverySearch.error("Search path too long") }
         guard FilesystemTools.isAbsolute(path) else {
-            return OpResult(content: jsonError("search path must be absolute: \(searchPath)"))
+            return DiscoverySearch.error("search path must be absolute: \(path)")
         }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else {
-            return OpResult(content: jsonError("search path does not exist: \(path)"))
+            return DiscoverySearch.error("search path does not exist: \(path)")
         }
         return await DiscoverySearch.run(
             root: path, direct: !isDir.boolValue, pattern: pattern, mode: outputMode,
@@ -92,12 +93,13 @@ enum DiscoveryTools {
         } else {
             root = FileManager.default.homeDirectoryForCurrentUser.path
         }
+        guard root.utf8.count <= DiscoveryBuffers.path else { return DiscoverySearch.error("Search path too long") }
         guard FilesystemTools.isAbsolute(root) else {
-            return OpResult(content: jsonError("search path must be absolute: \(searchPath ?? root)"))
+            return DiscoverySearch.error("search path must be absolute: \(root)")
         }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else {
-            return OpResult(content: jsonError("search path does not exist or is not a directory: \(root)"))
+            return DiscoverySearch.error("search path does not exist or is not a directory: \(root)")
         }
 
         return await DiscoverySearch.run(
