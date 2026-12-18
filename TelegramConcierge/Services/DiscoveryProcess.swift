@@ -6,15 +6,44 @@ import Darwin
 #endif
 
 extension DiscoverySearch {
+    // The pathname can be swapped just for Process.run(). Check the cwd
+    // actually acquired by the child, then exec in that same directory.
+    #if canImport(Glibc)
+    private static let statCWD = "actual=$(/usr/bin/stat -c '%d:%i' .) || exit 125\n"
+    #else
+    private static let statCWD = "actual=$(/usr/bin/stat -f '%Ud:%Ui' .) || exit 125\n"
+    #endif
+    static let walkScript = statCWD + """
+    [ "$actual" = "$1" ] || exit 125
+    shift
+    exec "$@"
+    """
+
+    static func walkIdentity(_ pinned: stat) -> String {
+        #if canImport(Glibc)
+        return "\(pinned.st_dev):\(pinned.st_ino)"
+        #else
+        return "\(UInt32(bitPattern: pinned.st_dev)):\(pinned.st_ino)"
+        #endif
+    }
+
     /// Multiplex both pipes with one reusable buffer. Each ready descriptor
     /// gets at most one read per poll, including when stderr is already full.
     func runChild(_ executable: String, managed: Bool, args: [String], format: DiscoveryStream.Format,
                   input: (handle: FileHandle, path: String)? = nil,
+                  walkRoot: stat? = nil,
                   verifyRoot: (() throws -> Void)? = nil,
                   batch: (([String]) async throws -> Void)? = nil) async throws {
         try checkTime()
         let child = DiscoveryTools.searchProcess(executable, arguments: args)
-        if format == .walk { child.currentDirectoryURL = URL(fileURLWithPath: resolved, isDirectory: true) }
+        if format == .walk {
+            guard let walkRoot, verifyRoot != nil, batch != nil else {
+                throw Failure.invalid("Cannot verify the search root.")
+            }
+            child.currentDirectoryURL = testing?.walkDirectory ?? URL(fileURLWithPath: resolved, isDirectory: true)
+            child.executableURL = URL(fileURLWithPath: "/bin/sh")
+            child.arguments = ["-p", "-c", Self.walkScript, "briglia-walk", Self.walkIdentity(walkRoot), executable] + args
+        }
         if let input { child.standardInput = input.handle }
         let out = Pipe(), err = Pipe()
         child.standardOutput = out
@@ -75,13 +104,18 @@ extension DiscoverySearch {
                     } else {
                         sawOutput = true
                         try verifyRoot?()
-                        try chunk.withUnsafeBufferPointer { try stream.consume($0.baseAddress!, count: n) }
-                        if let batch, buffers.paths >= 32 * 1024 {
-                            buffers.walker = chunk.count + stream.record.count
-                            try await batch(stream.paths)
-                            stream.paths.removeAll(keepingCapacity: true)
-                            buffers.paths = 0
-                            buffers.walker = 0
+                        var offset = 0
+                        while offset < n {
+                            offset = try chunk.withUnsafeBufferPointer {
+                                try stream.consume($0.baseAddress!, from: offset, count: n)
+                            }
+                            if let batch, stream.batchReady {
+                                buffers.walker = chunk.count + stream.record.count
+                                try await batch(stream.paths)
+                                stream.paths.removeAll(keepingCapacity: true)
+                                buffers.paths = 0
+                                buffers.walker = 0
+                            }
                         }
                     }
                 }
@@ -109,6 +143,9 @@ extension DiscoverySearch {
         stream.finish()
         guard child.terminationReason == .exit else { throw Failure.partial("Search engine interrupted.") }
         let code = child.terminationStatus
+        if format == .walk && code == 125 {
+            throw Failure.invalid("Search root changed. Retry the search.")
+        }
         if managed && first && !sawOutput {
             if code == PackRun.exitInstalling || code == PackRun.exitFailure {
                 startedSearch = false
@@ -173,8 +210,10 @@ final class DiscoveryStream {
         delimiter = format == .json ? 10 : 0
     }
 
-    func consume(_ bytes: UnsafePointer<UInt8>, count: Int) throws {
-        var pos = 0
+    var batchReady: Bool { format == .walk && search.buffers.paths >= 32 * 1024 }
+
+    func consume(_ bytes: UnsafePointer<UInt8>, from start: Int, count: Int) throws -> Int {
+        var pos = start
         let capacity = format == .json ? DiscoveryBuffers.record : DiscoveryBuffers.path
         try search.buffers.observe(chunk: count, record: record.count)
         while pos < count {
@@ -208,7 +247,11 @@ final class DiscoveryStream {
             record.removeAll(keepingCapacity: true)
             skipping = false
             pos += 1
+            // A short relative record can expand to a full absolute path.
+            // Yield at a delimiter so only one path can overshoot the threshold.
+            if batchReady { break }
         }
+        return pos
     }
 
     func finish() {

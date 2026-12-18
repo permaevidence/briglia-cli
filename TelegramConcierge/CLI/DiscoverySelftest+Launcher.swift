@@ -147,7 +147,7 @@ final class DiscoveryLauncher {
         let children = deps.processes
         let trace = try String(contentsOf: fixtures.url("trace"), encoding: .utf8)
         checks.check(trace == "managed\nmanaged\nmanaged\n" && deps.attempts == Array(repeating: launcher, count: 3) &&
-                     children.count == 3 && children.allSatisfy { $0.executableURL?.path == launcher && !$0.isRunning } &&
+                     children.count == 3 && children.allSatisfy { deps.launched($0, executable: launcher) && !$0.isRunning } &&
                      children.first?.arguments?.contains("--files") == true &&
                      children.dropFirst().allSatisfy { $0.arguments?.last == "-" }, "expected managed walk and two inputs")
         checks.check(!deps.usedNative && owner.types("pack_request") == 0, "unexpected fallback or install request")

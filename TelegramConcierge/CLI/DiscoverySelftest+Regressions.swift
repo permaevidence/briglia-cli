@@ -25,15 +25,18 @@ struct DiscoveryRegressions {
         case "reader":
             try await replacement()
             try await rootReplacement()
+            try await shortWalkRecords()
             try await cleanup()
         default: return
         }
     }
 
     private func request(_ id: String, _ path: String, _ pattern: String, _ args: JSON = [:],
-                         glob: Bool = false, fault: String = "", script: String? = nil) async throws -> JSON {
+                         glob: Bool = false, fault: String = "", script: String? = nil,
+                         walkDirectory: URL? = nil) async throws -> JSON {
         checks.current = "\(mode)/\(id)"
         let deps = DiscoveryTestDependencies(fixtures: fixtures, fault: fault)
+        deps.walkDirectory = walkDirectory
         if let script {
             try fixtures.write("probe", Data(("#!/bin/sh\nset -e\n" + script + "\n").utf8), executable: true)
             deps.executable = fixtures.url("probe").path
@@ -73,6 +76,16 @@ struct DiscoveryRegressions {
         checks.check(children.allSatisfy {
             !$0.isRunning && kill($0.processIdentifier, 0) == -1 && errno == ESRCH
         }, "unreaped search process")
+        if let walkDirectory {
+            checks.check(children.count == 1 && children[0].currentDirectoryURL?.path == walkDirectory.path &&
+                         children[0].terminationReason == .exit && children[0].terminationStatus == 125 &&
+                         deps.screenedInputs == 0, "wrong launch directory reached file screening or search")
+        }
+        if id == "short-walk-records" {
+            checks.check(deps.peaks.chunk == 4_000 && deps.screenedInputs == 500 && children.count == 2,
+                         "expected one walk chunk, all inputs screened and one text search " +
+                         "(peak chunk \(deps.peaks.chunk), screened \(deps.screenedInputs), children \(children.count))")
+        }
         if fault == "cancel-batch" {
             checks.check(children.count == 2 && children.first?.arguments?.contains("--files") == true &&
                          children.last?.arguments?.last == "-", "walker was not suspended during search")
@@ -285,7 +298,7 @@ struct DiscoveryRegressions {
 
     private func rootReplacement() async throws {
         let quote = PackLaunchers.shQuote
-        for phase in ["walk", "empty", "restored", "input"] {
+        for phase in ["walk", "empty", "restored", "input", "launch"] {
             let name = "root-" + phase
             let path = fixtures.url(name).path
             let other = fixtures.url(name + "-other").path
@@ -302,6 +315,13 @@ struct DiscoveryRegressions {
             """
             let walk: String
             switch phase {
+            case "launch":
+                // Only the child gets the other cwd. Both parent path checks
+                // still see the pinned tree, with the opposite ignore rules.
+                walk = """
+                echo walk >> \(quote(fixtures.url(name + "-reads").path))
+                exec \(quote(pinned)) "$@"
+                """
             case "restored":
                 // Withhold all output until the original name is back.
                 let saved = quote(fixtures.url(name + "-paths").path)
@@ -334,7 +354,8 @@ struct DiscoveryRegressions {
             \(phase == "input" ? swap : "")
             exec \(quote(pinned)) "$@"
             """
-            let json = try await request(name, path, "HIT", ["include": "sub/*.txt"], script: script)
+            let json = try await request(name, path, "HIT", ["include": "sub/*.txt"], script: script,
+                                         walkDirectory: phase == "launch" ? fixtures.url(name + "-other") : nil)
             let reads = try String(contentsOf: fixtures.url(trace), encoding: .utf8)
             if phase == "restored" && json["error"] == nil {
                 // An early identity check can also reject the swap at launch.
@@ -348,6 +369,36 @@ struct DiscoveryRegressions {
                 checks.check(reads == (phase == "input" ? "read\n" : ""), "searched a stale path")
             }
         }
+    }
+
+    private func shortWalkRecords() async throws {
+        // 500 eight-byte records fit in one small pipe write. Expanded paths
+        // exceed the batch cap, but only the last file needs a search child.
+        let name = String(repeating: "w", count: 220)
+        let path = fixtures.url(name).path
+        var records = ""
+        var expandedBytes = 0
+        for i in 100...599 {
+            try fixtures.text("\(name)/d/\(i)", i == 599 ? "HIT last\n" : "\0")
+            records += "./d/\(i)\0"
+            expandedBytes += "\(path)/d/\(i)\0".utf8.count
+        }
+        guard expandedBytes > 131_072 else {
+            throw PackStoreError("short walk records expanded to only \(expandedBytes) bytes")
+        }
+        try fixtures.text("short-list", records)
+        let quote = PackLaunchers.shQuote
+        let script = """
+        case " $* " in
+          *" --files "*) exec /bin/cat \(quote(fixtures.url("short-list").path)) ;;
+        esac
+        exec \(quote(pinned)) "$@"
+        """
+        let json = try await request("short-walk-records", path, "HIT", ["include": "d/*"], script: script)
+        let rows = json["matches"] as? [JSON]
+        checks.check(json["complete"] as? Bool == true && rows?.count == 1 &&
+                     rows?.first?["file"] as? String == path + "/d/599" &&
+                     rows?.first?["text"] as? String == "HIT last", "short walk records lost a batch")
     }
 
     private func cleanup() async throws {

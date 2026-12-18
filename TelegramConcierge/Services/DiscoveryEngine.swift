@@ -194,7 +194,7 @@ extension DiscoverySearch {
         }
         do {
             try await runChild(executable, managed: managed, args: walk + ["--", "."], format: .walk,
-                               verifyRoot: verifyRoot, batch: searchFiles)
+                               walkRoot: pinned, verifyRoot: verifyRoot, batch: searchFiles)
             // Even an empty eligible set must reject a bad regex. The child
             // receives closed stdin, never the caller's terminal.
             if !searched && reason == nil {
@@ -250,6 +250,7 @@ extension DiscoverySearch {
     // Explicit inputs, including stdin, bypass rg's directory binary
     // detection. Screen the same descriptor without advancing its offset.
     private func isText(_ fd: Int32) throws -> Bool {
+        testing?.screenedInputs += 1
         var chunk = [UInt8](repeating: 0, count: DiscoveryBuffers.chunk)
         var offset: off_t = 0
         var littleEndian: Bool?

@@ -136,7 +136,7 @@ struct DiscoverySelftest: AsyncParsableCommand {
             checks.check(!deps.usedNative, "unexpected second search via native fallback")
             let mayRejectBeforeLaunch = row.expect.error != nil && fault.isEmpty
             checks.check((mayRejectBeforeLaunch || !processes.isEmpty) &&
-                         processes.allSatisfy { $0.executableURL?.path == deps.executable },
+                         processes.allSatisfy { deps.launched($0, executable: deps.executable) },
                          "expected only the selected executable")
             if row.direct == true && row.expect.error != nil {
                 checks.check(processes.isEmpty, "non-regular file reached engine")
@@ -184,6 +184,8 @@ final class DiscoveryTestDependencies: @unchecked Sendable {
     let fault: String
     var executable: String?
     var systemDirectories: [String]?
+    var walkDirectory: URL?
+    var screenedInputs = 0
     private let lock = NSLock()
     struct Peaks {
         var chunk = 0, record = 0, native = 0, stderr = 0, payload = 0
@@ -201,6 +203,7 @@ final class DiscoveryTestDependencies: @unchecked Sendable {
         observed.payload = max(observed.payload, payload)
     }
     private var paths: [String] = []
+    private var originalArguments: [ObjectIdentifier: [String]] = [:]
     private var launches: [Process] = []
     private var native = false
     private var excluded = false
@@ -237,7 +240,25 @@ final class DiscoveryTestDependencies: @unchecked Sendable {
         process.currentDirectoryURL = fixtures.base
         lock.lock()
         paths.append(process.executableURL?.path ?? "")
+        originalArguments[ObjectIdentifier(process)] = process.arguments
         lock.unlock()
+    }
+
+    // configure sees the selected command before the walk guard is applied.
+    // Require that exact argv, either directly or behind the fixed cwd check.
+    func launched(_ process: Process, executable: String?) -> Bool {
+        lock.lock()
+        let original = originalArguments[ObjectIdentifier(process)]
+        lock.unlock()
+        guard let executable, let original else { return false }
+        if original.contains("--files") && original.suffix(2) == ["--", "."] {
+            var info = stat()
+            guard let cwd = process.currentDirectoryURL, lstat(cwd.path, &info) == 0 else { return false }
+            let prefix = ["-p", "-c", DiscoverySearch.walkScript, "briglia-walk",
+                          DiscoverySearch.walkIdentity(info), executable]
+            return process.executableURL?.path == "/bin/sh" && process.arguments == prefix + original
+        }
+        return process.executableURL?.path == executable && process.arguments == original
     }
 
     func didStart(_ process: Process) {
