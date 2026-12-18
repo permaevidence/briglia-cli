@@ -872,10 +872,25 @@ def _section_fstools():
 
 @section("discovery")
 def _section_discovery():
+    # Only smoke can select native-only coverage automatically. A supplied
+    # pin must pass the driver's path check and the self-test's platform hash.
+    pinned = bool(os.environ.get("DISCOVERY_TEST_RG"))
+    engine = "all" if pinned else "native"
+    expected = ["native", "ripgrep", "reader", "automatic"] if pinned else ["native"]
+    if not pinned:
+        print("  DISCOVERY_TEST_RG unset or empty. Running native only. A separate provisioned "
+              "run with --engine all is required for ripgrep, reader and automatic.", flush=True)
     result = run_selftest([sys.executable, os.path.join(REPO_ROOT, "scripts", "discovery_test.py"),
-                           os.path.abspath(ADA)], capture_output=True, text=True, timeout=300)
+                           os.path.abspath(ADA), "--engine", engine], capture_output=True, text=True, timeout=300)
     check("discovery-selftest", result.returncode == 0 and "discovery checks=" in result.stdout,
           (result.stdout + result.stderr)[-1500:])
+    rows = re.findall(r"^discovery (\w+) rows=(\d+)$", result.stdout, re.MULTILINE)
+    totals = re.findall(r"^discovery checks=(\d+) failures=(\d+)$", result.stdout, re.MULTILINE)
+    summary = ", ".join(f"{mode} ({count} rows)" for mode, count in rows) or "no suites completed"
+    check(f"discovery coverage — {summary}",
+          [mode for mode, _ in rows] == expected and all(int(count) > 0 for _, count in rows)
+          and len(totals) == 1 and int(totals[0][0]) > 0 and totals[0][1] == "0",
+          f"expected {', '.join(expected)} and one successful check total, got {totals}")
 
 
 @section("midturn")

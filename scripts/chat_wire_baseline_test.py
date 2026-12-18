@@ -78,4 +78,6 @@ class RefusalExceptionTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    # Include the grep controls in the existing wire comparator CI invocation.
+    from grep_description_migration_test import GrepDescriptionMigrationTests
     unittest.main()

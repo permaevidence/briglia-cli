@@ -32,8 +32,8 @@ through scripts/fixtures/ci-tiers.json:
     (release excludes the live row even with node/npm on PATH; nightly-live
     fails without them and its report shows the section ran);
   * the fast list tools/prepromote.sh runs (every row a real release command);
-  * the unit tests of the two CI checkers it freezes the invocation of
-    (scripts/smoke_coverage_test.py, scripts/nightly_summary_test.py);
+  * the smoke coverage, nightly summary and discovery selection unit tests
+    (scripts/smoke_coverage_test.py, scripts/nightly_summary_test.py, scripts/discovery_smoke_test.py);
   * deliberate breaks: mutated copies of the workflows, the fixtures and the
     shard map must each fail for the reason they break.
 
@@ -2021,7 +2021,7 @@ def main(argv):
     for e in sel:
         print(f"  {e}")
     unit = []
-    for script in ("smoke_coverage_test.py", "nightly_summary_test.py"):
+    for script in ("smoke_coverage_test.py", "nightly_summary_test.py", "discovery_smoke_test.py"):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", script)], capture_output=True, text=True, timeout=600)
         last = (p.stdout.strip().splitlines() or ["(no output)"])[-1]
         print(f"checker unit tests {script}: {last}")

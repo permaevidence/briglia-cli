@@ -1,0 +1,39 @@
+{
+  "before": "The result's 'backend' field says which engine ran; a 'warnings' array flags any degradation on the native fallback (type filter ignored, multiline matched per-line, .gitignore not honored).",
+  "after": "The result's 'backend' field says which engine ran. The 'type' filter requires ripgrep. Native search does not support multiline content or honor .gitignore.",
+  "original_description_sha256": {
+    "with_hint": "17d38a00c7aa494ea8443e13691fb1e5ec5613324b2af227945dcd805ddb73a6",
+    "without_hint": "3aea2a59091c9bf66e10779fdf9020bd53acca6efbc12be314299950444b226c"
+  },
+  "wire_models": [
+    "anthropic_claude-sonnet-4", "custom-model", "glm-5.3", "kimi-k2.7-code",
+    "kimi-k3", "local-model", "qwen3.8-max"
+  ],
+  "wire_indices": {
+    "with_hint": [6, 8, 9, 10],
+    "without_hint": [7],
+    "no_grep": [0, 1, 2, 3, 4, 5, 11, 12]
+  },
+  "lifecycle_captures": {
+    "with_hint": [
+      "loop-exhausted-0", "loop-final-0", "loop-spend-0", "loop-spend-1",
+      "loop-tools-0", "loop-tools-1", "manual-0",
+      "midturn-abort-0", "midturn-abort-1", "midturn-abort-2", "midturn-abort-3",
+      "midturn-abort-4", "midturn-carry-0", "midturn-carry-1",
+      "midturn-no-tools-0", "midturn-no-tools-1"
+    ],
+    "no_grep": [
+      "archive-0", "automatic-protected-0", "automatic-prune-0", "estimated-0",
+      "exhausted-after-prune-0", "exhausted-protected-0", "large-reasoning-0",
+      "media-missing-0", "media-prune-0", "media-raw-document-0", "media-rehydrated-0",
+      "over-prunable-0", "probe-0", "reasoning-only-0",
+      "subagent-eager-0", "subagent-eager-1", "subagent-eager-2",
+      "subagent-forced-retry-0", "subagent-forced-retry-1", "subagent-forced-retry-2",
+      "subagent-midrun-0", "subagent-midrun-1", "subagent-midrun-2",
+      "subagent-new-0", "subagent-resume-0",
+      "summary-tools-refused-0", "summary-tools-refused-1", "summary-tools-refused-2",
+      "summary-tools-refused-3", "summary-tools-refused-4", "synthetic-prune-0",
+      "unsent-delta-0", "user-context-0"
+    ]
+  }
+}
