@@ -26,6 +26,19 @@ private struct DiscoveryEvent: Decodable {
     var line: Int?
     var lines: Field?
     var spans: [Span] = []
+    var firstLF: String.Index?
+
+    // Keep rg's UTF-8 byte offsets, including when a CRLF spans two bytes.
+    // Reuse the first boundary for both submatch decoding and the preview.
+    static func lineEnd(_ bytes: String.UTF8View, start: String.Index, offset: Int) -> String.Index {
+        if let length = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
+            guard offset < buffer.count, let base = buffer.baseAddress else { return 0 }
+            return DiscoveryBuffers.prefixLength(base + offset, count: buffer.count - offset, until: 10)
+        }) {
+            return bytes.index(start, offsetBy: length)
+        }
+        return bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+    }
 
     init(from decoder: Decoder) throws {
         let outer = try decoder.container(keyedBy: Outer.self)
@@ -40,7 +53,10 @@ private struct DiscoveryEvent: Decodable {
             let first = try source.decode(Span.self)
             spans.append(first)
             // Multiline output may group several hits into one record.
-            if let text = lines?.text, text.utf8.dropLast().contains(10) {
+            if let bytes = lines?.text?.utf8 {
+                let lf = Self.lineEnd(bytes, start: bytes.startIndex, offset: 0)
+                firstLF = lf
+                guard lf != bytes.endIndex, bytes.index(after: lf) != bytes.endIndex else { return }
                 while !source.isAtEnd {
                     let span = try source.decode(Span.self)
                     guard spans.count < DiscoveryTools.parseBound else {
@@ -84,7 +100,8 @@ extension DiscoverySearch {
         var line = first, span = 0, offset = 0
         var start = bytes.startIndex
         repeat {
-            let lf = bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+            let cached = offset == 0 ? event.firstLF : nil
+            let lf = cached ?? DiscoveryEvent.lineEnd(bytes, start: start, offset: offset)
             let next = lf == bytes.endIndex ? lf : bytes.index(after: lf)
             var end = lf
             if lf != bytes.endIndex && lf != start && bytes[bytes.index(before: lf)] == 13 {

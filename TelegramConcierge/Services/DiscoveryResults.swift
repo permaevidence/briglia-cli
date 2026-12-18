@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// Reserve separate space for the outer path walk and the active search.
 /// The walker can be suspended with one chunk and a partial path while a
@@ -12,6 +17,13 @@ final class DiscoveryBuffers {
     static let retained = 3 * 1024 * 1024
     static let pending = 1024 * 1024
     static let batch = 128 * 1024
+
+    /// Scan only the bytes available in this read. A missing delimiter
+    /// consumes the entire span and leaves the record open for the next read.
+    static func prefixLength(_ bytes: UnsafePointer<UInt8>, count: Int, until delimiter: UInt8) -> Int {
+        guard let end = memchr(bytes, Int32(delimiter), count) else { return count }
+        return UnsafeRawPointer(bytes).distance(to: UnsafeRawPointer(end))
+    }
 
     var rows = 0
     var context = 0

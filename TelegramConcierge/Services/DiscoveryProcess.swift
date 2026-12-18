@@ -57,12 +57,14 @@ extension DiscoverySearch {
                     if i == 1 {
                         sawError = true
                         let keep = min(n, DiscoveryBuffers.chunk - buffers.stderr)
-                        diagnostic.append(contentsOf: chunk.prefix(keep))
+                        if keep > 0 {
+                            chunk.withUnsafeBufferPointer { diagnostic.append($0.baseAddress!, count: keep) }
+                        }
                         buffers.stderr += keep
                         try buffers.observe(chunk: n, record: stream.record.count)
                     } else {
                         sawOutput = true
-                        try stream.consume(chunk.prefix(n))
+                        try chunk.withUnsafeBufferPointer { try stream.consume($0.baseAddress!, count: n) }
                         if let batch, buffers.paths >= 32 * 1024 {
                             buffers.walker = chunk.count + stream.record.count
                             try await batch(stream.paths)
@@ -80,9 +82,12 @@ extension DiscoverySearch {
             try checkTime()
         } catch {
             if child.isRunning { await ProcessTree.terminate(child, graceNanos: 100_000_000) }
-            // Let Foundation reap before handing the result to the caller.
-            // A cancelled task's sleep throws immediately.
-            while child.isRunning { await Task.yield() }
+            // Bound the wait for Foundation's reaper after escalation. A
+            // cancelled task's sleep throws immediately, so yield instead.
+            let reapUntil = ProcessInfo.processInfo.systemUptime + 1
+            while child.isRunning && ProcessInfo.processInfo.systemUptime < reapUntil {
+                await Task.yield()
+            }
             throw error
         }
 
@@ -106,7 +111,11 @@ extension DiscoverySearch {
             if type != nil && (diagnosticText.contains("file type") || diagnosticText.contains("unknown type")) {
                 throw Failure.invalid("Unsupported ripgrep type. Use an include glob.")
             }
-            incomplete("Ripgrep search error reading files or walking directories.")
+            let emptyWalk = first && !direct && code == 1 && results.total == initialTotal &&
+                buffers.stderr < DiscoveryBuffers.chunk && Self.emptyScopeNotice(diagnosticText)
+            if !emptyWalk {
+                incomplete("Ripgrep search error reading files or walking directories.")
+            }
         }
         if code == 0 && (!stream.validOutput || (format == .json && results.total == initialTotal)) {
             incomplete("Missing or malformed search engine records.")
@@ -115,6 +124,16 @@ extension DiscoverySearch {
             try await batch(stream.paths)
             buffers.paths = 0
         }
+    }
+
+    // Some rg versions warn on an empty walk. Accept only the standalone
+    // notice so a read error alongside it still makes the search incomplete.
+    private static func emptyScopeNotice(_ diagnostic: String) -> Bool {
+        let notice = "no files were searched, which means ripgrep probably applied a filter you didn't expect."
+        let hint = "\nrunning with --debug will show why files are being skipped."
+        var text = diagnostic.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("rg: ") { text.removeFirst(4) }
+        return text == notice || text == notice + hint
     }
 }
 
@@ -137,23 +156,24 @@ final class DiscoveryStream {
         delimiter = format == .json ? 10 : 0
     }
 
-    func consume(_ bytes: ArraySlice<UInt8>) throws {
-        var rest = bytes
+    func consume(_ bytes: UnsafePointer<UInt8>, count: Int) throws {
+        var pos = 0
         let capacity = format == .json ? DiscoveryBuffers.record : DiscoveryBuffers.path
-        try search.buffers.observe(chunk: bytes.count, record: record.count)
-        while !rest.isEmpty {
-            let end = rest.firstIndex(of: delimiter) ?? rest.endIndex
+        try search.buffers.observe(chunk: count, record: record.count)
+        while pos < count {
+            let length = DiscoveryBuffers.prefixLength(bytes + pos, count: count - pos, until: delimiter)
             if !skipping {
-                if record.count + (end - rest.startIndex) > capacity {
+                if record.count + length > capacity {
                     skipping = true
                     search.incomplete("Oversized search record skipped.")
                     record.removeAll()
                 } else {
-                    record.append(contentsOf: rest[..<end])
-                    try search.buffers.observe(chunk: bytes.count, record: record.count)
+                    record.append(bytes + pos, count: length)
+                    try search.buffers.observe(chunk: count, record: record.count)
                 }
             }
-            if end == rest.endIndex { break }
+            pos += length
+            if pos == count { break }
             try search.checkTime()
             if format == .counts && delimiter == 0 {
                 countPath = skipping ? nil : path()
@@ -170,7 +190,7 @@ final class DiscoveryStream {
             }
             record.removeAll(keepingCapacity: true)
             skipping = false
-            rest = rest[(end + 1)...]
+            pos += 1
         }
     }
 

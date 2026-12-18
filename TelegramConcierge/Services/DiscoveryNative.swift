@@ -22,10 +22,16 @@ extension DiscoverySearch {
             guard regex != nil else { throw Failure.invalid("Invalid regex pattern") }
         } else { regex = nil }
 
+        // ICU can call back at every candidate position. A short exact
+        // literal has no backtracking and stops at the first hit in a bounded
+        // line. Keep progress callbacks for all other regex work.
+        let literal = regex != nil && !multiline && !insensitive && pattern.utf8.count <= 64 &&
+            NSRegularExpression.escapedPattern(for: pattern) == pattern
+        let options: NSRegularExpression.MatchingOptions = literal ? [] : .reportProgress
         var rootInfo = stat()
         guard lstat(resolved, &rootInfo) == 0 else { throw Failure.partial("Cannot read the search root.") }
         if direct {
-            try candidate(resolved, expected: rootInfo, regex: regex)
+            try candidate(resolved, expected: rootInfo, regex: regex, options: options)
             return
         }
         let walkError = "Could not read part of the directory walk."
@@ -64,7 +70,7 @@ extension DiscoverySearch {
                     if !shallow && !DiscoveryTools.bakedInIgnores.contains(child) {
                         try walk(full, expected: info, depth: depth + 1)
                     }
-                case S_IFREG: try candidate(full, expected: info, regex: regex)
+                case S_IFREG: try candidate(full, expected: info, regex: regex, options: options)
                 default: continue
                 }
             }
@@ -87,7 +93,8 @@ extension DiscoverySearch {
         return fd
     }
 
-    private func candidate(_ path: String, expected: stat, regex: NSRegularExpression?) throws {
+    private func candidate(_ path: String, expected: stat, regex: NSRegularExpression?,
+                           options: NSRegularExpression.MatchingOptions) throws {
         guard let display = displayPath(path) else { return }
         guard let regex else { try add(.init(file: file(display))); return }
         let failure = "Could not read all eligible files."
@@ -127,7 +134,7 @@ extension DiscoverySearch {
             }
             let range = NSRange(location: 0, length: text.utf16.count)
             var found: NSRange?
-            regex.enumerateMatches(in: text, options: .reportProgress, range: range) { result, flags, stop in
+            regex.enumerateMatches(in: text, options: options, range: range) { result, flags, stop in
                 if flags.contains(.internalError) {
                     self.incomplete("Regex engine error.")
                     stop.pointee = true
@@ -176,38 +183,44 @@ extension DiscoverySearch {
         // Split bytes, never Characters (Swift treats CRLF as one Character).
         // Multiline count/files use one bounded whole-file regex subject.
         var chunk = [UInt8](repeating: 0, count: DiscoveryBuffers.chunk)
-        var first = true
-        while true {
-            try checkTime()
-            let n = read(fd, &chunk, DiscoveryBuffers.chunk)
-            if n < 0 && errno == EINTR { continue }
-            if n < 0 { incomplete(failure); return }
-            if n == 0 {
-                if !record.isEmpty || skipping { try consume(terminated: false) }
-                break
-            }
-            if first && chunk.prefix(min(4096, n)).contains(0) { return }
-            first = false
-            var pos = 0
-            while pos < n {
-                let end = multiline ? n : (chunk[pos..<n].firstIndex(of: 10) ?? n)
-                if !skipping {
-                    if record.count + end - pos > DiscoveryBuffers.native {
-                        incomplete(tooLong)
-                        if multiline { return }
-                        skipping = true
-                        record.removeAll()
-                    } else {
-                        record.append(contentsOf: chunk[pos..<end])
-                        try buffers.observe(chunk: n, native: record.count)
-                    }
+        try chunk.withUnsafeMutableBufferPointer { buffer in
+            let bytes = buffer.baseAddress!
+            var first = true
+            while true {
+                try checkTime()
+                let n = read(fd, bytes, buffer.count)
+                if n < 0 && errno == EINTR { continue }
+                if n < 0 { incomplete(failure); return }
+                if n == 0 {
+                    if !record.isEmpty || skipping { try consume(terminated: false) }
+                    break
                 }
-                if end < n { try consume(terminated: true) }
-                pos = end + 1
+                if first && memchr(bytes, 0, min(4096, n)) != nil { return }
+                first = false
+                var pos = 0
+                while pos < n {
+                    let length = multiline ? n - pos :
+                        DiscoveryBuffers.prefixLength(bytes + pos, count: n - pos, until: 10)
+                    if !skipping {
+                        if record.count + length > DiscoveryBuffers.native {
+                            incomplete(tooLong)
+                            if multiline { return }
+                            skipping = true
+                            record.removeAll()
+                        } else {
+                            record.append(bytes + pos, count: length)
+                            try buffers.observe(chunk: n, native: record.count)
+                        }
+                    }
+                    pos += length
+                    if pos == n { break }
+                    try consume(terminated: true)
+                    pos += 1
+                    if mode == .filesWithMatches && hits > 0 { break }
+                }
                 if mode == .filesWithMatches && hits > 0 { break }
             }
-            if mode == .filesWithMatches && hits > 0 { break }
+            if mode != .content && hits > 0 { try add(.init(file: file(display), count: hits)) }
         }
-        if mode != .content && hits > 0 { try add(.init(file: file(display), count: hits)) }
     }
 }

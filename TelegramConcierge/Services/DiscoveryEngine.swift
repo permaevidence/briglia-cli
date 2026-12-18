@@ -92,6 +92,10 @@ extension DiscoverySearch {
     private var baseArguments: [String] {
         var args = ["--no-config", "--crlf", "--color=never"]
         if !direct {
+            // A positive type match can override rg's default hidden check.
+            // Negative overrides prune both dotfiles and dot directories,
+            // even for a type match or a project ignore re-inclusion.
+            args += ["--glob", "!.*"]
             for name in DiscoveryTools.bakedInIgnores.sorted() {
                 args += ["--glob", "!\(name)/"]
             }
@@ -128,7 +132,7 @@ extension DiscoverySearch {
             // A plain basename is an rg file type, which respects ignore
             // rules. Multiple --type selectors would form a union, so use
             // the walk below for intersections and root-relative filters.
-            if let name = filter?.source, type == nil,
+            if let name = filter?.source, type == nil, !name.hasPrefix("."),
                name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
                    (97...122).contains($0) || [45, 46, 95].contains($0) }) {
                 let selector = ["--type-add", "briglia:\(name)", "--type", "briglia"]

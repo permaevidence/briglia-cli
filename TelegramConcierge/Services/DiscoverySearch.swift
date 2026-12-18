@@ -9,6 +9,7 @@ final class DiscoverySearch {
         case invalid(String)
         case unavailable(String)
         case partial(String)
+        case timedOut
         case cancelled
     }
 
@@ -52,6 +53,9 @@ final class DiscoverySearch {
                 try search.checkTime()
                 try await search.selectEngine()
                 try search.checkTime()
+            } catch Failure.timedOut {
+                // A skipped record can precede a stall. Report why the search stopped.
+                search.reason = "Search timed out. Narrow the path or pattern."
             } catch Failure.partial(let why) {
                 search.incomplete(why)
             }
@@ -106,7 +110,7 @@ final class DiscoverySearch {
     func checkTime() throws {
         if Task.isCancelled { throw Failure.cancelled }
         if ProcessInfo.processInfo.systemUptime >= deadline {
-            throw Failure.partial("Search timed out. Narrow the path or pattern.")
+            throw Failure.timedOut
         }
     }
 
