@@ -74,6 +74,16 @@ enum RoomPromptSelftest {
                 && target(RoomPrompt(section: String(repeating: "r", count: 120_000)), maximum: 100_000) == 75_000)
         h.check("Saved targets win over room and custom maximum headroom",
                 target(full, saved: "55000") == 55_000 && target(full, maximum: 80_000, saved: "75000") == 75_000)
+        let chunk = String(repeating: "é", count: RoomHistoryText.ceiling)
+        let atCeiling = RoomPrompt(section: chunk)
+        let overCeiling = RoomPrompt(section: chunk + "é")
+        h.check("The chunk ceiling is inclusive and measured in characters",
+                target(atCeiling, maximum: 120_000) == 110_000
+                && target(overCeiling, maximum: 120_000) == 95_000)
+        h.check("An oversized section keeps every token that fits alongside 25k of headroom",
+                target(overCeiling, maximum: 135_000) == 110_000
+                && target(overCeiling, maximum: 135_001) == 110_001
+                && target(overCeiling, maximum: 135_002) == 110_001)
         try await estimates(h, manager: manager, solo: solo, empty: empty, room: full)
 
         let burst = fixture.row(11, String(repeating: "r", count: 825_000), .topLevel)

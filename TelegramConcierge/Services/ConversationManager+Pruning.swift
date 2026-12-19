@@ -40,9 +40,11 @@ extension ConversationManager {
         let allowance = room.tokens()
         guard allowance > 0 else { return base }
         let limit = maximum ?? configuredMaxContextTokens()
-        // Headroom is a fallback only for an unreachable target. Background
-        // admission still checks the independent provider ceiling.
-        if base + allowance < limit { return base + allowance }
+        // Old wakes can push the section beyond one chunk until this prune
+        // shrinks it. Reserve headroom for that burst or an unreachable target.
+        if base + allowance < limit, let section = room.section, section.count <= RoomHistoryText.ceiling {
+            return base + allowance
+        }
         let minimum = base + BackgroundPruneCeiling.minimumHeadroom
         guard limit > minimum else { return base }
         return base + min(limit - minimum, allowance)
