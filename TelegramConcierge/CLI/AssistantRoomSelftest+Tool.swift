@@ -51,10 +51,75 @@ extension AssistantRoomSelftest {
         try toolSend(Fixture(root.appendingPathComponent("send")))
         try toolRead(Fixture(root.appendingPathComponent("read")))
         try toolHostile(Fixture(root.appendingPathComponent("hostile")))
+        try chunkIndex(Fixture(root.appendingPathComponent("chunk-index")))
         try badgePages(Fixture(root.appendingPathComponent("badge-pages")))
         try badgeRetention(Fixture(root.appendingPathComponent("badge-retention"), records: 3))
         try badgeByteEviction(Fixture(root.appendingPathComponent("badge-bytes"), bytes: 24 * 1024))
         try badgeRecovery(Fixture(root.appendingPathComponent("badge-recovery"), records: 2))
+    }
+
+    private func chunkIndex(_ f: Fixture) throws {
+        let a = try f.open(0), b = try f.open(1)
+        let store = RoomHistoryStore(root: a.dataRoot)
+        var index = RoomHistoryStore.Index()
+        var files: [(UUID, [RoomHistoryText.Line])] = []
+        let day = Date(timeIntervalSince1970: 1_704_067_200)
+        let marker = MarkerNeutralizer.reservedPrefix
+        let codec = tool(a).text
+        for n in 1...31 {
+            let id = UUID(uuidString: String(format: "20000000-0000-4000-8000-%012d", n))!
+            let body = n == 1 ? "oldest " + marker + String(repeating: "x", count: 13_000) + "finish" : "private \(n)"
+            let row = RoomHistoryText.Line(id: .init(log: "local", seq: UInt64(n)), at: day,
+                                           source: .received, from: "Birch", to: ["Aster"], continuation: false, body: body)
+            var lines = [row]
+            if n == 1 {
+                lines.append(.init(id: .init(log: "local", seq: 32), at: day.addingTimeInterval(-1),
+                                   source: .received, from: "Birch", to: ["Aster"], continuation: false, body: "late"))
+            }
+            files.append((id, lines))
+            index.seen.formUnion(lines.map(\.id))
+            // Legacy rows on both pages have no stored dates.
+            index.chunks.append(.init(id: id, bytes: codec.render(lines).utf8.count,
+                                      dates: n == 1 || n == 31 ? nil : day...day))
+        }
+        index.updateGroups()
+        index.publish()
+        index.chunks[30].summary = marker + "unpublished"
+        index.colleagues = "private notes"
+        try store.save(index, adding: files)
+        let original = try Data(contentsOf: store.indexURL)
+        let first = try invoke(a, #"{"action":"chunk"}"#)
+        let second = try invoke(a, #"{"action":"chunk","offset":30}"#)
+        let header = "Own room history · 31 chunks in chronological order.\nChunk · UTC dates\n"
+        let middle = (2...30).map { "\($0) 2024-01-01" }.joined(separator: "\n")
+        try check("date index includes aged-out chunks and only dates across pages",
+                  index.published.groups.first?.first == 7 &&
+                  first == header + "1 2023-12-31–2024-01-01\n" + middle + "\n" + #"Continue room(action="chunk", offset=30)"# &&
+                  second == header + "31 2024-01-01" && first.utf8.count <= RoomTool.pageBytes)
+        try check("legacy lookup preserves the index and stays local",
+                  try Data(contentsOf: store.indexURL) == original &&
+                  invoke(b, #"{"action":"chunk"}"#) == "Own room history · 0 chunks in chronological order.")
+        let read = try invoke(a, #"{"action":"chunk","chunk":1}"#)
+        guard let next = read.split(separator: "=").last.flatMap({ Int($0) }) else { throw Failure("missing archive offset") }
+        let rest = try invoke(a, #"{"action":"chunk","chunk":1,"offset":\#(next)}"#)
+        try check("listed oldest chunk reopens by number with safe continuation",
+                  read.contains("Peer chunk 1 of 31, offset 0") && read.contains("oldest ") &&
+                  read.contains(MarkerNeutralizer.neutralizedForm) && !read.contains(marker) &&
+                  rest.contains("finish") && rest.contains("late") && !rest.contains("Continue chunk="))
+        let malformed = [
+            #"{"action":"chunk","offset":-1}"#, #"{"action":"chunk","offset":true}"#,
+            #"{"action":"chunk","offset":1.5}"#, #"{"action":"chunk","offset":"1"}"#,
+            #"{"action":"chunk","offset":0,"offset":1}"#, #"{"action":"chunk","offset":9223372036854775808}"#,
+            #"{"action":"chunk","chunk":null}"#, #"{"action":"chunk","offset":1,"after":2}"#,
+            #"{"action":"chunk","chunk":1,"limit":2}"#, #"{"action":"chunk","seq":1}"#
+        ]
+        try check("malformed and mixed archive arguments fail during parsing",
+                  malformed.allSatisfy { (try? RoomTool.Request($0)) == nil })
+        try check("archive offsets and numbers reject out-of-range values",
+                  try invoke(a, #"{"action":"chunk","offset":31}"#) == RoomTool.invalid &&
+                  invoke(a, #"{"action":"chunk","offset":9223372036854775806}"#) == RoomTool.invalid &&
+                  invoke(a, #"{"action":"chunk","chunk":32}"#) == RoomTool.invalid &&
+                  invoke(b, #"{"action":"chunk","offset":1}"#) == RoomTool.invalid)
     }
 
     private func badgePages(_ f: Fixture) throws {

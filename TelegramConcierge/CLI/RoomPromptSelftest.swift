@@ -36,6 +36,7 @@ enum RoomPromptSelftest {
         try await archive.commitPrune(fixture.departure([first, first]), in: session)
         let small = try await capture()
         let rendered = try await archive.prompt(enabled: true, in: session) ?? ""
+        h.check("Tail-only room has no archive guide", !rendered.contains(#"room(action="chunk")"#))
         h.check("Published Unicode characters determine the allowance",
                 rendered.contains("é🌙漢字") && rendered.contains(MarkerNeutralizer.neutralizedForm)
                 && !rendered.contains(marker) && small.section == rendered
@@ -212,6 +213,12 @@ enum RoomPromptSelftest {
         let blank = await system(persona.withRoom(empty))
         let peer = await system(persona.withRoom(room))
         let other = await system(persona.withRoom(room), lane: .subagent("fixture"))
+        let guide = #"Your room archive · room(action="chunk") lists UTC dates by number (1 is oldest). Add chunk=N for full text."#
+        h.check("One dated archive guide in the main system prompt only",
+                peer.components(separatedBy: guide).count == 2
+                && peer.contains("Peer history, chunks 1–2 (2023-11-14)")
+                && peer.contains("Peer chunk 8 (2023-11-14)")
+                && !alone.contains(guide) && !blank.contains(guide) && !other.contains(guide))
         let soloIdentical = original.utf8.elementsEqual(alone.utf8)
         let emptyIdentical = original.utf8.elementsEqual(blank.utf8)
         let otherSentinel = other.contains("room-sentinel")

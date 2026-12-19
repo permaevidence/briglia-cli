@@ -73,7 +73,55 @@ struct RoomHistorySelftest: AsyncParsableCommand {
         try await hostile(root.appendingPathComponent("hostile"))
         try await lifecycle(root.appendingPathComponent("lifecycle"))
         try await transferOrder(root.appendingPathComponent("transfer-order"))
+        try await archiveDates(root.appendingPathComponent("archive-dates"))
         print("Room history checks passed")
+    }
+
+    func archiveDates(_ root: URL) async throws {
+        let store = RoomHistoryStore(root: root)
+        let history = engine(root, Fake())
+        let session = try await history.session()
+        let midnight = Date(timeIntervalSince1970: 1_704_067_200)
+        let long = String(repeating: "m", count: 44_000)
+        func message(_ seq: UInt64, _ seconds: TimeInterval, _ body: String) -> RoomHistoryRecord {
+            RoomHistoryRecord(id: .init(log: "dates", seq: seq), at: midnight.addingTimeInterval(seconds),
+                              source: .received, from: "Blue", to: ["Green"], text: body)
+        }
+        try await history.commitPrune(departure([message(10, 0, long)]), in: session)
+        // Both extrema are interior rows, received late. The split message
+        // spans chunks 2 and 3, with its original timestamp on both sides.
+        let late = [message(1, 10, "inside"), message(2, 86_400, "latest"),
+                    message(3, -1, "earliest"), message(11, 30, long)]
+        try await history.commitPrune(departure(late), in: session)
+        try await history.commitPrune(departure([message(12, 86_399, long)]), in: session)
+        let cut = try store.load()
+        try check(cut.chunks.map(\.dates) == [
+            midnight...midnight,
+            midnight.addingTimeInterval(-1)...midnight.addingTimeInterval(86_400),
+            midnight.addingTimeInterval(30)...midnight.addingTimeInterval(86_399)
+        ], "chunk dates use actual extrema including split continuations")
+        let early = try await history.capturePrompt().section ?? ""
+        try check(early.contains("Peer chunk 2 [summary pending] (2023-12-31–2024-01-02)") &&
+                  early.contains("Peer chunk 3 [summary pending] (2024-01-01)") &&
+                  early.contains("2024-01-01T23:59:59Z"), "UTC ranges, single days and verbatim timestamps")
+
+        for n in 13...18 {
+            try await history.commitPrune(departure([message(UInt64(n), 100, long)]), in: session)
+        }
+        let pending = try await history.capturePrompt()
+        try check(pending.section?.contains("Peer history, chunks 1–3 [summary pending] (2023-12-31–2024-01-02)") == true,
+                  "pending meta dates include interior chunks")
+        let report = try await history.finishPending(in: session)
+        let restarted = engine(root, Fake())
+        let fresh = try await restarted.session()
+        let staged = try await restarted.capturePrompt()
+        try check(!report.pending && staged == pending, "unpublished summaries preserve dated prompt bytes across restart")
+        try check(try await restarted.prompt(enabled: false, in: fresh) == nil, "solo hides populated date guide")
+        try await restarted.commitPrune(.empty, in: fresh)
+        let published = try await restarted.capturePrompt().section ?? ""
+        try check(published.contains(#"Peer history, chunks 1–3 (2023-12-31–2024-01-02) "older exchanges"#) &&
+                  published.contains(#"Peer chunk 9 (2024-01-01) "exchange"#) &&
+                  !published.contains("[summary pending]"), "published headings retain the same date coverage")
     }
 
     func transferOrder(_ root: URL) async throws {

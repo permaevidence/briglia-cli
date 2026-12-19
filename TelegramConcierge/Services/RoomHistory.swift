@@ -131,7 +131,8 @@ final class RoomHistory {
 
     private func render(_ index: Index) -> RoomPrompt {
         let text = makeText()
-        let value = index.published.render(using: text) + "\n" + text.render(index.tail)
+        let summaries = index.published.render(using: text) { store.dateLabel(index.chunks[$0]) }
+        let value = summaries + "\n" + text.render(index.tail)
         return RoomPrompt(section: MarkerNeutralizer.escape(value))
     }
 
@@ -236,7 +237,7 @@ final class RoomHistory {
                 let bytes = text.render(lines).utf8.count
                 guard bytes <= RoomHistoryText.ceiling else { throw RoomHistoryError.invalidRecord }
                 files.append((id, lines))
-                index.chunks.append(.init(id: id, bytes: bytes))
+                index.chunks.append(.init(id: id, bytes: bytes, dates: RoomHistoryStore.Chunk.dates(in: lines)))
             }
             index.updateGroups()
             index.publish()

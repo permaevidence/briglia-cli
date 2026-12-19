@@ -131,7 +131,22 @@ extension RoomTool {
         let index = try store.load()
         guard let number else {
             let count = index.chunks.count
-            return "Own room history · \(count) chunk\(count == 1 ? "" : "s") in chronological order."
+            guard offset == 0 || index.chunks.indices.contains(offset) else { throw Room.Failure.invalidRequest }
+            let header = "Own room history · \(count) chunk\(count == 1 ? "" : "s") in chronological order."
+            guard count > 0 else { return header }
+            // Index offsets skip whole chunks. Numbered reads below still
+            // count Unicode scalars in the redacted text.
+            let page = index.chunks[offset...].prefix(30)
+            var rows = [header, "Chunk · UTC dates"]
+            for i in page.indices {
+                rows.append("\(i + 1) \(store.dateLabel(page[i...i]))")
+            }
+            if page.endIndex < count {
+                rows.append(#"Continue room(action="chunk", offset=\#(page.endIndex))"#)
+            }
+            let result = MarkerNeutralizer.escape(rows.joined(separator: "\n"))
+            guard result.utf8.count <= Self.pageBytes else { throw Room.Failure.invalidRequest }
+            return result
         }
         guard number > 0, number <= index.chunks.count else { throw Room.Failure.invalidRequest }
         let chunk = index.chunks[number - 1]

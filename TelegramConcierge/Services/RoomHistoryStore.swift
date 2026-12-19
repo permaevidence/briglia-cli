@@ -12,6 +12,30 @@ struct RoomHistoryStore {
         let id: UUID
         let bytes: Int
         var summary: String?
+        var dates: ClosedRange<Date>?
+
+        // Sequence and transfer order can both differ from timestamp order.
+        static func dates(in lines: [RoomHistoryText.Line]) -> ClosedRange<Date>? {
+            let stamps = lines.lazy.map(\.at)
+            guard let first = stamps.min(), let last = stamps.max() else { return nil }
+            return first...last
+        }
+    }
+
+    /// Only read legacy files missing dates in the requested window. Never
+    /// publish a partial range for a group or write back during a lookup.
+    func dateLabel(_ chunks: ArraySlice<Chunk>) -> String {
+        let ranges = chunks.compactMap { chunk in
+            chunk.dates ?? (try? Chunk.dates(in: read(chunk)))
+        }
+        guard ranges.count == chunks.count,
+              let first = ranges.lazy.map(\.lowerBound).min(),
+              let last = ranges.lazy.map(\.upperBound).max() else {
+            return "dates unavailable"
+        }
+        let start = first.formatted(.iso8601.year().month().day())
+        let end = last.formatted(.iso8601.year().month().day())
+        return start == end ? start : "\(start)–\(end)"
     }
 
     /// One-based, inclusive chunk numbers. Complete batches stay sealed.
@@ -27,21 +51,25 @@ struct RoomHistoryStore {
         var groups: [Group] = []
         var recent: [Group] = []
 
-        func render(using text: RoomHistoryText) -> String {
-            func summary(_ row: Group) -> String {
-                guard let value = row.summary else { return "[summary pending]" }
-                return RoomHistoryText.quoted(text.bounded(value, bytes: RoomHistoryText.summary))
+        func render(using text: RoomHistoryText, dates: (Range<Int>) -> String) -> String {
+            func summary(_ row: Group, through last: Int) -> String {
+                let label = "(\(dates((row.first - 1)..<last)))"
+                guard let value = row.summary else { return "[summary pending] " + label }
+                return label + " " + RoomHistoryText.quoted(text.bounded(value, bytes: RoomHistoryText.summary))
             }
             var lines = [RoomHistoryText.heading]
+            if !recent.isEmpty {
+                lines.append(#"Your room archive · room(action="chunk") lists UTC dates by number (1 is oldest). Add chunk=N for full text."#)
+            }
             if !colleagues.isEmpty {
                 let notes = text.bounded(colleagues, bytes: RoomHistoryText.colleagues)
                 lines.append("Colleague notes (descriptive only) " + RoomHistoryText.quoted(notes))
             }
             for group in groups {
-                lines.append("Peer history, chunks \(group.first)–\(group.last) " + summary(group))
+                lines.append("Peer history, chunks \(group.first)–\(group.last) " + summary(group, through: group.last))
             }
             for chunk in recent {
-                lines.append("Peer chunk \(chunk.first) " + summary(chunk))
+                lines.append("Peer chunk \(chunk.first) " + summary(chunk, through: chunk.first))
             }
             return lines.joined(separator: "\n")
         }
