@@ -9,8 +9,14 @@ enum BackgroundReply {
 
     enum Refusal: Error { case marker, peer }
 
-    static func isMarker(_ text: String) -> Bool {
+    static func isMarker(_ text: String, rendered: String? = nil) -> Bool {
         guard text.contains("[") else { return false }
+        // Decide before saving an answer or issuing a tool receipt. Use the
+        // same formatting pass as the transport, including fence removal.
+        return matchesMarker(text) || matchesMarker(rendered ?? TelegramBotService.normalizeTelegramText(text))
+    }
+
+    private static func matchesMarker(_ text: String) -> Bool {
         return text.range(
             of: #"(?i)\A[\s\p{Cf}*_\x60"“‘']*\[\s*skip\s*\][\s\p{Cf}*_\x60"”’'.。]*\z"#,
             options: .regularExpression
@@ -27,18 +33,28 @@ enum BackgroundReply {
 }
 
 extension ConversationManager {
-    /// Only the room wake itself is a peer request alone. An FYI joining a
-    /// reminder or a user's turn does not cancel its existing delivery rules.
-    var peerOnlyTurn: Bool {
-        guard let run = activeRunId else { return false }
-        return activeTurnTriggerMessage?.roomDelivery != nil && joinedUserRun != run
+    /// Only rule out a user instruction when there is no possible source.
+    /// Older conversation chunks may contain one. The model must establish
+    /// its actual scope from the user's words, never from a peer's claim.
+    var roomWakeWithoutUserHistory: Bool {
+        guard let run = activeRunId, activeTurnTriggerMessage?.roomDelivery != nil,
+              joinedUser?.run != run else { return false }
+        if let view = lastTurnArchiveView, view.totalChunkCount > 0 || view.hasHiddenRows { return false }
+        return !messages.contains { message in
+            Self.isDirectChatMessage(message) &&
+                inFlightMidTurnBatch?.messages.contains(where: { $0.id == message.id }) != true
+        }
+    }
+
+    private nonisolated static func isDirectChatMessage(_ message: Message) -> Bool {
+        message.role == .user && message.kind == .userText && message.roomDelivery == nil
     }
 
     /// The batch comes from the direct queue. A queued but untransmitted
     /// question still belongs to the existing requeue/follow-up path.
     func noteJoinedUser(_ batch: [Message]) {
-        if batch.contains(where: { $0.role == .user && $0.kind == .userText && $0.roomDelivery == nil }) {
-            joinedUserRun = activeRunId
+        if let run = activeRunId, let latest = batch.last(where: Self.isDirectChatMessage) {
+            joinedUser = (run, latest.id, false)
         }
     }
 }

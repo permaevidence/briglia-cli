@@ -308,7 +308,7 @@ actor TelegramBotService {
     /// Convert model-generated Markdown-like content into plain Telegram-friendly text.
     /// Telegram's parser does not support many common Markdown constructs (headings, **bold**, etc.),
     /// which can leak raw markers to end users.
-    private func normalizeTelegramText(_ text: String) -> String {
+    nonisolated static func normalizeTelegramText(_ text: String) -> String {
         var normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -352,8 +352,20 @@ actor TelegramBotService {
         return normalized.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Check the exact sendMessage body, including fallback and the wire limit.
+    nonisolated static func renderedMessageText(_ text: String) -> String? {
+        let cleaned = normalizeTelegramText(text)
+        let rendered = truncateToUTF16Limit(cleaned.isEmpty ? text : cleaned, limit: 4096)
+        return BackgroundReply.isMarker(text, rendered: rendered) ? nil : rendered
+    }
+
+    private nonisolated static func renderedCaption(_ text: String) -> String? {
+        let rendered = normalizeTelegramText(text)
+        return rendered.isEmpty || BackgroundReply.isMarker(text, rendered: rendered) ? nil : rendered
+    }
+
     /// Truncate a string so its UTF-16 representation fits within `limit` code units.
-    private func truncateToUTF16Limit(_ text: String, limit: Int) -> String {
+    private nonisolated static func truncateToUTF16Limit(_ text: String, limit: Int) -> String {
         guard text.utf16.count > limit else { return text }
         var used = 0
         var endIndex = text.startIndex
@@ -506,8 +518,8 @@ actor TelegramBotService {
     /// plain message with the request body unchanged from before keyboards
     /// existed.
     func sendMessage(chatId: Int, text: String, keyboard: TelegramInlineKeyboardMarkup? = nil) async throws {
-        let request = try makeSendMessageRequest(chatId: chatId, text: text, keyboard: keyboard,
-                                                 timeout: Self.ordinarySendTimeout)
+        guard let request = try makeSendMessageRequest(chatId: chatId, text: text, keyboard: keyboard,
+                                                       timeout: Self.ordinarySendTimeout) else { return }
         let (data, response) = try await ordinarySendData(for: request)
         try checkSendMessageResponse(data: data, response: response)
     }
@@ -522,7 +534,7 @@ actor TelegramBotService {
     /// the token is captured at this call, with no suspension inside.
     private func makeSendMessageRequest(chatId: Int, text: String,
                                         keyboard: TelegramInlineKeyboardMarkup?,
-                                        timeout: TimeInterval = 15) throws -> URLRequest {
+                                        timeout: TimeInterval = 15) throws -> URLRequest? {
         guard !botToken.isEmpty else {
             throw TelegramError.notConfigured
         }
@@ -534,10 +546,7 @@ actor TelegramBotService {
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let cleanedText = normalizeTelegramText(text)
-        let normalizedText = cleanedText.isEmpty ? text : cleanedText
-        // Telegram enforces a 4096 UTF-16 code-unit limit per message.
-        let finalText = truncateToUTF16Limit(normalizedText, limit: 4096)
+        guard let finalText = Self.renderedMessageText(text) else { return nil }
 
         let body = TelegramSendMessageRequest(
             chatId: chatId,
@@ -586,7 +595,7 @@ actor TelegramBotService {
         guard let numericId = Int(chatId) else {
             throw TelegramError.apiError("Invalid Telegram chat id: \(chatId)")
         }
-        let request = try makeSendMessageRequest(chatId: numericId, text: text, keyboard: nil)
+        guard let request = try makeSendMessageRequest(chatId: numericId, text: text, keyboard: nil) else { return }
         if let intercept = Self.noticeRequestInterceptForTesting {
             intercept(request)
             return
@@ -643,7 +652,10 @@ actor TelegramBotService {
         guard let numericId = Int(chatId) else { return .refused(retryAfterSeconds: nil, reason: "invalid chat id") }
         let request: URLRequest
         do {
-            request = try makeSendMessageRequest(chatId: numericId, text: text, keyboard: nil)
+            guard let rendered = try makeSendMessageRequest(chatId: numericId, text: text, keyboard: nil) else {
+                return .refused(retryAfterSeconds: nil, reason: "silent reply")
+            }
+            request = rendered
         } catch {
             return .refused(retryAfterSeconds: nil, reason: "not configured")
         }
@@ -751,8 +763,7 @@ actor TelegramBotService {
     /// message's inline keyboard is removed — how a menu is frozen after a
     /// tap so its buttons can't fire twice.
     func editMessageText(chatId: Int, messageId: Int, text: String) async throws {
-        let cleaned = normalizeTelegramText(text)
-        let finalText = truncateToUTF16Limit(cleaned.isEmpty ? text : cleaned, limit: 4096)
+        guard let finalText = Self.renderedMessageText(text) else { return }
         try await postJSON(method: "editMessageText", body: TelegramEditMessageTextRequest(
             chatId: chatId, messageId: messageId, text: finalText))
     }
@@ -793,7 +804,7 @@ actor TelegramBotService {
     /// A message whose link Telegram must not fetch (the authorize link):
     /// `link_preview_options.is_disabled`.
     func sendMessageNoPreview(chatId: Int, text: String) async throws {
-        let body = NoPreviewMessage(chatId: chatId, text: truncateToUTF16Limit(text, limit: 4096))
+        let body = NoPreviewMessage(chatId: chatId, text: Self.truncateToUTF16Limit(text, limit: 4096))
         try await postJSON(method: "sendMessage", body: body)
     }
 
@@ -808,7 +819,7 @@ actor TelegramBotService {
         request.httpMethod = "POST"
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(NoPreviewMessage(chatId: chatId, text: truncateToUTF16Limit(text, limit: 4096)))
+        request.httpBody = try JSONEncoder().encode(NoPreviewMessage(chatId: chatId, text: Self.truncateToUTF16Limit(text, limit: 4096)))
         let (data, response) = try await transportData(for: request)
         try checkSendMessageResponse(data: data, response: response)
     }
@@ -1001,13 +1012,10 @@ actor TelegramBotService {
         body.append("\r\n".data(using: .utf8)!)
         
         // Add caption if provided
-        if let caption = caption {
-            let safeCaption = normalizeTelegramText(caption)
-            if !safeCaption.isEmpty {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"caption\"\r\n\r\n".data(using: .utf8)!)
-                body.append("\(safeCaption)\r\n".data(using: .utf8)!)
-            }
+        if let safeCaption = caption.flatMap(Self.renderedCaption) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"caption\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(safeCaption)\r\n".data(using: .utf8)!)
         }
         
         // End boundary
@@ -1061,13 +1069,10 @@ actor TelegramBotService {
         body.append("\r\n".data(using: .utf8)!)
         
         // Add caption if provided
-        if let caption = caption {
-            let safeCaption = normalizeTelegramText(caption)
-            if !safeCaption.isEmpty {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"caption\"\r\n\r\n".data(using: .utf8)!)
-                body.append("\(safeCaption)\r\n".data(using: .utf8)!)
-            }
+        if let safeCaption = caption.flatMap(Self.renderedCaption) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"caption\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(safeCaption)\r\n".data(using: .utf8)!)
         }
         
         // End boundary

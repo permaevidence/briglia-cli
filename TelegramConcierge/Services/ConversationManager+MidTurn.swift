@@ -989,7 +989,8 @@ extension ConversationManager {
             
             var didMutateHistory = false
 
-            let answeringUser = userMessage.kind == .userText || joinedUserRun == runId
+            let answeringUser = userMessage.kind == .userText ||
+                (joinedUser?.run == runId && joinedUser?.answered == false)
             let visible = BackgroundReply.visibleAnswer(response.finalText, answeringUser: answeringUser)
             let finalResponse = visible.map(capAssistantMessageForHistoryAndTelegram) ?? BackgroundReply.marker
             let downloadedFilenames = ToolExecutor.getPendingDownloadedFilenames()
@@ -1089,7 +1090,7 @@ extension ConversationManager {
             // queue. Explicit sends survive an otherwise silent background
             // turn, but a peer alone cannot request a chat attachment.
             guard activeRunId == runId else { return }
-            if let replyTo = turnReplyAddress, !peerOnlyTurn {
+            if let replyTo = turnReplyAddress, !roomWakeWithoutUserHistory {
                 let stillCurrent = try await Self.deliverQueuedTurnMedia(
                     stillCurrent: { [weak self] in self?.activeRunId == runId },
                     sendPhoto: { [weak self] data, caption, mimeType in

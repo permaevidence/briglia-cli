@@ -263,10 +263,6 @@ extension ConversationManager {
                 NSLocalizedDescriptionKey: "the turn is no longer active"
             ])
         }
-        guard !BackgroundReply.isMarker(text) else { throw BackgroundReply.Refusal.marker }
-        guard !peerOnlyTurn else { throw BackgroundReply.Refusal.peer }
-        messages.append(Message(role: .assistant, content: text))
-        saveConversation()
         // Experimental phone channel (routing): a turn nobody asked for (a
         // reminder, a finished job) has no channel of its own, and with a
         // phone link the latest channel can change, or lose its last
@@ -274,6 +270,14 @@ extension ConversationManager {
         // began. Without a phone link: the address chosen then, as before.
         let address = ambientTurn && phoneLink != nil ? replyAddress : address
         let target = lastMidTurnUserAddress ?? address
+        let silent = target?.kind == .telegram
+            ? TelegramBotService.renderedMessageText(text) == nil
+            : BackgroundReply.isMarker(text)
+        guard !silent else { throw BackgroundReply.Refusal.marker }
+        guard !roomWakeWithoutUserHistory else { throw BackgroundReply.Refusal.peer }
+        let question = joinedUser?.run == runId ? joinedUser?.message : nil
+        messages.append(Message(role: .assistant, content: text))
+        saveConversation()
         // (Experimental phone channel, plan §29 row 30: an answer to a
         // phone's message that a reset of the phone link released is not
         // sent to the phones that are paired now. It is in history, above.
@@ -284,11 +288,18 @@ extension ConversationManager {
             notePhoneReplyNotSent()
             return
         }
-        if let target, target.kind != .app, channels[target.kind] != nil {
+        guard let target else { return }
+        if target.kind != .app {
+            guard channels[target.kind] != nil else { return }
             // (Stage S11: as for the final reply.)
             try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: activeTurnTriggerMessage)) {
                 try await sendText(text, to: target)
             }
+        }
+        // App history is the delivery. Wire answers count only after success,
+        // and a send that suspended cannot answer a newer question.
+        if let question, activeRunId == runId, joinedUser?.run == runId, joinedUser?.message == question {
+            joinedUser?.answered = true
         }
     }
 

@@ -121,7 +121,8 @@ extension ConversationManager {
         var blockedResults: [ToolResultMessage] = []
 
         for call in calls {
-            if peerOnlyTurn && (call.function.name == "send_document_to_chat" || call.function.name == "mid_turn_message_user") {
+            if (call.function.name == "send_document_to_chat" || call.function.name == "mid_turn_message_user") &&
+                roomWakeWithoutUserHistory {
                 blockedResults.append(blockedToolResult(for: call, errorMessage: BackgroundReply.peerSendError))
             } else if allowedToolNames.contains(call.function.name) {
                 executableCalls.append(call)
