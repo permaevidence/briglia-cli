@@ -24,8 +24,19 @@ struct StorageSelftest: AsyncParsableCommand {
             .appendingPathComponent("briglia-storage-selftest-\(UUID().uuidString)")
         try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempRoot) }
-        setenv("XDG_CONFIG_HOME", tempRoot.appendingPathComponent("config").path, 1)
-        setenv("XDG_DATA_HOME", tempRoot.appendingPathComponent("data").path, 1)
+        let configHome = tempRoot.appendingPathComponent("config")
+        let dataHome = tempRoot.appendingPathComponent("data")
+        guard setenv("XDG_CONFIG_HOME", configHome.path, 1) == 0,
+              setenv("XDG_DATA_HOME", dataHome.path, 1) == 0,
+              StoragePaths.configRoot.deletingLastPathComponent().path == configHome.path,
+              StoragePaths.dataRoot.deletingLastPathComponent().path == dataHome.path else {
+            throw ValidationError("Could not isolate storage selftest XDG roots.")
+        }
+        // Drop the parent's override in this child so the writer targets the link planted in 6.29.
+        guard unsetenv("BRIGLIA_RELEASE_TRUST_FILE") == 0,
+              ReleaseTrustStore.fileURL.path == StoragePaths.dataRoot.appendingPathComponent("release_trust.json").path else {
+            throw ValidationError("Could not isolate the storage selftest trust file.")
+        }
         // A permissive umask so "new files are 0600" is the helper's doing,
         // not the environment's.
         umask(0o022)
