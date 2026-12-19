@@ -192,6 +192,7 @@ extension UpgradeIntentSelftest {
                                            role: "assistant", sessionKind: "daemon", profile: "work")
         MemberEntry.setTestMember(lease)
         defer { lease.release() }
+        guard MemberEntry.generation == work.generation else { throw ExitCode(1) }
         let m = ConversationManager()
         m.upgradeClock = { now }
         if let point = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"] {

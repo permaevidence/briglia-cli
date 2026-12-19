@@ -243,6 +243,10 @@ enum MemberEntry {
     static func setTestMember(_ lease: MemberLease?) {
         guard adaCLIVersion.hasSuffix("-dev") else { return }
         current = lease
+        // Exempt selftests skip entry. An extra's lease directory pins its generation.
+        generation = lease.flatMap {
+            $0.sidecar.profile == AssistantProfile.defaultName ? nil : $0.directory.lastPathComponent
+        }
     }
 
     static func releaseAtExit() { current?.release() }

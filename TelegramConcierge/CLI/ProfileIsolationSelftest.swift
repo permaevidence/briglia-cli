@@ -72,6 +72,8 @@ final class ProfileHarness {
         e["CFFIXED_USER_HOME"] = home.path
         e["XDG_CONFIG_HOME"] = home.path + "/.config"
         e["XDG_DATA_HOME"] = home.path + "/.local/share"
+        // Exercise the private XDG default unless a child explicitly overrides it.
+        e.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
         e["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         e[AssistantProfile.experimentalKey] = "1"
         e[LandingZone.testRootKey] = root.appendingPathComponent("landing").path
