@@ -31,13 +31,24 @@ extension ComposedHistory {
     func includingRoom(_ room: RoomPrompt?, rounds: [ToolInteraction] = []) -> Self {
         let key: String
         if let room {
-            key = room.measurementKey(renderKey)
+            // A measurement taken with the live finals (or before they
+            // were omitted) cannot price a history split or a carrier cut.
+            let rows = RoomConversation.identifyingOutcomes(messages)
+            let silent = rows.indices.filter { rows[$0].silentRoomOutcome }
+            let projection = silent.isEmpty ? nil : RoomRequestProjection.current
+            let detached = silent.compactMap { i -> String? in
+                let preceding = RoomConversation.precedingTurnMessage(at: i, in: rows)?.roomDelivery
+                return projection?.hasSource(rows[i], preceding: preceding) == true ? nil : rows[i].id.uuidString
+            }
+            let base = room.measurementKey(renderKey)
+            key = detached.isEmpty ? base : ResponsesReplayEnvelope.hash(
+                Data("detached:\(base):\(detached.joined(separator: ","))".utf8))
         } else if messages.contains(where: RoomConversation.hasRoom) || rounds.contains(where: RoomConversation.hasPeerRound) {
             // Even before the first published section, a live measurement
             // includes deliveries and reads that a solo request omits.
             // Older solo requests still replayed silent outcomes.
             let prefix = RoomConversation.identifyingOutcomes(messages).contains(where: \.silentRoomOutcome)
-                ? "solo-silent" : "solo"
+                ? "solo-silent-v2" : "solo"
             key = ResponsesReplayEnvelope.hash(Data("\(prefix):\(renderKey)".utf8))
         } else {
             return self

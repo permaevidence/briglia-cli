@@ -1029,7 +1029,7 @@ extension ConversationManager {
                 measuredTokens: response.measuredAssistantTokens
             )
             assistantMessage.responsesReplay = response.responsesReplay
-            assistantMessage.silentRoomOutcome = visible == nil && startedWithRoom
+            assistantMessage.silentRoomOutcome = visible == nil && (startedWithRoom || roomRoundDeliveryRun == runId)
             if let checkpoint = activeTurnCheckpoints[runId], checkpoint.isEnvelope {
                 assistantMessage.activeTurnCompaction = checkpoint.activeTurnCompaction
                 assistantMessage.accessedProjectIds = Array(Set(assistantMessage.accessedProjectIds + checkpoint.accessedProjects)).sorted()

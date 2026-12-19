@@ -24,7 +24,15 @@ struct RoomRequestProjection {
 
     static func currentMessage(_ message: Message) -> Message? {
         guard RoomConversation.hasRoom(message) else { return message }
+        if message.roomDelivery == nil && !message.toolInteractions.contains(where: RoomConversation.hasPeerRound) {
+            return Self(owner: nil).message(message)
+        }
         return current.message(message)
+    }
+
+    static func currentHistory(_ messages: [Message]) -> [Message] {
+        guard messages.contains(where: RoomConversation.hasRoom) else { return messages }
+        return current.history(messages)
     }
 
     static func visible(_ message: Message) -> Bool {
@@ -65,14 +73,25 @@ struct RoomRequestProjection {
     }
 
     func history(_ messages: [Message]) -> [Message] {
-        RoomConversation.identifyingOutcomes(messages).compactMap(message)
+        messages.indices.compactMap { i in
+            message(messages[i], after: RoomConversation.precedingTurnMessage(at: i, in: messages))
+        }
     }
 
-    func message(_ original: Message) -> Message? {
-        let hideBody = !admits(original) || (!includeCalls && original.silentRoomOutcome)
-        let changedRounds = original.toolInteractions.contains(where: changes)
-        guard hideBody || changedRounds else { return original }
+    func hasSource(_ message: Message, preceding: RoomDelivery?) -> Bool {
+        guard let owner else { return false }
+        return preceding?.recipient == owner || RoomConversation.received(message, by: owner)
+    }
+
+    // A standalone estimate has no preceding wake. Never let a peer's
+    // presence, a send/read or an earlier turn revive a detached final.
+    func message(_ original: Message, after previous: Message? = nil) -> Message? {
         var copy = original
+        copy.silentRoomOutcome = RoomConversation.silentOutcome(original,
+            afterCarrier: previous.map(RoomConversation.carrier) ?? false)
+        let hideBody = !admits(original) || (copy.silentRoomOutcome && !hasSource(original, preceding: previous?.roomDelivery))
+        let changedRounds = original.toolInteractions.contains(where: changes)
+        guard hideBody || changedRounds else { return copy }
         if changedRounds {
             copy.toolInteractions = original.toolInteractions.compactMap(round)
             // Removing the final call must not uncover the original compact log.
@@ -108,14 +127,50 @@ enum RoomConversation {
             || round.results.contains { $0.roomDelivery != nil }
     }
 
-    /// Older histories have no outcome bit. Bind only an immediately
-    /// adjacent silent assistant reply, before slicing the history. Never
-    /// look through an intervening human or another ambient trigger.
+    static func received(_ message: Message, by owner: AssistantRoom.ID? = nil) -> Bool {
+        message.toolInteractions.contains { round in
+            round.results.contains { result in
+                guard let delivery = result.roomDelivery else { return false }
+                return owner == nil || delivery.recipient == owner
+            }
+        }
+    }
+
+    // Canonical copies of joined user messages can sit between the wake
+    // and its outcome. Cross only those identified by this turn's typed
+    // deliveries. A separate human turn or ambient event breaks the link.
+    static func precedingTurnMessage(at i: Int, in rows: [Message]) -> Message? {
+        guard i > 0 else { return nil }
+        var index = i - 1
+        if rows[i].silentRoomOutcome, rows[index].role == .user, rows[index].kind == .userText {
+            var joined = Set<UUID>()
+            for round in rows[i].toolInteractions {
+                for result in round.results {
+                    for annotation in result.harnessAnnotations {
+                        joined.formUnion(annotation.messages.map(\.sourceMessageId))
+                    }
+                }
+            }
+            while index > 0, rows[index].role == .user, rows[index].kind == .userText,
+                  joined.contains(rows[index].id) { index -= 1 }
+        }
+        return rows[index]
+    }
+
+    /// Older histories can lack the outcome bit. Only the canonical silent
+    /// assistant reply beside a carrier or on the row with a typed receipt
+    /// qualifies. Never inspect tool output or cross an intervening turn.
+    static func silentOutcome(_ message: Message, afterCarrier: Bool) -> Bool {
+        if message.silentRoomOutcome { return true }
+        guard message.role == .assistant, message.mediaFileCount == 0 else { return false }
+        if afterCarrier && message.content.isEmpty { return true }
+        return message.content == BackgroundReply.marker && (afterCarrier || received(message))
+    }
+
     static func identifyingOutcomes(_ source: [Message]) -> [Message] {
         var result = source
-        for i in source.indices.dropFirst() where !source[i].silentRoomOutcome {
-            if source[i].role == .assistant, source[i].mediaFileCount == 0, carrier(source[i - 1]),
-               source[i].content == BackgroundReply.marker || source[i].content.isEmpty {
+        for i in source.indices where !source[i].silentRoomOutcome {
+            if silentOutcome(source[i], afterCarrier: i > 0 && carrier(source[i - 1])) {
                 result[i].silentRoomOutcome = true
             }
         }
@@ -320,10 +375,25 @@ extension RoomConversation {
 }
 
 extension ConversationManager {
+    // Removing the wake also removes the final from the request, unless
+    // another delivery is still attached to that same assistant turn.
+    func roomWakeSavings(at i: Int, in source: [Message], batch: RoomDelivery) -> Int {
+        let wake = batch.wireText(topLevel: true).count / 4
+        var next = i + 1
+        while next < source.count, source[next].role == .user, source[next].kind == .userText { next += 1 }
+        guard next < source.count, RoomConversation.precedingTurnMessage(at: next, in: source)?.id == source[i].id else {
+            return wake
+        }
+        let reply = source[next]
+        guard RoomConversation.silentOutcome(reply, afterCarrier: true),
+              !RoomConversation.received(reply, by: batch.recipient) else { return wake }
+        return wake + projectedBodyTokens(reply) + projectedFinalReasoningTokens(reply)
+    }
+
     func roomWakeSavings(_ indices: [Int], in source: [Message]) -> Int {
         indices.reduce(0) { total, i in
             guard let batch = source[i].roomDelivery else { return total }
-            return total + batch.wireText(topLevel: true).count / 4
+            return total + roomWakeSavings(at: i, in: source, batch: batch)
         }
     }
 

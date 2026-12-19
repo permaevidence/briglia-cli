@@ -42,6 +42,7 @@ extension MidturnHarness {
         try await cancelRoomSend(root.appendingPathComponent("cancel-send"))
         try await roomContention(root.appendingPathComponent("contention"))
         try await roomRollbackSection(sender)
+        try await roomOutcomeSection(root.appendingPathComponent("outcomes"), sender: sender, receiver: receiver)
     }
 
     private func cancelRoomSend(_ root: URL) async throws {
@@ -556,6 +557,14 @@ extension MidturnHarness {
               detached[0].displayTokenCount == 0 && manager._testPromptTokens(detached[0]) == 0 &&
               ActiveTurnBudget.message(detached[0]) == 0 && view.includingRoom(nil).renderKey != view.renderKey)
 
+        for rows in [pruned, detached] {
+            var split = ASFixtures.conversation(rows + [question], rounds: [], omitAmbient: true)
+            split.roomOwner = batch.recipient
+            let bytes = await ASFixtures.capture(service, split, context)
+            check("\(tag) paired history without its wake matches ordinary bytes (rows=\(rows.count))",
+                  bytes != nil && bytes == baseline)
+        }
+
         func reference(_ digit: String) throws -> PruneArchiveReference {
             try .init(id: UUID(), basename: "2026-01-02_030405Z_" + String(repeating: digit, count: 32) + ".txt")
         }
@@ -589,6 +598,34 @@ extension MidturnHarness {
         check("\(tag) a legacy shell can contribute metadata without a synthetic user message",
               body.contains("SHELL_SUMMARY") && body.contains(shell.pruneArchiveReferences[0].basename) &&
               !body.contains(RoomDelivery.fallback))
+
+        // A room call alone is ordinary live tooling for a participant.
+        // It cannot restore a detached final, even beside other deliveries.
+        var pairedWork = work
+        pairedWork.toolInteractions[0].results[1].roomDelivery = nil
+        let paired = RoomRequestProjection(owner: batch.recipient)
+        let record = pairedWork.toolInteractions[0].results[1].harnessAnnotations[0].messages[0]
+        let joined = Message(id: record.sourceMessageId, role: .user, content: record.content)
+        let sameText = user(record.content)
+        check("\(tag) only a typed joined user preserves the live wake across a human row",
+              paired.history([batch.carrier, joined, pairedWork]).last?.hasFinalReasoningPayload == true &&
+              paired.history([batch.carrier, sameText, pairedWork]).last?.hasFinalReasoningPayload == false)
+        let kept = paired.history([shell, pairedWork]).last
+        let keptGraph = try encoder.encode(kept?.toolInteractions ?? [])
+        let originalGraph = try encoder.encode(pairedWork.toolInteractions)
+        var request = ASFixtures.conversation([shell, pairedWork, question], rounds: [], omitAmbient: true)
+        request.roomOwner = batch.recipient
+        let captured = await ASFixtures.capture(service, request, context)
+        let output = String(decoding: captured ?? Data(), as: UTF8.self)
+        check("\(tag) paired detached final leaves the original mixed graph and metadata",
+              kept?.content == "" && kept?.hasFinalReasoningPayload == false &&
+              kept?.measuredTokens == nil && kept?.measuredToolTokens == nil &&
+              keptGraph == originalGraph && output.contains("VISIBLE_RESULT") &&
+              output.contains("ROOM_SENT") && output.contains("VISIBLE_JOB") && output.contains("DIRECT_ONLY") &&
+              output.contains("ACTIVE_WORK") && output.contains("PRIOR_SUMMARY") && output.contains("SHELL_SUMMARY") &&
+              output.contains(active.basename) && output.contains(older.basename) && output.contains(demoted.basename) &&
+              !output.contains("PRIVATE_REASONING") && !output.contains("PRIVATE_CIPHER") &&
+              !output.contains(BackgroundReply.marker) && !output.contains(marker + "hostile"))
     }
 
     private func silentRoomCeiling(_ manager: ConversationManager, _ batch: RoomDelivery, responses: Bool) async throws {

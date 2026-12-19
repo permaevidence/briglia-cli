@@ -1526,10 +1526,7 @@ extension ConversationManager {
             totalTokens = mandatoryEstimate?.tokens ?? estimateSystemPromptTokens(
                 calendarContext: frozenContext.calendar, emailContext: frozenContext.email, chunkSummaries: chunkSummaries,
                 room: room)
-            for message in decisionView.messages {
-                totalTokens += estimatedPromptTokens(for: message, isLMStudio: providerIsLMStudio)
-                totalTokens += toolInteractionTokens(message.toolInteractions, isLMStudio: providerIsLMStudio)
-            }
+            totalTokens += estimatedHistoryTokens(decisionView.messages, isLMStudio: providerIsLMStudio)
             print("[ConversationManager] Manual prune using estimated tokens: \(totalTokens)")
         }
 

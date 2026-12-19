@@ -773,6 +773,9 @@ extension ConversationManager {
             let addedSinceLastPrompt = estimatedTokensAddedSinceLastPrompt(currentUserMessageId: currentUserMessageId, isLMStudio: providerIsLMStudio, in: decisionView.messages)
             totalTokens = real + addedSinceLastPrompt
             print("[ConversationManager] Using real prompt_tokens: \(real) + ~\(addedSinceLastPrompt) new tokens")
+        } else if decisionView.messages.contains(where: RoomConversation.hasRoom) {
+            totalTokens = mandatoryEstimate.tokens + estimatedHistoryTokens(decisionView.messages, isLMStudio: providerIsLMStudio)
+            print("[ConversationManager] Using estimated tokens: \(totalTokens)")
         } else {
             totalTokens = mandatoryEstimate.tokens
             for message in decisionView.messages {
@@ -877,10 +880,7 @@ extension ConversationManager {
             totalTokens = real + unsentInteractionTokens
         } else {
             totalTokens = mandatoryEstimate.tokens
-            for message in decisionView.messages {
-                totalTokens += estimatedPromptTokens(for: message, isLMStudio: providerIsLMStudio)
-                totalTokens += toolInteractionTokens(message.toolInteractions, isLMStudio: providerIsLMStudio)
-            }
+            totalTokens += estimatedHistoryTokens(decisionView.messages, isLMStudio: providerIsLMStudio)
             totalTokens += currentTurnInteractions.reduce(0) { $0 + currentTurnInteractionTokens($1, isLMStudio: providerIsLMStudio) }
         }
         var prunableToolTokens = 0

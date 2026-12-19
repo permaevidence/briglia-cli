@@ -334,12 +334,29 @@ extension ConversationManager {
 
     func estimatedPromptTokens(for message: Message, isLMStudio: Bool? = nil) -> Int {
         guard let message = RoomRequestProjection.currentMessage(message) else { return 0 }
-        var tokens = RoomConversation.skipsBody(message) ? 0 : max(message.roomPromptText.count / 4 + 1, 1)
+        return projectedPromptTokens(message, isLMStudio: isLMStudio)
+    }
+
+    // Project before iterating so a live wake and its reply stay together.
+    // Re-projecting each reply alone would treat it as detached.
+    func estimatedHistoryTokens(_ history: [Message], isLMStudio: Bool) -> Int {
+        RoomRequestProjection.currentHistory(history).reduce(0) { total, message in
+            total + projectedPromptTokens(message, isLMStudio: isLMStudio)
+                + projectedToolTokens(message.toolInteractions, isLMStudio: isLMStudio)
+        }
+    }
+
+    func projectedBodyTokens(_ message: Message) -> Int {
+        RoomConversation.skipsBody(message) ? 0 : message.roomPromptText.count / 4 + 1
+    }
+
+    private func projectedPromptTokens(_ message: Message, isLMStudio: Bool?) -> Int {
+        var tokens = projectedBodyTokens(message)
         tokens += message.activeTurnCompaction.map { ActiveTurnBudget.text($0.promptText) } ?? 0
         tokens += prunedContextSummaryTokens(for: message) + message.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         // Replayed final-response reasoning costs prompt tokens; keep the
         // estimate symmetric with the prune savings that subtract it.
-        tokens += estimatedFinalReasoningTokens(message)
+        tokens += projectedFinalReasoningTokens(message)
         if message.hasUnprunedMedia || message.mediaFileCount > 0 {
             tokens += estimatedMediaTokensForMessage(message, inline: !message.mediaPruned, isLMStudio: isLMStudio)
         }
@@ -409,10 +426,13 @@ extension ConversationManager {
     /// cost when available, falling back to the older measured delta and then
     /// to character-based estimation.
     func toolInteractionTokens(_ interactions: [ToolInteraction], isLMStudio: Bool? = nil) -> Int {
-        let providerIsLMStudio = isLMStudio ?? currentProviderIsLMStudio()
-        var tokens = 0
         let visible = interactions.contains(where: RoomConversation.hasPeerRound)
             ? interactions.compactMap(RoomRequestProjection.current.round) : interactions
+        return projectedToolTokens(visible, isLMStudio: isLMStudio ?? currentProviderIsLMStudio())
+    }
+
+    private func projectedToolTokens(_ visible: [ToolInteraction], isLMStudio: Bool) -> Int {
+        var tokens = 0
         for interaction in visible {
             if let measured = interaction.measuredReplayTokenCost, measured > 0 {
                 tokens += measured
@@ -420,7 +440,7 @@ extension ConversationManager {
                 tokens += measured
             } else {
                 tokens += estimatedStoredToolInteractionTokens(interaction)
-                tokens += estimatedPersistedAttachmentTokens(interaction, isLMStudio: providerIsLMStudio)
+                tokens += estimatedPersistedAttachmentTokens(interaction, isLMStudio: isLMStudio)
             }
         }
         return tokens
@@ -439,8 +459,13 @@ extension ConversationManager {
     /// Estimated replay cost of a message's final-response reasoning
     /// (character-based; reasoning has no measured delta of its own).
     func estimatedFinalReasoningTokens(_ message: Message) -> Int {
+        guard message.hasFinalReasoningPayload,
+              let visible = RoomRequestProjection.currentMessage(message) else { return 0 }
+        return projectedFinalReasoningTokens(visible)
+    }
+
+    func projectedFinalReasoningTokens(_ message: Message) -> Int {
         guard message.hasFinalReasoningPayload else { return 0 }
-        if message.silentRoomOutcome, RoomTool.current == nil { return 0 }
         var chars = 0
         if let reasoning = message.finalReasoning { chars += jsonValueCharacterCount(reasoning) }
         if let details = message.finalReasoningDetails { chars += jsonValueCharacterCount(details) }
@@ -494,7 +519,9 @@ extension ConversationManager {
     func lastAssistantIndexWithTools(in msgs: [Message], mandatoryTokens: Int = 1024) -> Int? {
         guard let index = msgs.indices.last(where: { msgs[$0].role == .assistant && (!msgs[$0].toolInteractions.isEmpty || msgs[$0].activeTurnCompaction != nil) }) else { return nil }
         let budget = ActiveTurnBudget(maximum: configuredMaxContextTokens())
-        let mandatory = msgs.filter(RoomRequestProjection.visible).reduce(0) { $0 + ActiveTurnBudget.text($1.roomPromptText) + 64 } + mandatoryTokens
+        let mandatory = RoomRequestProjection.currentHistory(msgs).reduce(mandatoryTokens) {
+            RoomConversation.skipsBody($1) ? $0 : $0 + ActiveTurnBudget.text($1.roomPromptText) + 64
+        }
         let payload = ActiveTurnBudget.message(msgs[index]) - ActiveTurnBudget.text(msgs[index].content)
         if payload >= budget.inputCeiling { return nil }
         // If the fixed input alone cannot fit, dropping a small recent turn
@@ -555,10 +582,12 @@ extension ConversationManager {
             guard !awaitingRoomReply(sourceMessages[i]) else { continue }
             if i < sourceMessages.count - 1, let batch = sourceMessages[i].roomDelivery,
                batch.recipient == roomOwner {
-                totalTokens -= batch.wireText(topLevel: true).count / 4
+                totalTokens -= roomWakeSavings(at: i, in: sourceMessages, batch: batch)
                 continue
             }
 
+            // A preceding wake selected above already accounts for its
+            // final. Only a receipt on this row can still be pruned here.
             guard let visible = projection.message(sourceMessages[i]) else { continue }
             // A silent reply has no ordinary final text. Its existing
             // active summary stays intact alongside any new metadata.
@@ -566,7 +595,8 @@ extension ConversationManager {
             if visible.role == .assistant
                 && (!visible.toolInteractions.isEmpty || visible.hasFinalReasoningPayload || active != nil) {
                 let savedTokens = toolTokensForMessage(visible, isLMStudio: providerIsLMStudio)
-                    + estimatedFinalReasoningTokens(visible)
+                    + projectedFinalReasoningTokens(visible)
+                    + (visible.silentRoomOutcome ? projectedBodyTokens(visible) : 0)
                     + (active.map { ActiveTurnBudget.text($0.promptText) } ?? 0)
                 if savedTokens > 0 || !sourceMessages[i].toolInteractions.contains(where: RoomConversation.hasPeerRound) {
                     actions.append(.toolInteractions(index: i, savedTokens: savedTokens))

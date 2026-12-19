@@ -116,10 +116,7 @@ extension ConversationManager {
             totalTokens = real + estimatedTokensAddedSinceLastPrompt(currentUserMessageId: inputs.currentUserMessageId, isLMStudio: providerIsLMStudio, in: decisionView.messages)
         } else {
             totalTokens = mandatoryEstimate.tokens
-            for message in decisionView.messages {
-                totalTokens += estimatedPromptTokens(for: message, isLMStudio: providerIsLMStudio)
-                totalTokens += toolInteractionTokens(message.toolInteractions, isLMStudio: providerIsLMStudio)
-            }
+            totalTokens += estimatedHistoryTokens(decisionView.messages, isLMStudio: providerIsLMStudio)
         }
         return (totalTokens, bgPruneHasPrunable(messages, providerIsLMStudio: providerIsLMStudio))
     }
@@ -139,10 +136,7 @@ extension ConversationManager {
             totalTokens = real + (rounds.last.map { currentTurnInteractionTokens($0, isLMStudio: providerIsLMStudio) } ?? 0)
         } else {
             totalTokens = mandatoryEstimate.tokens
-            for message in decisionView.messages {
-                totalTokens += estimatedPromptTokens(for: message, isLMStudio: providerIsLMStudio)
-                totalTokens += toolInteractionTokens(message.toolInteractions, isLMStudio: providerIsLMStudio)
-            }
+            totalTokens += estimatedHistoryTokens(decisionView.messages, isLMStudio: providerIsLMStudio)
             totalTokens += rounds.reduce(0) { $0 + currentTurnInteractionTokens($1, isLMStudio: providerIsLMStudio) }
         }
         return (totalTokens, bgPruneHasPrunable(history, providerIsLMStudio: providerIsLMStudio))

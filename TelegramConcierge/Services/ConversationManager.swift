@@ -380,6 +380,9 @@ class ConversationManager: ObservableObject {
     /// A projection owned by one main turn. Its durable copy lives in the
     /// participant inbox, independent of user and email queue recovery.
     var roomInFlight: (run: UUID, batch: RoomDelivery)?
+    // A round delivery can settle and leave the checkpoint before the
+    // final answer. Keep its run identity until that turn tears down.
+    var roomRoundDeliveryRun: UUID?
     let roomSendGate = RoomSendGate()
     var roomStopsInProgress = 0
 

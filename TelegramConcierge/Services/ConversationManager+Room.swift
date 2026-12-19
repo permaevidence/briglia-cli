@@ -80,6 +80,7 @@ extension ConversationManager {
                 results[results.count - 1].roomDelivery = RoomDelivery(recipient: room.owner, rows: missing)
             }
             roomInFlight = (run, batch)
+            roomRoundDeliveryRun = run
         } catch { reportRoomFailure(error) }
     }
 
@@ -102,6 +103,7 @@ extension ConversationManager {
     }
 
     func endRoomTurn(run: UUID) {
+        if roomRoundDeliveryRun == run { roomRoundDeliveryRun = nil }
         guard let (owner, batch) = roomInFlight, owner == run else { return }
         roomInFlight = nil
         // A failed request or a spend pause ends like other ambient work:
