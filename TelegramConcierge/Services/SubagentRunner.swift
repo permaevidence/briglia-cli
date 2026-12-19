@@ -250,7 +250,9 @@ actor SubagentRunner {
         // to the user — anything user-relevant belongs in their final result.
         // The parent's own `Agent` never reaches a child; only the restricted
         // delegation tool does, and only through the branch above.
-        var filtered = inventory.filter { $0.function.name != "Agent" && $0.function.name != "mid_turn_message_user" }
+        var filtered = inventory.filter {
+            $0.function.name != "Agent" && $0.function.name != "mid_turn_message_user" && $0.function.name != "room"
+        }
         if let whitelist = subagentType.allowedToolNames {
             // GPT_APPLY_PATCH_PLAN §3.3: in a `.gpt` child a whitelist naming
             // edit_file, write_file or apply_patch grants the GPT apply_patch.

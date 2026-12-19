@@ -347,7 +347,8 @@ extension OpenRouterService {
         // message replaced on the next request froze OpenAI's prompt cache;
         // user everywhere else (BRIGLIA_0253_PLAN v3 §3.3). It stays after the
         // Anthropic cache breakpoint placed above.
-        let ambientText = await AmbientStatus.wireText(omit: conversation.omitAmbientStatus)
+        let ambientText = await AmbientStatus.wireText(omit: conversation.omitAmbientStatus,
+            includeRoom: context.lane == .main && conversation.tools?.contains { $0.function.name == "room" } == true)
         if let ambientText {
             apiMessages.append(OpenRouterAPIMessage(
                 role: AmbientStatus.role(for: context),

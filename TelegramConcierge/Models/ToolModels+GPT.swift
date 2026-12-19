@@ -107,7 +107,8 @@ extension AvailableTools {
 
     /// `all(includeWebSearch:hasDeferredMCPs:)` for a run's editing configuration.
     static func all(includeWebSearch: Bool, hasDeferredMCPs: Bool = false, editing: EditingConfig) -> [ToolDefinition] {
-        applyEditing(all(includeWebSearch: includeWebSearch, hasDeferredMCPs: hasDeferredMCPs), editing)
+        let tools = applyEditing(all(includeWebSearch: includeWebSearch, hasDeferredMCPs: hasDeferredMCPs), editing)
+        return includingRoom(tools, eligible: RoomTool.current != nil)
     }
 
     /// Names that grant the GPT `apply_patch` in a `.gpt` child's whitelist (§3.3).

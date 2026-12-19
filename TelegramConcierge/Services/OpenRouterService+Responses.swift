@@ -229,7 +229,8 @@ extension OpenRouterService {
         // Ambient status, last item, never persisted. Role per route
         // (AmbientStatus.role: system on OpenAI-family routes, where a
         // replaced trailing user item froze the prompt cache; user elsewhere).
-        let ambient = await AmbientStatus.wireText(omit: conversation.omitAmbientStatus)
+        let ambient = await AmbientStatus.wireText(omit: conversation.omitAmbientStatus,
+            includeRoom: context.lane == .main && conversation.tools?.contains { $0.function.name == "room" } == true)
         if let ambient {
             input.append(ResponsesAdapter.message(role: AmbientStatus.role(for: context), text: ambient))
         }

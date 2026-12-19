@@ -466,6 +466,26 @@ actor ToolExecutor {
 
     private func executeMarked(_ call: ToolCall) async throws -> ToolResultMessage {
         try Task.checkCancellation()
+        if call.function.name == "room" {
+            guard depth == 0, outputMode == .mainAgent, let batch = RoomTool.batch,
+                  let room = RoomTool.current else {
+                return ToolResultMessage(toolCallId: call.id, content: RoomTool.unavailable)
+            }
+            guard let request = try? RoomTool.Request(call.function.arguments) else {
+                return ToolResultMessage(toolCallId: call.id, content: RoomTool.invalid)
+            }
+            // Room arguments can contain private text and search strings.
+            // Keep them out of telemetry and never interpret them as paths.
+            let event = ToolCall(id: call.id, type: call.type, function: .init(name: "room", arguments: "{}"))
+            return try await withTelemetry(event) {
+                let tool = RoomTool(room: room, text: .init(redactor: .init()))
+                let content = try tool.run(request, callID: call.id, batch: batch)
+                if !content.hasPrefix(#"{"error":"#), let ctx = MultiAssistant.context() {
+                    BoardWriter.shared.noteActivity(ctx, touched: [])
+                }
+                return ToolResultMessage(toolCallId: call.id, content: content)
+            }
+        }
         // Multi-assistant stage 3 (claims, tripwire, board, heads-ups): nil
         // with one assistant, so the path below is today's, byte for byte.
         var multi: MultiAssistantHooks.Pending?

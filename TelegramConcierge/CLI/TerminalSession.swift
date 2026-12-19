@@ -625,17 +625,19 @@ final class TerminalSession {
             // can't drift apart.
             // Delivery-aware: the lines are printed BEFORE any follow-up
             // notice of this command is released (/stop visibility §4.2).
-            await manager.handleTerminalCommand(line) { responses in
-                if let responses {
-                    if responses.isEmpty {
-                        print("  done")
-                    } else {
-                        for response in responses {
-                            print("  " + response.replacingOccurrences(of: "\n", with: "\n  "))
+            await RoomView.$terminal.withValue(true) {
+                await manager.handleTerminalCommand(line) { responses in
+                    if let responses {
+                        if responses.isEmpty {
+                            print("  done")
+                        } else {
+                            for response in responses {
+                                print("  " + response.replacingOccurrences(of: "\n", with: "\n  "))
+                            }
                         }
+                    } else {
+                        print("  unknown command \(line) — try /help")
                     }
-                } else {
-                    print("  unknown command \(line) — try /help")
                 }
             }
             prompt()

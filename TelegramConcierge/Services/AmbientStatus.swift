@@ -71,7 +71,7 @@ enum AmbientStatus {
     /// `markShown`: the text goes on the wire, so board notices it carries
     /// count as delivered (consumed at the end of the turn); the context
     /// snapshot (display only) leaves them pending.
-    static func currentText(omit: Bool, markShown: Bool = false) async -> String? {
+    static func currentText(omit: Bool, markShown: Bool = false, includeRoom: Bool = true) async -> String? {
         guard !omit else { return nil }
         let rows: (bash: [BashRow], subagents: [SubagentRow])
         if let override = rowsOverrideForTesting {
@@ -79,15 +79,17 @@ enum AmbientStatus {
         } else {
             rows = (await BackgroundProcessRegistry.shared.ambientRows(), await SubagentBackgroundRegistry.shared.ambientRows())
         }
-        return render(bash: rows.bash, subagents: rows.subagents, board: boardLinesOverrideForTesting?() ?? AssistantBoard.ambientLines(markShown: markShown))
+        var lines = boardLinesOverrideForTesting?() ?? AssistantBoard.ambientLines(markShown: markShown) ?? []
+        if includeRoom, let count = RoomTool.status(RoomTool.current) { lines.append(count) }
+        return render(bash: rows.bash, subagents: rows.subagents, board: lines)
     }
 
     /// Selftests: replaces the board section.
     nonisolated(unsafe) static var boardLinesOverrideForTesting: (() -> [String]?)?
 
     /// Wire text (marker-neutralized) for a request, or nil.
-    static func wireText(omit: Bool) async -> String? {
-        guard let text = await currentText(omit: omit, markShown: true) else { return nil }
+    static func wireText(omit: Bool, includeRoom: Bool = true) async -> String? {
+        guard let text = await currentText(omit: omit, markShown: true, includeRoom: includeRoom) else { return nil }
         return MarkerNeutralizer.escape(text)
     }
 

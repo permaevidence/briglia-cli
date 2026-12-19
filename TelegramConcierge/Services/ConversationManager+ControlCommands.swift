@@ -353,6 +353,13 @@ extension ConversationManager {
         case "/board", "/bacheca":
             await handleBoardCommand()
             return true
+        case "/room":
+            guard roomViewAvailable(telegramUpdateId) else { return false }
+            let destination = telegramUpdateId == nil ? nil : telegramAddress
+            let argument = text.split(maxSplits: 1, whereSeparator: \.isWhitespace).dropFirst().first
+            let page = await RoomView.page(argument.map(String.init) ?? "")
+            try? await sendText(page, to: destination)
+            return true
         // Experimental phone channel (stage S6): with the switch off these
         // words are not commands, as before.
         case "/phones" where PhoneExperiment.isEnabled(), "/telefoni" where PhoneExperiment.isEnabled():
@@ -374,6 +381,7 @@ extension ConversationManager {
             var list = ChatCommandRegistry.commandsListText()
             // Several assistants (§28): listed only while they are available.
             if CoordinationMode.active { list += "\n\n" + ChatCommandRegistry.assistantsCommandLines(isDefault: AssistantProfile.isDefault) }
+            if roomViewAvailable(telegramUpdateId), RoomTool.current != nil { list += "\n/room — Read recent messages between assistants" }
             // Experimental phone channel: listed only with the switch on.
             if PhoneExperiment.isEnabled() { list += "\n\n" + Self.phoneCommandLines }
             try? await sendText(list)
@@ -463,6 +471,16 @@ extension ConversationManager {
         default:
             return false
         }
+    }
+
+    private func roomViewAvailable(_ telegramUpdateId: Int?) -> Bool {
+        if let capture = Self.commandCapture {
+            return RoomView.terminal && capture.isOpen && telegramUpdateId == nil &&
+                capture.validity == nil && capture.followUpAddress == nil
+        }
+        // Paired updates always have an ID. The optional Telegram reply
+        // scope exists only when phone linking is also enabled.
+        return telegramUpdateId != nil && telegramAddress != nil
     }
 
     /// `/setname` — set or change the stored user name (the post-wipe
