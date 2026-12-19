@@ -553,6 +553,15 @@ extension ConversationManager {
             return ["ABORTED: \(why) — nothing was deleted; try again in a moment"]
         }
 
+        let wipeOwner: AssistantRoom.ID?
+        do {
+            try MindRoomReplacement.requireReady()
+            wipeOwner = try MindRoomMemory.local()?.owner
+            _ = try AssistantRoom.Disk.exists(StoragePaths.dataRoot.appendingPathComponent("archive"), directory: true)
+        } catch {
+            return ["ABORTED: cannot verify room storage or registration — nothing was deleted. Check storage and restart Briglia."]
+        }
+
         if let why = await quiesceSubscriptionLogin(timeoutSeconds: 10) {
             return ["ABORTED: \(why) — nothing was deleted"]
         }
@@ -703,6 +712,20 @@ extension ConversationManager {
         telegramBacklogEpoch &+= 1
         await telegramService.forgetBacklog()
         if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }
+
+        // The wipe has committed. Invalidate the very actor that issued
+        // pre-wipe sessions, including any suspended model completion.
+        let history = roomHistory ?? RoomHistory(archive: archiveService)
+        roomHistory = history
+        do { try await history.wipe() }
+        catch { failures.append("private room archive could not be erased — retry /deleteuserdata") }
+        do {
+            let room = try MindRoomMemory.local()
+            guard room?.owner == wipeOwner else { throw MindRoomMemory.Problem.wrongOwner }
+            if let room, try AssistantRoom.Disk.exists(room.disk.root, directory: true) { try room.wipe() }
+        } catch {
+            failures.append("room cleanup incomplete — shared text, private history or waiting messages may remain. Retry /deleteuserdata")
+        }
 
         // Past the last abort point: only now discard the cancelled
         // subagents' queued results — an abort above must leave them
@@ -1408,24 +1431,49 @@ extension ConversationManager {
             return .failedBeforeApply("could not discard the free-search session file: \(error)", affinityAdvanced: true)
         }
 
+        // Stage rejects without invalidating a single session. From this
+        // point through the final apply or rollback, no old writer may
+        // publish into the replacement archive.
+        let history = roomHistory
+        await history?.suspendForReplacement()
         await discardPreImportBackgroundOutputs()
+        var holdsRoomUndo = false
         do {
             try discardTurnRecoveryForReplacement()
             // Private runtimes (security plan v24 §7.8.1 step 10): an import
             // invalidates any AgentMail/Node/Python commit in flight.
             RuntimeSelectionStore.bumpGeneration()
-            try await MindExportService.shared.applyStagedMind(staged)
+            holdsRoomUndo = try await MindExportService.shared.applyStagedMind(staged, holdRoomUndo: true)
             // Stage B (mid-turn early wake §3.12.3): every crash record and
             // /stop entry of the replaced conversation is discarded, and the
             // imported snapshots join the legacy list (no live record can
             // predate them).
             try resetEarlyWakeStateForReplacedHistory()
+            if holdsRoomUndo {
+                try await history?.resumeAfterReplacement()
+                try MindRoomReplacement.commit()
+            }
         } catch {
             // Files may already be partly replaced: a turn held at the choke
             // point must not run on them, and an archive job of the old
             // history must not commit (round-13 answer 3).
             archiveGeneration &+= 1
+            await MindExportService.shared.discardStagedMind(staged)
+            do {
+                if holdsRoomUndo {
+                    await history?.suspendForReplacement()
+                    try MindRoomReplacement.recover()
+                }
+                try MindRoomReplacement.requireReady()
+                try await history?.resumeAfterReplacement()
+            } catch {
+                return .failedApply(MindRoomMemory.Problem.rollback.localizedDescription)
+            }
             return .failedApply(error.localizedDescription)
+        }
+        if !holdsRoomUndo {
+            do { try await history?.resumeAfterReplacement() }
+            catch { return .failedApply("The restored room archive could not be opened. Check storage and restart Briglia.") }
         }
         await reloadAfterMindRestore()
         // Experimental phone channel (stage S7): messages of phones that
@@ -1605,11 +1653,10 @@ extension ConversationManager {
     func beginMindRestore() -> Bool {
         // (Phone polish §1.3: never while `enterFullMode` runs.)
         guard !admissionPaused, !isRestoringMind, runMode != .starting,
-              !isTurnActive,
+              !isTurnActive, roomInFlight == nil,
               maintenanceActivities.isEmpty,
               archiveRecoveryTask == nil else { return false }
         isRestoringMind = true
-        roomHistory = nil
         UpgradeWork.shared.changed()
         upgradeExecution?.cancel()
         upgradeDelivery?.cancel()

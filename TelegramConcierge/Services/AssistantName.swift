@@ -84,14 +84,17 @@ enum AssistantName {
         }
         defer { identity?.release() }
         guard AssistantRegistry.exists(paths) else {
+            guard profile == AssistantProfile.defaultName else { throw Refusal("This assistant is no longer registered.") }
             try save(name)
             return name
         }
         let leases: (AssistantRegistry.Record) -> URL? = leaseDirectory ?? { record in
             MemberLeases.directory(profile: record.name, generation: record.generation)
         }
+        var generation: String?
         try AssistantRegistry.withLock(paths) { doc in
             guard var d = doc else {
+                guard profile == AssistantProfile.defaultName else { throw Refusal("This assistant is no longer registered.") }
                 try save(name)       // registry vanished: today's storage
                 return
             }
@@ -102,6 +105,8 @@ enum AssistantName {
                 try save(name)
                 return
             }
+            guard d.records[i].state == "active" else { throw Refusal("This assistant's registration is changing. Try again shortly.") }
+            generation = d.records[i].generation
             if mode == .offline, let dir = leases(d.records[i]),
                !MemberLeases.users(dir, assistantsOnly: true, except: ownLease).isEmpty {
                 throw Refusal(runningMessage)
@@ -116,17 +121,16 @@ enum AssistantName {
             d.records[i].displayName = name
             doc = d
         }
+        guard let generation else { return name }
         try AssistantRegistry.withLock(paths) { doc in
-            // Still ours (not renamed by someone else meanwhile).
-            guard let d = doc, let r = d.record(profile), r.displayName == name else {
-                if doc == nil || doc?.record(profile) == nil { try save(name) }
-                return
+            // A reused name does not authorize the previous generation's
+            // second write. Existing room rows retain their name snapshots.
+            guard let r = doc?.record(profile), r.generation == generation, r.state == "active" else {
+                throw Refusal("This assistant's registration changed. Check its current name.")
             }
+            guard r.displayName == name else { return }
             try save(name)
-        }
-        // profile.json follows the CURRENT record (a newer rename wins).
-        if profile != AssistantProfile.defaultName, let current = (try? AssistantRegistry.read(paths))??.record(profile)?.displayName {
-            updateMetadata(profile: profile, name: current)
+            if profile != AssistantProfile.defaultName { updateMetadata(profile: profile, name: r.displayName) }
         }
         return name
     }

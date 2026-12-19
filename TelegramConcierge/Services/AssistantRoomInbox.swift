@@ -30,6 +30,17 @@ extension AssistantRoom {
         try Disk.write(state, inboxURL)
     }
 
+    /// An interrupted delivery can already be acknowledged in shared mail.
+    /// Its private retry must still merge cleanly after memory replacement.
+    func checkInboxForRestore(_ rows: [Message]) throws {
+        guard let pending = try inbox().pending else { return }
+        for item in pending.rows {
+            if let other = rows.first(where: { $0.seq == item.seq || $0.id == item.id }), other != item {
+                throw Failure.invalidRequest
+            }
+        }
+    }
+
     /// The only callback under the store lock is a synchronous private file
     /// write. Repeating the write renews an interrupted durability barrier.
     /// Both history merge and unlink are idempotent, including a partial ack.

@@ -60,7 +60,8 @@ extension AssistantRoom {
                 if errno == ENOENT { return false }
                 throw Failure.damaged
             }
-            guard (st.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG) else { throw Failure.damaged }
+            guard (st.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG),
+                  directory || st.st_nlink == 1 else { throw Failure.damaged }
             return true
         }
 
@@ -109,15 +110,7 @@ extension AssistantRoom {
 
         func store(_ head: Head) throws { try Self.write(head, headFile) }
 
-        func locked<T>(waitSeconds: Double = 10, _ body: (inout Head, [Member]) throws -> T) throws -> T {
-            guard try Self.exists(registry.root, directory: true) else { throw Failure.unavailable }
-            try Self.ensure(root)
-            let url = root.appendingPathComponent("room.lock")
-            _ = try Self.exists(url)
-            guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: waitSeconds) else { throw Failure.busy }
-            defer { lock.release() }
-
-            try Self.cleanTemps(root)
+        func readHead() throws -> Head {
             var head: Head
             if try Self.exists(headFile) {
                 head = try Self.load(Head.self, headFile)
@@ -130,6 +123,19 @@ extension AssistantRoom {
                   head.reset.isSubset(of: head.known),
                   head.counters.values.allSatisfy({ $0.seen >= 0 && $0.seen <= $0.total && $0.total <= head.last })
             else { throw Failure.damaged }
+            return head
+        }
+
+        func locked<T>(waitSeconds: Double = 10, _ body: (inout Head, [Member]) throws -> T) throws -> T {
+            guard try Self.exists(registry.root, directory: true) else { throw Failure.unavailable }
+            try Self.ensure(root)
+            let url = root.appendingPathComponent("room.lock")
+            _ = try Self.exists(url)
+            guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: waitSeconds) else { throw Failure.busy }
+            defer { lock.release() }
+
+            try Self.cleanTemps(root)
+            var head = try readHead()
             if head.change != nil {
                 try PrivateStorage.fsyncDirectory(root.path)
                 try Self.cleanTemps(log)

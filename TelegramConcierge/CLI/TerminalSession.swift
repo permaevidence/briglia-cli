@@ -158,6 +158,16 @@ final class TerminalSession {
             HostExitRecord.write(.startFailed, detail: "storage roots")
             throw ExitCode(1)
         }
+        // The instance lease excludes an offline export. Recover before
+        // even constructing the lazy manager and its conversation cache.
+        do {
+            try MindRoomReplacement.recover()
+        } catch {
+            print("✖ Cannot finish room memory recovery. Check storage and restart Briglia.")
+            HostExitRecord.write(.startFailed, detail: "room memory recovery")
+            throw ExitCode(1)
+        }
+        MindRoomMemory.recoverRoomIfPresent()
         // Private-by-default storage: every start strips group/other bits
         // from everything under the roots (projects/ and toolchain/
         // excluded), so files created by older versions or by hand end up

@@ -24,7 +24,7 @@ extension ConversationManager {
     /// `/upgrade` that opened the barrier (its handler is not a turn, and its
     /// own poll tick is the handler itself).
     func upgradeBusyReason(initiating: Bool, free: Bool = false) async -> String? {
-        if activeRunId != nil || activeProcessingTask != nil || isTurnActive { return "a reply in progress" }
+        if activeRunId != nil || activeProcessingTask != nil || isTurnActive || roomInFlight != nil { return "a reply in progress" }
         if await BackgroundProcessRegistry.shared.runningBackgroundJobCount() > 0 { return "a background command" }
         if !(await SubagentBackgroundRegistry.shared.activeRunIds()).isEmpty { return "a background agent" }
         if !watcherChecksInFlight.isEmpty || !triageRunsInFlight.isEmpty { return "a watcher check" }

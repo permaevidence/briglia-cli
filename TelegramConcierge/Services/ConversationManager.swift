@@ -26,8 +26,8 @@ class ConversationManager: ObservableObject {
     let openRouterService = OpenRouterService()
     let toolExecutor = ToolExecutor()
     let archiveService = ConversationArchiveService()
-    // Created on the first multi-assistant request. The replacement gate
-    // drops this read cache before a wipe, restore or rollback.
+    // Keep the same actor across the replacement gate so suspended work
+    // can be invalidated before the archive changes.
     var roomHistory: RoomHistory?
     
     var pollingTask: Task<Void, Never>?

@@ -34,6 +34,7 @@ extension ProfilesCommand {
             let display = record.displayName
             if !yes {
                 print("This removes the assistant ‘\(display)’: its memory, reminders, watchers, settings and keys. Its home folder and any git worktrees are kept.")
+                print("Its room messages keep their original name. Waiting messages to it are dropped and senders are notified. Backups with its room history cannot be restored to a new assistant.")
                 print("Type its id (\(name)) to confirm: ", terminator: "")
                 fflush(stdout)
                 guard (readLine() ?? "").trimmingCharacters(in: .whitespaces) == name else {
@@ -52,7 +53,8 @@ extension ProfilesCommand {
             }
             if let exportDir {
                 do {
-                    let path = try ProfileLifecycle.exportMind(profile: name, directory: URL(fileURLWithPath: exportDir))
+                    let path = try ProfileLifecycle.exportMind(profile: name, directory: URL(fileURLWithPath: exportDir),
+                                                               generation: record.generation)
                     print("✔ Memory exported: \(path)")
                 } catch {
                     print("✖ The memory export failed (\(error)); nothing was removed. Use --no-export to remove without it.")
@@ -102,10 +104,12 @@ enum ProfileLifecycle {
 
     /// Run `briglia --profile <n> __mind-export --to <dir>` (the profile's own
     /// process writes the archive; it refuses while the assistant runs).
-    static func exportMind(profile: String, directory: URL, executable: String = AgentMailService.brigliaPath()) throws -> String {
+    static func exportMind(profile: String, directory: URL, generation: String? = nil,
+                           executable: String = AgentMailService.brigliaPath()) throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = ["--profile", profile, "__mind-export", "--to", directory.path]
+        if let generation { p.arguments?.append(contentsOf: ["--generation", generation]) }
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: AssistantProfile.environmentKey)
         p.environment = env
@@ -204,10 +208,12 @@ enum ProfileLifecycle {
             try restore("‘\(name)’ is in use by \(role == "assistant" ? "a running assistant" : role)\(pid); stop it first (`briglia profiles stop \(name)`)")
         }
         let doc = try AssistantRegistry.read(paths)
-        if let record = doc?.record(name) {
-            for (_, active) in record.activeTx where ProfileFileLock.probe(paths.txLease(active.txId)) != .dead {
-                try restore("a settings change of ‘\(name)’ is still finishing; try again in a moment")
-            }
+        guard let record = doc?.record(name), record.generation == confirmedGeneration,
+              record.state == "removing", record.removingOp == op else {
+            throw LifecycleError("Assistant registration changed before deletion. Check the assistants list.")
+        }
+        for (_, active) in record.activeTx where ProfileFileLock.probe(paths.txLease(active.txId)) != .dead {
+            try restore("a settings change of ‘\(name)’ is still finishing; try again in a moment")
         }
         // 4. Disable autostart, delete its private state.
         hooks.disableUnit(name)
@@ -221,10 +227,18 @@ enum ProfileLifecycle {
         // 5. Drop the record if this is still our operation, then the lease
         //    directory (a late, rejected starter's held lease keeps it).
         try AssistantRegistry.withLock(paths) { doc in
-            guard var d = doc, let i = d.index(name), d.records[i].removingOp == op else { return }
+            guard var d = doc, let i = d.index(name), d.records[i].removingOp == op,
+                  d.records[i].generation == confirmedGeneration, d.records[i].state == "removing" else {
+                throw LifecycleError("Assistant registration changed while removing ‘\(name)’. Check the assistants list.")
+            }
             d.records.remove(at: i)
             doc = d
         }
+        // Only a committed removal retires mail. A concurrent send either
+        // sees the new registry or finishes under the lock before this sweep.
+        // A crash or busy lock is retried on the next room access.
+        do { try AssistantRoom.reconcile(registry: paths) }
+        catch { print("⚠ Assistant removed. Room delivery notices are pending until the next successful room access.") }
         MemberLeases.sweep(leaseDir)
         // Stage 3: its board entry, file claims and notices (§11).
         AssistantBoard.removeFiles(profile: name, paths: MultiAssistant.Paths(shared: paths.root))
@@ -290,12 +304,19 @@ struct MindExportOfflineCommand: AsyncParsableCommand {
 
     @Option(name: .customLong("to")) var to: String
     @Flag(name: .customLong("lite")) var lite = false
+    @Option(name: .customLong("generation")) var generation: String?
 
     func run() async throws {
-        if SetupAPICore.daemonRunning() {
-            print("✖ this assistant is running; stop it first")
+        if let generation, generation != MemberEntry.generation {
+            print("✖ This assistant changed since confirmation. No memory was exported.")
             throw ExitCode(1)
         }
+        // A probe alone leaves a window for a restarting assistant to
+        // replace the conversation or archive during the copy.
+        try PrivateStorage.ensureDirectory(StoragePaths.dataRoot)
+        let lease = try InstanceLease.acquire(label: "mind-export", plainFileOnly: true).get()
+        defer { lease.release() }
+        try MindRoomReplacement.recover()
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         let profileTag = AssistantProfile.isDefault ? "" : "-\(AssistantProfile.selectedName)"

@@ -938,6 +938,17 @@ struct MindSelftest: AsyncParsableCommand {
         // 8. The conversation search ID (KEYLESS_WEB plan A.5).
         await searchSessionChecks(check: check)
 
+        do {
+            try roomRemovalChecks(tempRoot: tempRoot, check: check)
+            if archiveTool("zip") != nil, archiveTool("unzip") != nil {
+                try await roomMemoryChecks(tempRoot: tempRoot, check: check)
+            } else {
+                print("⚠ SKIP: zip/unzip not installed — room memory round trip skipped")
+            }
+        } catch {
+            check("room lifecycle completed", false, String(describing: error))
+        }
+
         return failures
     }
 }

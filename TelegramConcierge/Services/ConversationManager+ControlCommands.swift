@@ -594,6 +594,7 @@ extension ConversationManager {
         ⚠️ This permanently erases ALL of Briglia's memory:
         • conversation history, images and attachments
         • long-term memory archives and summaries
+        • this assistant's room history and colleague notes. Its messages are blanked in the shared log. Waiting messages to or from it are cancelled. Other assistants keep copies already delivered to them.
         • learned user context and your stored name
         • reminders and watchers (including pending triggers)
         • saved documents, files ledger and todo list
@@ -799,7 +800,7 @@ extension ConversationManager {
             💾 Memory backup saved\(sizeNote):
             \(destination.path)
             \(destinationNote.map { "\n" + $0 + "\n" } ?? "")
-            \(contents) Restore it anytime (on this machine or another Briglia) with:
+            \(contents) If it includes private room history, only the original assistant can restore it. The shared log and waiting messages stay on this computer. Restore with:
             /importmind \(destination.path)
             """)
         } catch {
@@ -867,6 +868,8 @@ extension ConversationManager {
         (exported \(formatter.string(from: exportDate)))
 
         Replaced: conversation history, long-term memory archives, learned user context and stored name, reminders and watchers, saved documents, files ledger, todos, and subagent session histories. Running background jobs and subagents are stopped and their pending results discarded.\(emptyNote)
+
+        This also replaces this assistant's private room history and colleague notes. An older backup without room history clears them. The shared room log and messages awaiting delivery stay as they are.
 
         Kept: API keys, provider profiles, settings, skills, and channel pairing.
 

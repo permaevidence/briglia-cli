@@ -71,11 +71,12 @@ actor MindExportService {
 
     func exportMind(to destination: URL, scope: ExportScope = .full) async throws {
         ProtectedFolders.testHold(destination.deletingLastPathComponent().path)
+        try MindRoomReplacement.requireReady()
         let fm = FileManager.default
         
         // Create a temporary directory for assembly
         let tempDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try PrivateStorage.ensureDirectory(tempDir)
         defer { try? fm.removeItem(at: tempDir) }
         
         // 1. Copy app-support files.
@@ -113,6 +114,10 @@ actor MindExportService {
             "reminder-scripts",
             "research"
         ] where scope == .full || !ExportScope.payloadFolderNames.contains(folderName) {
+            if folderName == "archive" {
+                try MindRoomMemory.copyArchive(from: appFolder, to: tempDir)
+                continue
+            }
             if folderName == "prune-archives" {
                 let source = appFolder.appendingPathComponent(folderName)
                 let destination = tempDir.appendingPathComponent(folderName)
@@ -142,7 +147,8 @@ actor MindExportService {
         try ResponsesMindExport.sanitize(tempDir)
 
         // 4. Create mind_config.json with Keychain and UserDefaults data.
-        let config = buildMindConfig()
+        var config = buildMindConfig()
+        config.roomMemory = try MindRoomMemory.export(to: tempDir)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -172,6 +178,7 @@ actor MindExportService {
     struct StagedMind {
         let tempDir: URL
         fileprivate let config: MindConfig
+        let room: MindRoomMemory
         /// Surfaced for the /importmind proposal message, so the user
         /// confirms against the backup's real date rather than a filename.
         var exportDate: Date { config.exportDate }
@@ -188,7 +195,7 @@ actor MindExportService {
         // the returned StagedMind — applyStagedMind/discardStagedMind
         // remove it.
         let tempDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try PrivateStorage.ensureDirectory(tempDir)
         do {
             try await extractZipArchive(from: source, to: tempDir)
 
@@ -229,7 +236,16 @@ actor MindExportService {
                 throw MindExportError.unsafeArchive(offender)
             }
             _ = try PruneArchiveStore.entries(directory: tempDir.appendingPathComponent("prune-archives"), validateComplete: true)
-            return StagedMind(tempDir: tempDir, config: config)
+            try MindRoomReplacement.requireReady()
+            let room: MindRoomMemory
+            do {
+                room = try MindRoomMemory.stage(at: tempDir, manifest: config.roomMemory)
+            } catch let problem as MindRoomMemory.Problem {
+                throw problem
+            } catch {
+                throw MindRoomMemory.Problem.invalid
+            }
+            return StagedMind(tempDir: tempDir, config: config, room: room)
         } catch {
             try? fm.removeItem(at: tempDir)
             throw error
@@ -254,9 +270,23 @@ actor MindExportService {
     }
 
     func applyStagedMind(_ staged: StagedMind) throws {
+        _ = try applyStagedMind(staged, holdRoomUndo: false)
+    }
+
+    func applyStagedMind(_ staged: StagedMind, holdRoomUndo: Bool) throws -> Bool {
         let tempDir = staged.tempDir
-        let config = staged.config
         defer { try? FileManager.default.removeItem(at: tempDir) }
+        guard try MindRoomMemory.manifest(at: tempDir) == staged.config.roomMemory else {
+            throw MindRoomMemory.Problem.invalid
+        }
+        let held = try MindRoomReplacement.apply(staged.room, holdUndo: holdRoomUndo) {
+            try replaceFiles(from: tempDir, config: staged.config)
+        }
+        print("[MindExportService] Applied staged mind from: \(tempDir.path)")
+        return held
+    }
+
+    private func replaceFiles(from tempDir: URL, config: MindConfig) throws {
 
         // 2. Restore app-support files. Missing files in older backups clear
         // the current counterpart so import behaves like a real replacement.
@@ -302,8 +332,6 @@ actor MindExportService {
         // 6. Everything restored in scope is owner-only, checked.
         try validateRestoredPermissions()
         try PruneArchiveStore.retainLatest(directory: appFolder.appendingPathComponent("prune-archives"))
-
-        print("[MindExportService] Applied staged mind from: \(tempDir.path)")
     }
 
     // MARK: - Staged-tree validation and policy-aware restore
@@ -582,6 +610,7 @@ actor MindExportService {
         let exportDate: Date
         let persona: PersonaConfig
         let fileDescriptions: [String: String]
+        var roomMemory: [String: String]? = nil
     }
     
     fileprivate struct PersonaConfig: Codable {

@@ -170,9 +170,7 @@ extension AssistantRoom {
         }
     }
 
-    /// Use under the caller's memory replacement gate. Restoring memory
-    /// never mutates the delivery queue or reinstates a sender's retry keys.
-    func restore(_ backup: Backup) throws {
+    func validateBackup(_ backup: Backup) throws {
         guard backup.version == 1, backup.owner == owner else { throw Failure.invalidRequest }
         var previous: Int64 = 0
         var ids: Set<UUID> = []
@@ -181,12 +179,46 @@ extension AssistantRoom {
                   row.involves(owner), row.from.id.valid, !row.to.isEmpty,
                   row.to.count < AssistantProfile.maxProfiles, row.to.allSatisfy({ $0.id.valid }),
                   Set(row.to.map(\.id) + [row.from.id]).count == row.to.count + 1,
+                  row.at.timeIntervalSince1970.isFinite,
+                  (row.to + [row.from]).allSatisfy({ (1...1024).contains($0.displayName.utf8.count) }),
                   !row.text.isEmpty, row.text.utf8.count <= Self.maxTextBytes else { throw Failure.invalidRequest }
             previous = row.seq
         }
+    }
+
+    /// Validate under the existing lock without creating a room, draining a
+    /// sent copy, finishing a journal or changing any private state.
+    func preflightRestore(_ backup: Backup) throws {
+        try validateBackup(backup)
+        guard try Disk.exists(disk.root, directory: true) else {
+            guard backup.messages.isEmpty, try !Disk.exists(historyRoot, directory: true) else { throw Failure.damaged }
+            return
+        }
+        let url = disk.root.appendingPathComponent("room.lock")
+        guard try Disk.exists(url), case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: 10, shared: true)
+        else { throw Failure.busy }
+        defer { lock.release() }
+        let head = try disk.readHead()
+        guard head.change == nil, !head.reset.contains(owner),
+              (backup.messages.last?.seq ?? 0) <= head.last else { throw Failure.invalidRequest }
+        try disk.checkRestore(owner, rows: backup.messages)
+        try checkInboxForRestore(backup.messages)
+        if try Disk.exists(historyRoot, directory: true), try Disk.exists(indexFile) {
+            let current = try Disk.load(Index.self, indexFile)
+            guard try Disk.exists(folder(current), directory: true) else { throw Failure.damaged }
+            _ = try checkpoint(current)
+            for number in try blocks(current) { _ = try block(number, in: current) }
+        }
+    }
+
+    /// Use under the caller's memory replacement gate. Restoring memory
+    /// never mutates the delivery queue or reinstates a sender's retry keys.
+    func restore(_ backup: Backup) throws {
+        try validateBackup(backup)
         try access { head, _, _ in
-            guard previous <= head.last else { throw Failure.invalidRequest }
+            guard (backup.messages.last?.seq ?? 0) <= head.last else { throw Failure.invalidRequest }
             try disk.checkRestore(owner, rows: backup.messages)
+            try checkInboxForRestore(backup.messages)
             try saveSent()
             try Disk.ensure(historyRoot)
             let replacement = Index(snapshot: UUID())
