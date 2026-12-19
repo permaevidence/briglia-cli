@@ -52,6 +52,9 @@ class ConversationManager: ObservableObject {
     /// Held exclusively by a wipe / Mind import from its first busy check
     /// until the gate drops (MemoryReplacementLock; Codex stage-3 S3-R14-1).
     var memoryReplacementLock: ProfileFileLock?
+    /// Blocks even direct history writes across the actor hops between
+    /// installing a Mind and loading the new conversation.
+    var mindHistorySwapInProgress = false
     var archiveRecoveryTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     var activeProcessingTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     var subscriptionLoginTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
@@ -1611,13 +1614,13 @@ class ConversationManager: ObservableObject {
     nonisolated(unsafe) static var coverageRecordingDisabledForTesting = false
 
     /// Outcome of a full Mind import, for the /importmind handler to map to
-    /// user-facing strings. The distinction that matters: every case except
-    /// `.failedApply` leaves current data untouched; `.failedApply` can only
-    /// come from applyStagedMind, where partial replacement is possible.
+    /// user-facing strings. Only `.failedApply` can mean a partial replacement.
     enum MindImportOutcome: Equatable {
         /// Imported. `pausedWatchers` = scripted watchers quarantined for
         /// review (untrusted archives can carry executable check scripts).
         case success(pausedWatchers: Int)
+        /// Replacement is live. Keep the backup until the warning is resolved.
+        case committedWithWarning(pausedWatchers: Int, warning: String)
         /// A turn or memory maintenance is running — nothing was touched.
         case refusedGate
         /// Producers would not quiesce (reason inside) — nothing was touched.

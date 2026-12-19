@@ -205,6 +205,177 @@ extension MindSelftest {
               try b.history().filter({ $0.from.id == a.owner }).count == 3 && b.drops().first?.id == waiting.id, "")
         check("old session cannot repopulate wiped archive",
               (try? await history.commitPrune(change, in: beforeWipe)) == nil, "")
+
+        try await roomCommitChecks(manager: manager, history: history, room: a, backup: full,
+                                   snapshot: snapshot, batch: batch, view: frozen, check: check)
+    }
+
+    private enum CommitFault: Error, CaseIterable, Equatable {
+        case beforeUnlink, afterUnlink, syncRemoval, cleanup
+
+        var warning: MindRoomReplacement.CommitWarning? {
+            switch self {
+            case .beforeUnlink: return nil
+            case .afterUnlink, .syncRemoval: return .durabilityUnconfirmed
+            case .cleanup: return .cleanupPending
+            }
+        }
+    }
+
+    @MainActor
+    private func roomCommitChecks(manager: ConversationManager, history: RoomHistory, room: AssistantRoom,
+                                  backup: URL, snapshot: AssistantRoom.Backup, batch: RoomDelivery,
+                                  view: String?, check: RoomCheck) async throws {
+        typealias Replacement = MindRoomReplacement
+        typealias Disk = AssistantRoom.Disk
+        let root = StoragePaths.dataRoot
+        let chat = manager.conversationFileURL
+        let undo = root.appendingPathComponent(".room-mind-replacement")
+        let marker = undo.appendingPathComponent("undo.json")
+        let original = undo.appendingPathComponent("original.json")
+        let sentinel = "archive/local-only"
+        let previous = MindRoomMemory.empty(for: room)
+        func onDisk() throws -> [Message] {
+            try JSONDecoder().decode([Message].self, from: Data(contentsOf: chat))
+        }
+
+        for direct in [true, false] {
+            for fault in CommitFault.allCases {
+                let label = "\(direct ? "direct" : "manager") \(fault)"
+                try history.wipe()
+                try room.restore(previous)
+                try PrivateStorage.ensureDirectory(root.appendingPathComponent("archive"))
+                try PrivateStorage.writeAtomically(Data(label.utf8), to: root.appendingPathComponent(sentinel))
+                manager.messages = [Message(role: .user, content: label)]
+                guard manager.saveConversation() else { throw MindRoomMemory.Problem.invalid }
+                let oldBytes = try Data(contentsOf: chat)
+                let session = try history.session()
+                let inject: @Sendable (Replacement.Step) throws -> Void = { step in
+                    switch (fault, step) {
+                    case (.beforeUnlink, .unlink), (.afterUnlink, .unlink):
+                        guard try Disk.exists(marker) else { throw MindRoomMemory.Problem.invalid }
+                        if fault == .afterUnlink { try Disk.remove(marker) }
+                        throw fault
+                    case (.syncRemoval, .syncRemoval), (.cleanup, .cleanup):
+                        guard try !Disk.exists(marker) else { throw MindRoomMemory.Problem.invalid }
+                        throw fault
+                    default: break
+                    }
+                }
+
+                if direct {
+                    history.suspendForReplacement()
+                    let service = MindExportService.shared
+                    let staged = try await service.stageMind(from: backup)
+                    do {
+                        let result = try await Replacement.$beforeStepForTesting.withValue(inject) {
+                            try await service.applyStagedMind(staged)
+                        }
+                        check("\(label) service reports the committed phase",
+                              fault.warning != nil && result == .applied(fault.warning), "\(result)")
+                    } catch CommitFault.beforeUnlink {
+                        check("\(label) service rejects only before removal", fault == .beforeUnlink, "")
+                    }
+                    try history.resumeAfterReplacement()
+                } else {
+                    var blocked = false
+                    ConversationManager.reloadBeforeLoadConversationForTesting = { @MainActor in
+                        blocked = manager.messages.first?.content == label && !manager.saveConversation()
+                    }
+                    defer { ConversationManager.reloadBeforeLoadConversationForTesting = nil }
+                    let outcome = await Replacement.$beforeStepForTesting.withValue(inject) {
+                        await manager.performMindImport(from: backup)
+                    }
+                    if let warning = fault.warning {
+                        guard case .committedWithWarning(_, let detail) = outcome else {
+                            throw MindRoomMemory.Problem.invalid
+                        }
+                        check("\(label) warns, blocks stale save and reloads both views",
+                              blocked && detail == warning.message && manager.messages.first?.roomDelivery == batch
+                                && manager.committedMessages.first?.roomDelivery == batch, "\(outcome)")
+                        manager.messages.append(Message(role: .assistant, content: "after import"))
+                        check("\(label) next ordinary save extends imported history",
+                              try manager.saveConversation() && onDisk().last?.content == "after import", "")
+                    } else {
+                        guard case .failedApply = outcome else { throw MindRoomMemory.Problem.invalid }
+                        check("\(label) rollback keeps both views",
+                              !blocked && manager.messages.first?.content == label
+                                && manager.committedMessages.first?.content == label, "")
+                    }
+                }
+
+                let next = try history.session()
+                check("\(label) invalidates the old archive session", session != next, "")
+                if fault == .beforeUnlink {
+                    check("\(label) restores originals and permits saving",
+                          try Data(contentsOf: chat) == oldBytes && Disk.exists(root.appendingPathComponent(sentinel))
+                            && room.backup() == previous && !Disk.exists(undo, directory: true)
+                            && manager.saveConversation(), "")
+                    continue
+                }
+                check("\(label) installs all three projections",
+                      try onDisk().first?.roomDelivery == batch && room.backup() == snapshot
+                        && history.prompt(enabled: true, in: next) == view
+                        && !Disk.exists(root.appendingPathComponent(sentinel)), "")
+                let liveBytes = try Data(contentsOf: chat)
+                if fault == .syncRemoval || fault == .cleanup {
+                    do {
+                        try Replacement.$beforeStepForTesting.withValue(inject) { try Replacement.recover() }
+                        throw MindRoomMemory.Problem.invalid
+                    } catch let retry as CommitFault where retry == fault {}
+                }
+                check("\(label) retains originals through failed retry",
+                      try !Disk.exists(marker) && Disk.exists(original) && Disk.exists(undo.appendingPathComponent(sentinel))
+                        && Data(contentsOf: undo.appendingPathComponent("conversation.json")) == oldBytes, "")
+
+                if direct && fault == .syncRemoval {
+                    // Power loss before the directory barrier can restore the marker.
+                    try PrivateStorage.copyFileAtomically(from: original, to: marker, mode: 0o600)
+                    do {
+                        try Replacement.requireReady()
+                        throw MindRoomMemory.Problem.invalid
+                    } catch MindRoomMemory.Problem.rollback {}
+                    try Replacement.recover()
+                    try Replacement.recover()
+                    check("\(label) restart honors a reappearing marker",
+                          try Data(contentsOf: chat) == oldBytes && room.backup() == previous
+                            && Disk.exists(root.appendingPathComponent(sentinel)) && !Disk.exists(undo, directory: true), "")
+                } else {
+                    if direct {
+                        try Replacement.recover()
+                    } else {
+                        let retry = try await MindExportService.shared.stageMind(from: backup)
+                        await MindExportService.shared.discardStagedMind(retry)
+                    }
+                    check("\(label) retry clears debris", try !Disk.exists(undo, directory: true), "")
+                    try Replacement.recover()
+                    check("\(label) markerless retry leaves replacement and subsequent saves intact",
+                          try !Disk.exists(undo, directory: true) && Data(contentsOf: chat) == liveBytes
+                            && room.backup() == snapshot && RoomHistoryStore(root: root).load().chunks.count == 1, "")
+                }
+            }
+        }
+
+        // A later read failure cannot leave the old live or committed view
+        // available to save. Repair and reload must release the write guard.
+        manager.messages = [Message(role: .user, content: "before failed reload")]
+        guard manager.saveConversation() else { throw MindRoomMemory.Problem.invalid }
+        let unreadable = Data("invalid history".utf8)
+        var installed: Data?
+        ConversationManager.reloadBeforeLoadConversationForTesting = { @MainActor in
+            installed = try? Data(contentsOf: chat)
+            try? PrivateStorage.writeAtomically(unreadable, to: chat)
+        }
+        let outcome = await manager.performMindImport(from: backup)
+        ConversationManager.reloadBeforeLoadConversationForTesting = nil
+        guard case .committedWithWarning = outcome, let installed else { throw MindRoomMemory.Problem.invalid }
+        check("failed reload holds writes and clears stale views",
+              try manager.historyLoadFailure != nil && manager.messages.isEmpty && manager.committedMessages.isEmpty
+                && !manager.saveConversation() && Data(contentsOf: chat) == unreadable, "")
+        try PrivateStorage.writeAtomically(installed, to: chat)
+        manager.loadConversation(clearWhenMissing: true)
+        check("repaired import is writable again",
+              try manager.historyLoadFailure == nil && manager.saveConversation() && onDisk().first?.roomDelivery == batch, "")
     }
 
     private func verifyRoomRejections(at root: URL, owner: AssistantRoom, peer: AssistantRoom, check: RoomCheck) throws {

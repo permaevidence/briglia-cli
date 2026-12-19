@@ -21,20 +21,19 @@ extension ConversationManager {
     // MARK: - Persistence
     
     func loadConversation(clearWhenMissing: Bool = false) {
-        guard FileManager.default.fileExists(atPath: conversationFileURL.path) else {
-            // After a Mind restore from a backup that had no conversation yet,
-            // the file is gone but the old messages would otherwise survive in
-            // memory and resurrect at the next save.
-            if clearWhenMissing {
-                messages = []
-            }
-            committedMessages = []
-            noteHistoryLoaded()
-            noteSummaryHistoryReplaced()
-            return
-        }
-
         do {
+            // Only confirmed absence permits starting an empty conversation
+            // after import. A failed stat must keep the write guard in place.
+            let exists = mindHistorySwapInProgress
+                ? try AssistantRoom.Disk.exists(conversationFileURL)
+                : FileManager.default.fileExists(atPath: conversationFileURL.path)
+            guard exists else {
+                if clearWhenMissing { messages = [] }
+                committedMessages = []
+                noteHistoryLoaded()
+                noteSummaryHistoryReplaced()
+                return
+            }
             let data = try Data(contentsOf: conversationFileURL)
             messages = try JSONDecoder().decode([Message].self, from: data)
             try recoverRoomTransfer(historyBytes: data)
@@ -70,6 +69,10 @@ extension ConversationManager {
         } catch {
             print("Failed to load conversation: \(error)")
             noteHistoryUnreadable(error)
+            if mindHistorySwapInProgress {
+                messages = []
+                committedMessages = []
+            }
         }
     }
 
@@ -86,6 +89,8 @@ extension ConversationManager {
     /// A successful load (or a known-absent file) ends any unreadable-history
     /// episode; the all-clear is sent only if the user was alerted.
     private func noteHistoryLoaded() {
+        // The imported view is installed. Load-time migrations may now save it.
+        mindHistorySwapInProgress = false
         let wasFailing = historyLoadFailure != nil
         historyLoadFailure = nil
         historyHoldNoticeSent = false
@@ -107,6 +112,7 @@ extension ConversationManager {
     /// The only way history bytes reach disk: refused while the existing
     /// file could not be loaded, so an unreadable history is never replaced.
     func writeHistoryFile(_ data: Data, stagingRoomTransfer: Bool = false) throws {
+        guard !mindHistorySwapInProgress else { throw HistoryUnreadable(reason: "Mind import in progress") }
         if let historyLoadFailure { throw HistoryUnreadable(reason: historyLoadFailure) }
         try roomHistory?.flushCommit()
         try Self.historyWriteFaultForTesting?()
@@ -1440,12 +1446,20 @@ extension ConversationManager {
         history?.suspendForReplacement()
         await discardPreImportBackgroundOutputs()
         var holdsRoomUndo = false
+        var warnings: [String] = []
+        mindHistorySwapInProgress = true
+        defer { mindHistorySwapInProgress = false }
         do {
             try discardTurnRecoveryForReplacement()
             // Private runtimes (security plan v24 §7.8.1 step 10): an import
             // invalidates any AgentMail/Node/Python commit in flight.
             RuntimeSelectionStore.bumpGeneration()
-            holdsRoomUndo = try await MindExportService.shared.applyStagedMind(staged, holdRoomUndo: true)
+            let application = try await MindExportService.shared.applyStagedMind(staged, holdRoomUndo: true)
+            switch application {
+            case .holdingUndo: holdsRoomUndo = true
+            case .applied(let warning):
+                if let warning { warnings.append(warning.message) }
+            }
             // Stage B (mid-turn early wake §3.12.3): every crash record and
             // /stop entry of the replaced conversation is discarded, and the
             // imported snapshots join the legacy list (no live record can
@@ -1453,7 +1467,9 @@ extension ConversationManager {
             try resetEarlyWakeStateForReplacedHistory()
             if holdsRoomUndo {
                 try history?.resumeAfterReplacement()
-                try MindRoomReplacement.commit()
+                if let warning = try MindRoomReplacement.commit() {
+                    warnings.append(warning.message)
+                }
             }
         } catch {
             // Files may already be partly replaced: a turn held at the choke
@@ -1469,15 +1485,19 @@ extension ConversationManager {
                 try MindRoomReplacement.requireReady()
                 try history?.resumeAfterRollback(confirmed: confirmedBreak, uncertain: uncertainWrite)
             } catch {
+                noteHistoryUnreadable(MindRoomMemory.Problem.rollback)
                 return .failedApply(MindRoomMemory.Problem.rollback.localizedDescription)
             }
             return .failedApply(error.localizedDescription)
         }
         if !holdsRoomUndo {
             do { try history?.resumeAfterReplacement() }
-            catch { return .failedApply("The restored room archive could not be opened. Check storage and restart Briglia.") }
+            catch { warnings.append("The restored room archive could not be opened. Check storage and restart Briglia.") }
         }
         await reloadAfterMindRestore()
+        if historyLoadFailure != nil {
+            warnings.append("The restored conversation could not be read. Saves are blocked. Check storage and restart Briglia.")
+        }
         // Experimental phone channel (stage S7): messages of phones that
         // came with the archive are not held by the rule for "no phone
         // link to ask". Nothing is read or written when there is none.
@@ -1489,6 +1509,9 @@ extension ConversationManager {
         // folders the import replaced. (They are never read again either
         // way: their epoch is behind. A list that stays is said, not hidden.)
         mindImportNote = discardPhoneMediaAfterReplacement()
+        if !warnings.isEmpty {
+            return .committedWithWarning(pausedWatchers: pausedWatchers, warning: warnings.joined(separator: " "))
+        }
         // No post-apply watcher mutation: the reloaded reminders.json IS
         // the staged file prepareStagedReminders already rebased and
         // quarantined (with checked persistence) before the barrier ran.

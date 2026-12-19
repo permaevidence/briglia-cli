@@ -269,21 +269,20 @@ actor MindExportService {
         var errorDescription: String? { "injected apply failure after the folders were replaced" }
     }
 
-    func applyStagedMind(_ staged: StagedMind) throws {
-        _ = try applyStagedMind(staged, holdRoomUndo: false)
-    }
-
-    func applyStagedMind(_ staged: StagedMind, holdRoomUndo: Bool) throws -> Bool {
+    /// Direct callers commit here. A warning means the new files are live
+    /// and only the durability barrier or cleanup needs another attempt.
+    @discardableResult
+    func applyStagedMind(_ staged: StagedMind, holdRoomUndo: Bool = false) throws -> MindRoomReplacement.Application {
         let tempDir = staged.tempDir
         defer { try? FileManager.default.removeItem(at: tempDir) }
         guard try MindRoomMemory.manifest(at: tempDir) == staged.config.roomMemory else {
             throw MindRoomMemory.Problem.invalid
         }
-        let held = try MindRoomReplacement.apply(staged.room, holdUndo: holdRoomUndo) {
+        let application = try MindRoomReplacement.apply(staged.room, holdUndo: holdRoomUndo) {
             try replaceFiles(from: tempDir, config: staged.config)
         }
         print("[MindExportService] Applied staged mind from: \(tempDir.path)")
-        return held
+        return application
     }
 
     private func replaceFiles(from tempDir: URL, config: MindConfig) throws {
