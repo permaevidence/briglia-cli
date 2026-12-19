@@ -138,7 +138,7 @@ extension AssistantRoom {
                 try Disk.ensure(historyRoot)
                 firstPage = page
             }
-            return try withInboxLock {
+            return try withInboxLock(opportunistic: true) {
                 var state = try recoveredInbox()
                 try applyWakeHold(to: &state)
                 var rows = state.pending?.rows ?? []

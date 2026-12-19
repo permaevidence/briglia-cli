@@ -31,6 +31,7 @@ extension MidturnHarness {
     func roomContention(_ root: URL) async throws {
         let prior = RoomTool.currentForTesting
         defer { RoomTool.currentForTesting = prior }
+        try await drainUnderPrivateLock(AssistantRoomSelftest.Fixture(root.appendingPathComponent("drain")))
         for restore in [false, true] {
             let fixture = try AssistantRoomSelftest.Fixture(root.appendingPathComponent("settle-\(restore)"))
             try await answerUnderPrivateLock(fixture, restore: restore)
@@ -41,6 +42,61 @@ extension MidturnHarness {
             try await stopPendingRoomWake(fixture, transferred: transferred)
         }
         try await roomStopWriteFailure(AssistantRoomSelftest.Fixture(root.appendingPathComponent("write")))
+    }
+
+    private func drainUnderPrivateLock(_ fixture: AssistantRoomSelftest.Fixture) async throws {
+        let receiver = try fixture.open(3), sender = try fixture.open(0)
+        RoomTool.currentForTesting = receiver
+        let manager = await roundFresh()
+        try PrivateStorage.ensureDirectory(receiver.dataRoot)
+        let lockURL = receiver.dataRoot.appendingPathComponent("room-delivery.lock")
+        let contender = RoomContender()
+        defer {
+            contender.release()
+            manager._testSetPolling(false)
+        }
+        let fyi = try sender.send(to: ["Dune"], text: "DEFER_FYI", wake: false, key: "fyi")
+        let wake = try sender.send(to: ["Dune"], text: "DEFER_WAKE", wake: true, key: "wake")
+        let expected = [fyi.id, wake.id]
+        server.script([Self.chatText("[SKIP]")])
+        manager._testSetPolling(true)
+        contender.acquire(lockURL)
+        // Time only the synchronous drain. Keep the competing descriptor
+        // until after the mailbox check, even if the old ten-second wait returns.
+        let start = ContinuousClock.now
+        manager._testDrainAmbient()
+        let elapsed = start.duration(to: .now)
+        try check("idle drain defers promptly with all mail pending under private lock",
+                  elapsed < .seconds(5) && !manager._testIsActive && requestBodies().isEmpty &&
+                  manager.committedMessages.isEmpty && receiver.pending().messages.map(\.id) == expected)
+        guard contender.release() else { throw AssistantRoom.Failure.busy }
+        manager._testDrainAmbient()
+        let idle = await manager._testAwaitIdle()
+        manager._testDrainAmbient()
+        try check("idle drain delivers the deferred batch once after private lock release",
+                  idle && !manager._testIsActive && requestBodies().count == 1 &&
+                  manager.committedMessages.compactMap(\.roomDelivery).flatMap(\.rows).map(\.id) == expected &&
+                  receiver.pending().messages.isEmpty && receiver.takeDelivery(at: .turn) == nil)
+        manager._testSetPolling(false)
+
+        for point in [AssistantRoom.DeliveryPoint.turn, .round] {
+            let sent = try sender.send(to: ["Dune"], text: "DEFER_\(point)", wake: point == .round, key: "\(point)")
+            contender.acquire(lockURL)
+            let before = ContinuousClock.now
+            var busy = false
+            do { _ = try receiver.takeDelivery(at: point) }
+            catch AssistantRoom.Failure.busy { busy = true }
+            let duration = before.duration(to: .now)
+            try check("\(point) delivery returns busy promptly with mail pending under private lock",
+                      busy && duration < .seconds(5) && receiver.pending().messages.map(\.id) == [sent.id])
+            guard contender.release(), let batch = try receiver.takeDelivery(at: point) else {
+                throw AssistantRoom.Failure.damaged
+            }
+            try receiver.finishDelivery(batch)
+            try check("\(point) delivers deferred mail once after private lock release",
+                      batch.rows.map(\.id) == [sent.id] && receiver.pending().messages.isEmpty &&
+                      receiver.takeDelivery(at: point) == nil)
+        }
     }
 
     private func answerUnderPrivateLock(_ fixture: AssistantRoomSelftest.Fixture, restore: Bool) async throws {
