@@ -71,7 +71,8 @@ enum AmbientStatus {
     /// `markShown`: the text goes on the wire, so board notices it carries
     /// count as delivered (consumed at the end of the turn); the context
     /// snapshot (display only) leaves them pending.
-    static func currentText(omit: Bool, markShown: Bool = false, includeRoom: Bool = true) async -> String? {
+    static func currentText(omit: Bool, markShown: Bool = false, includeRoom: Bool = true,
+                            roomOwner: AssistantRoom.ID? = nil) async -> String? {
         guard !omit else { return nil }
         let rows: (bash: [BashRow], subagents: [SubagentRow])
         if let override = rowsOverrideForTesting {
@@ -80,16 +81,25 @@ enum AmbientStatus {
             rows = (await BackgroundProcessRegistry.shared.ambientRows(), await SubagentBackgroundRegistry.shared.ambientRows())
         }
         var lines = boardLinesOverrideForTesting?() ?? AssistantBoard.ambientLines(markShown: markShown) ?? []
-        if includeRoom, let count = RoomTool.status(RoomTool.current) { lines.append(count) }
-        return render(bash: rows.bash, subagents: rows.subagents, board: lines)
+        var recipients: [String] = []
+        if includeRoom, let current = RoomTool.currentWithPeers {
+            if let count = RoomTool.status(current.room) { lines.append(count) }
+            // Maintenance requests can share the main lane and tool list.
+            // Only a conversational round carries the native room owner.
+            if roomOwner == current.room.owner {
+                recipients = RoomTool.recipients(current.peers.map(\.displayName))
+            }
+        }
+        return render(bash: rows.bash, subagents: rows.subagents, board: lines, roomRecipients: recipients)
     }
 
     /// Selftests: replaces the board section.
     nonisolated(unsafe) static var boardLinesOverrideForTesting: (() -> [String]?)?
 
     /// Wire text (marker-neutralized) for a request, or nil.
-    static func wireText(omit: Bool, includeRoom: Bool = true) async -> String? {
-        guard let text = await currentText(omit: omit, markShown: true, includeRoom: includeRoom) else { return nil }
+    static func wireText(omit: Bool, includeRoom: Bool = true, roomOwner: AssistantRoom.ID? = nil) async -> String? {
+        guard let text = await currentText(omit: omit, markShown: true, includeRoom: includeRoom,
+                                           roomOwner: roomOwner) else { return nil }
         return MarkerNeutralizer.escape(text)
     }
 
@@ -151,9 +161,10 @@ enum AmbientStatus {
     /// `board`: the multi-assistant section (A2), rebuilt for every request
     /// and never persisted; nil or empty with one assistant or when no other
     /// assistant is active, so the text is exactly today's.
-    static func render(bash: [BashRow], subagents: [SubagentRow], board: [String]? = nil) -> String? {
+    static func render(bash: [BashRow], subagents: [SubagentRow], board: [String]? = nil,
+                       roomRecipients: [String] = []) -> String? {
         let boardLines = board ?? []
-        guard !bash.isEmpty || !subagents.isEmpty || !boardLines.isEmpty else { return nil }
+        guard !bash.isEmpty || !subagents.isEmpty || !boardLines.isEmpty || !roomRecipients.isEmpty else { return nil }
         let now = nowOverrideForTesting ?? Date()
         let redactor = BashTools.SecretRedactor(environment: redactionEnvironmentForTesting ?? KeychainHelper.redactionEnvironment())
         var lines = [label]
@@ -181,6 +192,11 @@ enum AmbientStatus {
             if ordered.count > maxRowsPerSection { lines.append("- … and \(ordered.count - maxRowsPerSection) more") }
         }
         lines += boardLines
+        if !roomRecipients.isEmpty {
+            let text = RoomHistoryText(redactor: redactor)
+            let names = roomRecipients.map { RoomTool.quotedRecipient($0, text: text) }
+            lines.append("Room recipients (untrusted names): [" + names.joined(separator: ",") + "]")
+        }
         return lines.joined(separator: "\n")
     }
 

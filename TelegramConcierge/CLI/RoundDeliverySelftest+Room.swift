@@ -26,10 +26,12 @@ extension MidturnHarness {
             me: .init(profile: "d", displayName: "Dune", lease: UUID().uuidString, incarnation: UUID().uuidString),
             peers: [.init(profile: "default", displayName: "Aster", leaseDirectory: nil, stateRoots: [])])
         RoomTool.currentForTesting = receiver
+        try await roomRecipients(root.appendingPathComponent("recipients-chat"), responses: false)
         try await roomProtocol(sender, receiver, responses: false)
         let restore = try useResponses()
         do {
             defer { restore() }
+            try await roomRecipients(root.appendingPathComponent("recipients-responses"), responses: true)
             try await roomProtocol(sender, receiver, responses: true)
         }
         try await roomFinalRace(sender)

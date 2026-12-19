@@ -11,7 +11,7 @@ extension AvailableTools {
     static let room = ToolDefinition(function: FunctionDefinition(
         name: "room",
         description: """
-        Shared log of the assistants on this computer. All can read it. Use board to find peer names. \
+        Shared log of the assistants on this computer. All can read it. Use exact recipient names from the supplied status. \
         Send to named peers with text and an explicit wake choice. A wake request is no guarantee of delivery. \
         Keep room messages concise. Lead with the request or result. Include only essential context. Avoid repetition and raw logs. \
         Never wait or poll for a reply. Replies arrive later in the room. Read returns recent messages in log order, \
@@ -144,13 +144,15 @@ struct RoomTool {
         case read(Query)
         case chunk(Int?, Int)
 
+        static let nameBytes = 1024
+
         // StrictJSON rejects duplicate keys, including escaped duplicates.
         // Validate the entire shape before touching a lease, log or cursor.
         init(_ raw: String) throws {
             let invalid = Room.Failure.invalidRequest
             guard raw.utf8.count <= 128 * 1024, case .object(let pairs) = try StrictJSON.parse(raw) else { throw invalid }
             var fields = Dictionary(uniqueKeysWithValues: pairs)
-            func string(_ value: StrictJSON.Value?, max: Int = 1024) throws -> String {
+            func string(_ value: StrictJSON.Value?, max: Int = Request.nameBytes) throws -> String {
                 guard case .string(let s)? = value, s.utf8.count <= max,
                       !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid }
                 return s
@@ -168,7 +170,7 @@ struct RoomTool {
             switch try string(fields.removeValue(forKey: "action")) {
             case "send":
                 let names = try recipients()
-                guard !names.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "everyone" }),
+                guard !names.contains(where: { Request.address($0) == "everyone" }),
                       case .bool(let wake)? = fields.removeValue(forKey: "wake") else { throw invalid }
                 self = .send(names, try string(fields.removeValue(forKey: "text"), max: Room.maxTextBytes), wake)
             case "read":
@@ -200,6 +202,10 @@ struct RoomTool {
             }
             guard fields.isEmpty else { throw invalid }
         }
+
+        static func address(_ name: String) -> String {
+            name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
     }
 
     let room: Room
@@ -207,10 +213,12 @@ struct RoomTool {
 
     nonisolated(unsafe) static var currentForTesting: Room?
 
-    static var current: Room? {
-        guard MultiAssistant.context() != nil else { return nil }
-        if let currentForTesting { return currentForTesting }
-        return try? Room.current()
+    static var current: Room? { currentWithPeers?.room }
+
+    static var currentWithPeers: (room: Room, peers: [MultiAssistant.Peer])? {
+        guard let context = MultiAssistant.context(),
+              let room = currentForTesting ?? (try? Room.current()) else { return nil }
+        return (room, context.peers)
     }
 
     // The last peer may have left after the request was sent. Only use
@@ -222,6 +230,26 @@ struct RoomTool {
     static func status(_ room: Room?) -> String? {
         guard let room, let count = try? room.unreadOthersCount() else { return nil }
         return "Room: \(count) new message\(count == 1 ? "" : "s") for other assistants"
+    }
+
+    /// Registry peers already exclude this profile and provisional/removing
+    /// records. Match send's lookup rules, independent of board activity.
+    static func recipients(_ displayNames: [String]) -> [String] {
+        let names = Dictionary(grouping: displayNames, by: Request.address)
+        return names.compactMap { key, matches -> String? in
+            guard !key.isEmpty, key != "everyone", matches.count == 1,
+                  matches[0].utf8.count <= Request.nameBytes else { return nil }
+            return matches[0]
+        }.sorted()
+    }
+
+    /// Recipient literals must round-trip through "to". Check normalized
+    /// text for split secrets too, but keep significant spaces and emoji
+    /// joiners when safe. The room quoter escapes controls and bidi marks.
+    static func quotedRecipient(_ raw: String, text: RoomHistoryText) -> String {
+        let clean = text.clean(raw)
+        let checked = text.clean(AmbientStatus.redactedNormalized(clean, redactor: text.redactor))
+        return RoomHistoryText.quoted(checked == AmbientStatus.normalize(clean) ? clean : checked)
     }
 
     static let unavailable = #"{"error":"Room unavailable in this session."}"#
@@ -257,8 +285,14 @@ struct RoomTool {
             // before the manager finished saving the stop marker.
             return Self.unavailable
         } catch Room.Failure.unknownNames(_, let valid) {
+            let names: [String]
+            if case .send = request {
+                names = Self.recipients(valid).map { Self.quotedRecipient($0, text: text) }
+            } else {
+                names = valid.map { RoomHistoryText.quoted(name($0)) }
+            }
             return #"{"error":"Unknown or ambiguous assistant. Valid names follow.","names":["# +
-                valid.map { RoomHistoryText.quoted(name($0)) }.joined(separator: ",") + "]}"
+                names.joined(separator: ",") + "]}"
         } catch Room.Failure.invalidRequest {
             return Self.invalid
         } catch {
