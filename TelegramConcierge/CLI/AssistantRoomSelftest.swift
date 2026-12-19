@@ -84,6 +84,7 @@ struct AssistantRoomSelftest: ParsableCommand {
         try interruptions(root.appendingPathComponent("interruptions"))
         try writers(Fixture(root.appendingPathComponent("writers")))
         try roomTool(root.appendingPathComponent("tool"))
+        try roomInboxChecks(root.appendingPathComponent("inbox"))
         print("Room selftest passed")
     }
 

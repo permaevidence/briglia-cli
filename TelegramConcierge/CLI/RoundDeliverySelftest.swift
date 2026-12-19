@@ -106,6 +106,7 @@ extension MidturnHarness {
         if section("crash") { try await roundCrashSection() }
         if section("compaction") { try await roundCompactionSection() }
         if section("stale") { try await roundStaleReaderSection() }
+        if section("room") { try await roomDeliverySection() }
     }
 
     // MARK: Shared helpers

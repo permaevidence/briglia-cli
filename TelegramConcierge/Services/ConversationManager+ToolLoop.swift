@@ -409,6 +409,7 @@ extension ConversationManager {
         // Capture the tools/deferred summaries from the last loop iteration so the
         // force-finish call can use the identical parameters — preserving prompt cache.
         var lastToolsForRound: [ToolDefinition] = []
+        var lastRoomOwner: AssistantRoom.ID?
         var lastDeferredSummaries: [(name: String, description: String, toolCount: Int)] = []
 
         // Track prompt_tokens across rounds to compute per-interaction deltas
@@ -480,6 +481,8 @@ extension ConversationManager {
                 editing: editingRun.config
             )
             let toolsForRound = nativeTools + mainMcpTools
+            let roomOwner = RoomDelivery.owner(for: nativeTools)
+            lastRoomOwner = roomOwner
             lastToolsForRound = toolsForRound
             lastDeferredSummaries = deferredSummaries
             let allowedToolNames = Set(toolsForRound.map { $0.function.name })
@@ -590,7 +593,7 @@ extension ConversationManager {
                                 deferredMCPSummaries: deferredSummaries.isEmpty ? nil : deferredSummaries,
                                 execution: responsesExecution, lane: .main, imageLog: log,
                                 persona: turnPersona, editingRun: editingRun,
-                                patientRetry: mainPatientRetry
+                                patientRetry: mainPatientRetry, roomOwner: roomOwner
                             )
                         },
                         newestUnit: { transmitted in
@@ -609,6 +612,7 @@ extension ConversationManager {
                         }
                     )
                     noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
+                    roomRequestAnswered(salvageRunId, history: requestHistory, rounds: requestRounds, recipient: roomOwner)
                     if !recovered.excluded.isEmpty {
                         try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                     }
@@ -693,7 +697,7 @@ extension ConversationManager {
                             deferredMCPSummaries: deferredSummaries.isEmpty ? nil : deferredSummaries,
                             execution: responsesExecution, lane: .main, imageLog: log,
                             persona: turnPersona, editingRun: editingRun,
-                            patientRetry: mainPatientRetry
+                            patientRetry: mainPatientRetry, roomOwner: roomOwner
                         )
                     },
                     newestUnit: { transmitted in
@@ -713,6 +717,7 @@ extension ConversationManager {
                 )
                 response = recovered.response
                 noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
+                roomRequestAnswered(salvageRunId, history: requestHistory, rounds: requestRounds, recipient: roomOwner)
                 if !recovered.excluded.isEmpty {
                     try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                 }
@@ -1053,6 +1058,7 @@ extension ConversationManager {
                     await deliverBackgroundResultsIntoRound(runId: runID, into: &orderedToolResults,
                                                             currentRounds: toolInteractions,
                                                             nextRequestFollows: nextRequestFollows)
+                    if nextRequestFollows { attachRoomDelivery(run: runID, to: &orderedToolResults) }
                 }
 
                 // Deliver any user messages that arrived while this round ran.
@@ -1339,7 +1345,7 @@ extension ConversationManager {
                                 deferredMCPSummaries: lastDeferredSummaries.isEmpty ? nil : lastDeferredSummaries,
                                 execution: responsesExecution, lane: .main, imageLog: log,
                                 persona: turnPersona, editingRun: editingRun,
-                                patientRetry: mainPatientRetry
+                                patientRetry: mainPatientRetry, roomOwner: lastRoomOwner
                             )
                         },
                         newestUnit: { transmitted in
@@ -1357,6 +1363,7 @@ extension ConversationManager {
                         }
                     )
                     noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
+                    roomRequestAnswered(salvageRunId, history: finalHistory, rounds: finalForceInteractions, recipient: lastRoomOwner)
                     if !recovered.excluded.isEmpty {
                         try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                     }
@@ -1439,7 +1446,7 @@ extension ConversationManager {
                             deferredMCPSummaries: lastDeferredSummaries.isEmpty ? nil : lastDeferredSummaries,
                             execution: responsesExecution, lane: .main, imageLog: log,
                             persona: turnPersona, editingRun: editingRun,
-                            patientRetry: mainPatientRetry
+                            patientRetry: mainPatientRetry, roomOwner: lastRoomOwner
                         )
                     },
                     newestUnit: { transmitted in
@@ -1458,6 +1465,7 @@ extension ConversationManager {
                 )
                 response = recovered.response
                 noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
+                roomRequestAnswered(salvageRunId, history: finalHistory, rounds: finalForceInteractions, recipient: lastRoomOwner)
                 if !recovered.excluded.isEmpty {
                     try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                 }

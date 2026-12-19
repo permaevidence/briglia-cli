@@ -833,6 +833,7 @@ extension ConversationManager {
     func deliverMidTurnMessages(into results: inout [ToolResultMessage],
                                         backgroundStatus: HarnessBackgroundStatus? = nil) -> UInt64? {
         guard !pendingMidTurnMessages.isEmpty, !results.isEmpty else { return nil }
+        guard !pendingMidTurnMessages.contains(where: { $0.roomDelivery != nil }) else { return nil }
         let queued = pendingMidTurnMessages
         let delivered: Bool
         if MidTurnDelivery.typedAnnotationsEnabled {

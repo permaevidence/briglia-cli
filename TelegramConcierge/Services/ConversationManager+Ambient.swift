@@ -1514,7 +1514,10 @@ extension ConversationManager {
     /// history; the last one starts the turn (its context includes them all).
     func drainPendingAmbientTriggers() {
         guard activeRunId == nil, activeProcessingTask == nil, workHeldReason == nil else { return }
-        guard let trigger = pendingAmbientTriggers.last else { return }
+        guard let trigger = pendingAmbientTriggers.last else {
+            drainRoomWake()
+            return
+        }
         let queued = pendingAmbientTriggers
         pendingAmbientTriggers.removeAll()
         messages.append(contentsOf: queued)

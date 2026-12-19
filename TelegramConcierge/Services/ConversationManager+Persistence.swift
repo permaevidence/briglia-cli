@@ -365,8 +365,21 @@ extension ConversationManager {
         // duplicate the turn. Tool-call IDs are unique per call, so matching
         // ID sequences means the same interactions.
         let recoveredCallIds = interactions.flatMap { $0.assistantMessage.toolCalls.map(\.id) }
-        if let last = messages.last,
-           last.toolInteractions.flatMap({ $0.assistantMessage.toolCalls.map(\.id) }) == recoveredCallIds {
+        let replay = RoomDelivery.recovering(interactions, over: messages)
+        let batches = interactions.flatMap { $0.results.compactMap(\.roomDelivery) }
+        let alreadySaved: Bool
+        if batches.isEmpty {
+            alreadySaved = messages.last?.toolInteractions.flatMap { $0.assistantMessage.toolCalls.map(\.id) } == recoveredCallIds
+        } else {
+            // A later reply can now follow the saved round. Require matching
+            // peers on the same turn before discarding the whole checkpoint.
+            alreadySaved = messages.contains { message in
+                message.role == .assistant &&
+                message.toolInteractions.flatMap { $0.assistantMessage.toolCalls.map(\.id) } == recoveredCallIds &&
+                batches.allSatisfy { $0.missing(in: [message]).isEmpty }
+            }
+        }
+        if alreadySaved {
             if saveConversation() { clearTurnSalvageFile() }
             print("[ConversationManager] Turn salvage already present in history; skipping recovery")
             return
@@ -374,7 +387,7 @@ extension ConversationManager {
         let recovered = Message(
             role: .assistant,
             content: "⛔ Work interrupted by shutdown after \(interactions.count) operation\(interactions.count == 1 ? "" : "s").",
-            toolInteractions: interactions
+            toolInteractions: replay
         )
         messages.append(recovered)
         let recoveredSaved = saveConversation()

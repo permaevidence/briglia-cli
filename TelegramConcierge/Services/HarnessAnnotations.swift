@@ -177,21 +177,26 @@ enum ProviderToolResultRenderer {
     /// `chronology` is the request-wide cursor (day and offset context for
     /// the note). Callers that do not walk a whole request use the overload
     /// without it and get the bare note.
-    static func wireText(for result: ToolResultMessage, chronology: inout ChronologyCursor) throws -> String {
-        try wireText(for: result, note: result.completedAt.map { chronology.resultNote(at: $0) })
+    static func wireText(for result: ToolResultMessage, chronology: inout ChronologyCursor,
+                         roomOwner: AssistantRoom.ID? = nil) throws -> String {
+        try wireText(for: result, note: result.completedAt.map { chronology.resultNote(at: $0) }, roomOwner: roomOwner)
     }
 
     static func wireText(for result: ToolResultMessage) throws -> String {
-        try wireText(for: result, note: result.completedAt.map { ChronologyCursor.bareResultNote(at: $0) })
+        try wireText(for: result, note: result.completedAt.map { ChronologyCursor.bareResultNote(at: $0) },
+                     roomOwner: result.roomDelivery?.recipient)
     }
 
-    private static func wireText(for result: ToolResultMessage, note: String?) throws -> String {
+    private static func wireText(for result: ToolResultMessage, note: String?, roomOwner: AssistantRoom.ID?) throws -> String {
         var safeToolText = MarkerNeutralizer.escape(result.content)
         if let note {
             // Same bytes the legacy main-agent path produced when it appended
             // the note to the content itself (typed now, so history and
             // repeated serialization never carry it twice).
             safeToolText += "\n\n" + note
+        }
+        if let room = result.roomDelivery, room.recipient == roomOwner {
+            safeToolText += "\n\n" + room.wireText(topLevel: false)
         }
         guard !result.harnessAnnotations.isEmpty else { return safeToolText }
         // Rollback consistency (Codex round-1 finding 2): under the legacy
@@ -282,7 +287,7 @@ enum MidTurnDrainSupport {
         imagesDirectory: URL,
         documentsDirectory: URL
     ) -> HarnessAnnotation? {
-        guard !drained.isEmpty else { return nil }
+        guard !drained.isEmpty, drained.allSatisfy({ $0.roomDelivery == nil }) else { return nil }
         do {
             let nonce = try HarnessNonce.generate()
             return try HarnessAnnotation.makeDirectUserBatch(

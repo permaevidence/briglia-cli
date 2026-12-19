@@ -370,6 +370,10 @@ class ConversationManager: ObservableObject {
     /// the turn's trigger message is ambient. These start their own follow-up
     /// turn once the agent goes idle.
     var pendingAmbientTriggers: [Message] = [] { didSet { if oldValue.count != pendingAmbientTriggers.count { UpgradeWork.shared.changed() } } }
+    /// A projection owned by one main turn. Its durable copy lives in the
+    /// participant inbox, independent of user and email queue recovery.
+    var roomInFlight: (run: UUID, batch: RoomDelivery)?
+    var roomStopsInProgress = 0
 
     // MARK: Mid-turn early wake state (plan v7, release 1a)
     //

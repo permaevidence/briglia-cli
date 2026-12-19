@@ -162,7 +162,7 @@ struct ActiveTurnBudget {
         return max(n, round.measuredTokenCost ?? 0)
     }
     static func message(_ message: Message) -> Int {
-        var n = text(message.content) + 64 + message.toolInteractions.reduce(0) { $0 + round($1) }
+        var n = text(message.roomPromptText) + 64 + message.toolInteractions.reduce(0) { $0 + round($1) }
         n += message.mediaFileCount * (message.mediaPruned ? 256 : 8192)
         n += readable(message.finalReasoning) + readable(message.finalReasoningDetails)
         if message.responsesReplay != nil { n += 8192 }
@@ -236,7 +236,7 @@ extension OpenRouterService {
         // Only irreducible input may refuse a first request locally. Media,
         // replay and tool history remain conservative selection allowances;
         // without a provider measurement they cannot establish an overflow.
-        let fixedText = fixed + messages.reduce(0) { $0 + ActiveTurnBudget.text($1.content) + 64 }
+        let fixedText = fixed + messages.reduce(0) { $0 + ActiveTurnBudget.text($1.roomPromptText) + 64 }
         return (fixed + messages.reduce(0) { $0 + ActiveTurnBudget.message($1) }
                 + rounds.reduce(0) { $0 + ActiveTurnBudget.round($1) }, fixedText, scope)
     }

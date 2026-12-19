@@ -25,6 +25,9 @@ struct PreparedConversation {
     /// (`generateResponseWithTools`); never on a context, so no copy of a
     /// context carries it elsewhere. nil everywhere else.
     var patientRetry: PatientRetry? = nil
+    /// Only the main conversational loop admits live participant copies.
+    /// Summarizers can share its lane and tool schema without this identity.
+    var roomOwner: AssistantRoom.ID? = nil
 }
 
 /// Immutable configuration for one existing generateResponse invocation and all

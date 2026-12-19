@@ -1210,6 +1210,7 @@ actor OpenRouterService {
     /// we count the *post-compaction stub* size (~50 tokens) instead of the full
     /// body, because the pruner will compact them before they'd enter a chunk.
     func estimateTokens(for message: Message) -> Int {
+        if message.roomDelivery != nil { return 0 }
         var tokens: Int
         if Self.compressibleKinds.contains(message.kind),
            !message.content.hasPrefix("[Email archived]"),
@@ -1440,7 +1441,8 @@ actor OpenRouterService {
         imageLog: TransmittedImageLog? = nil,
         persona: PromptPersona? = nil,
         editingRun: EditingRun? = nil,
-        patientRetry: PatientRetry? = nil
+        patientRetry: PatientRetry? = nil,
+        roomOwner: AssistantRoom.ID? = nil
     ) async throws -> LLMResponse {
         // Phone polish §1.5: the backstop first, so that a turn after a
         // hand edit gets ProviderNotReady (and its text), not this
@@ -1481,6 +1483,7 @@ actor OpenRouterService {
         )
         conversation.imageLog = imageLog
         conversation.patientRetry = patientRetry
+        if context.lane == .main { conversation.roomOwner = roomOwner }
         let response: LLMResponse
         do {
             response = context.wireProtocol == .responses
@@ -1512,6 +1515,7 @@ actor OpenRouterService {
                 persona: persona, editing: context.editing, lane: lane
             )
             rebuilt.imageLog = imageLog
+            rebuilt.roomOwner = conversation.roomOwner
             do {
                 response = try await generateResponses(rebuilt, context: context)
                 if first { await editingRun.notify(GPTPatchRoute.transitionNotice) }

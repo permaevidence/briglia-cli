@@ -330,7 +330,7 @@ extension ConversationManager {
     }
 
     func estimatedPromptTokens(for message: Message, isLMStudio: Bool? = nil) -> Int {
-        var tokens = max(message.content.count / 4 + 1, 1)
+        var tokens = max(message.roomPromptText.count / 4 + 1, 1)
         tokens += message.activeTurnCompaction.map { ActiveTurnBudget.text($0.promptText) } ?? 0
         tokens += prunedContextSummaryTokens(for: message) + message.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         // Replayed final-response reasoning costs prompt tokens; keep the
@@ -350,6 +350,7 @@ extension ConversationManager {
         }
         for result in interaction.results {
             tokens += result.content.count / 4 + 20
+            tokens += (result.roomDelivery?.wireText(topLevel: false).count ?? 0) / 4
             // Rendered mid-turn annotations ride on the wire after the
             // content — count them so pruning decisions don't undercount
             // (MIDTURN_NONCE_PLAN §10.4).
@@ -391,6 +392,10 @@ extension ConversationManager {
         if let currentUserMessageId,
            let currentUser = (view ?? messages).first(where: { $0.id == currentUserMessageId }) {
             tokens += estimatedPromptTokens(for: currentUser, isLMStudio: isLMStudio)
+        }
+        if let batch = roomInFlight?.batch,
+           let joined = (view ?? messages).last(where: { $0.roomDelivery == batch }), joined.id != currentUserMessageId {
+            tokens += estimatedPromptTokens(for: joined, isLMStudio: isLMStudio)
         }
         return tokens
     }
@@ -539,6 +544,7 @@ extension ConversationManager {
         return (0..<stableEnd).filter { i in
             let msg = sourceMessages[i]
             guard msg.role == .user else { return false }
+            guard msg.roomDelivery == nil else { return false }
             guard Self.compressibleSyntheticKinds.contains(msg.kind) else { return false }
             return !msg.content.hasPrefix("[Email archived]")
                 && !msg.content.hasPrefix("[Subagent archived]")
@@ -721,6 +727,7 @@ extension ConversationManager {
         for i in 0..<stableEnd {
             let msg = messages[i]
             guard msg.role == .user else { continue }
+            guard msg.roomDelivery == nil else { continue }
             guard let stub = Self.archivedStub(kind: msg.kind, content: msg.content) else { continue }
 
             messages[i].content = stub
@@ -1337,7 +1344,8 @@ extension ConversationManager {
                 return
             }
             let checkpoint = try boundInterruptedCheckpoint(original)
-            let outcome = checkpoint.outcome(text: "⛔ Work interrupted by shutdown. Completed work and its snapshot have been preserved; tools were not restarted.")
+            var outcome = checkpoint.outcome(text: "⛔ Work interrupted by shutdown. Completed work and its snapshot have been preserved; tools were not restarted.")
+            outcome.toolInteractions = RoomDelivery.recovering(outcome.toolInteractions, over: messages)
             if !messages.contains(where: { $0.id == outcome.id }) { messages.append(outcome) }
             guard saveConversation() else { throw PruneArchiveStore.Failure("Recovery conversation save failed") }
             // (S7 correction round 4: the interrupted turn's record of phone

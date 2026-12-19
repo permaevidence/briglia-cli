@@ -109,12 +109,12 @@ extension AssistantRoom {
 
         func store(_ head: Head) throws { try Self.write(head, headFile) }
 
-        func locked<T>(_ body: (inout Head, [Member]) throws -> T) throws -> T {
+        func locked<T>(waitSeconds: Double = 10, _ body: (inout Head, [Member]) throws -> T) throws -> T {
             guard try Self.exists(registry.root, directory: true) else { throw Failure.unavailable }
             try Self.ensure(root)
             let url = root.appendingPathComponent("room.lock")
             _ = try Self.exists(url)
-            guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: 10) else { throw Failure.busy }
+            guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: waitSeconds) else { throw Failure.busy }
             defer { lock.release() }
 
             try Self.cleanTemps(root)
@@ -272,6 +272,33 @@ extension AssistantRoom {
             let queue = try entries(id, kinds: ["w", "n"])
             return Batch(messages: try queue.prefix(limit).map { try copy(id, $0.name) },
                          more: queue.count > limit, hasWake: queue.contains { $0.name.hasPrefix("w-") })
+        }
+
+        /// A wake must still get through behind a full page of FYIs. Select
+        /// by queue metadata before reading bodies. A turn opening naturally
+        /// can take either kind. A working turn takes only immediate requests.
+        func deliveryRows(_ id: ID, at point: DeliveryPoint, heldThrough: Int64) throws -> [Message] {
+            let queue = try entries(id, kinds: ["w", "n"])
+            let wakes = queue.filter { $0.seq > heldThrough && $0.name.hasPrefix("w-") }
+            guard point == .turn || !wakes.isEmpty else { return [] }
+            var rows: [Message] = []
+            var bytes = 0
+            for entry in (point == .round ? wakes : queue).prefix(RoomDelivery.limit) {
+                let row = try copy(id, entry.name)
+                bytes += row.text.utf8.count
+                if bytes > RoomDelivery.byteLimit { break }
+                rows.append(row)
+            }
+            if point == .idle, let wake = wakes.first, !rows.contains(where: { $0.seq == wake.seq }) {
+                let row = try copy(id, wake.name)
+                bytes = rows.reduce(row.text.utf8.count) { $0 + $1.text.utf8.count }
+                while rows.count == RoomDelivery.limit || bytes > RoomDelivery.byteLimit {
+                    guard let dropped = rows.popLast() else { throw Failure.damaged }
+                    bytes -= dropped.text.utf8.count
+                }
+                rows.append(row)
+            }
+            return rows
         }
 
         // A crash between saving history and ack can leave the very same

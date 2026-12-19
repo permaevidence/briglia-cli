@@ -24,9 +24,11 @@ extension OpenRouterService {
         // Request-wide chronology: day headers, time prefixes and dated tool
         // notes come from one cursor walked in emission order (Chronology.swift).
         var chronology = ChronologyCursor()
+        let roomOwner = conversation.roomOwner
 
         // Convert conversation messages, interleaving stored tool interactions
         for message in truncatedMessages {
+            if let batch = message.roomDelivery, batch.recipient != roomOwner { continue }
             // Tool run log messages are system metadata, not model output.
             // Sending them as "assistant" causes Claude to mimic the log format
             // instead of actually invoking tools.
@@ -67,7 +69,7 @@ extension OpenRouterService {
                         // (MIDTURN_NONCE_PLAN §8 step 12).
                         apiMessages.append(OpenRouterAPIMessage(
                             role: "tool",
-                            content: .text(try ProviderToolResultRenderer.wireText(for: result, chronology: &chronology)),
+                            content: .text(try ProviderToolResultRenderer.wireText(for: result, chronology: &chronology, roomOwner: roomOwner)),
                             toolCallId: result.toolCallId
                         ))
                         // Rejection marks and the image classifier apply here
@@ -178,7 +180,7 @@ extension OpenRouterService {
                 // typed text (.userText) stays byte-intact.
                 var textContent = message.kind == .userText
                     ? message.content
-                    : MarkerNeutralizer.escape(message.content)
+                    : MarkerNeutralizer.escape(message.roomPromptText)
                 if !textHints.isEmpty {
                     textContent = MarkerNeutralizer.escape(textHints.joined(separator: " ")) + " " + textContent
                 }
@@ -205,7 +207,7 @@ extension OpenRouterService {
                 // neutralize the reserved harness marker; the human's own
                 // typed text (.userText) stays byte-intact.
                 var textContent = (message.role == .user && message.kind != .userText)
-                    ? MarkerNeutralizer.escape(message.content)
+                    ? MarkerNeutralizer.escape(message.roomPromptText)
                     : message.content
 
                 // Add date header (if new day) and time prefix to text content
@@ -290,7 +292,7 @@ extension OpenRouterService {
                     // `result.content` (MIDTURN_NONCE_PLAN §8 step 12).
                     apiMessages.append(OpenRouterAPIMessage(
                         role: "tool",
-                        content: .text(try ProviderToolResultRenderer.wireText(for: result, chronology: &chronology)),
+                        content: .text(try ProviderToolResultRenderer.wireText(for: result, chronology: &chronology, roomOwner: roomOwner)),
                         toolCallId: result.toolCallId
                     ))
                 }

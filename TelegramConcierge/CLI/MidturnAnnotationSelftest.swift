@@ -518,6 +518,8 @@ struct MidturnAnnotationSelftest: AsyncParsableCommand {
 
         // MARK: 9. Repository invariant (runs when the source tree is available)
 
+        try AssistantRoomSelftest().roomWireChecks(golden)
+
         let repoRoot = Self.locateRepoRoot()
         if let repoRoot {
             var scanned = 0

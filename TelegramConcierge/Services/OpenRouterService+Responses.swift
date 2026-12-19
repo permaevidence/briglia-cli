@@ -12,6 +12,7 @@ extension OpenRouterService {
         // replay items, encrypted reasoning or provider item IDs: for an
         // assistant message the day header is a separate system item.
         var chronology = ChronologyCursor()
+        let roomOwner = conversation.roomOwner
         // Reserve ongoing work first. Bound historical native cache entries as
         // complete rounds; their canonical text/calls/results still replay.
         // Ciphertext size is never converted into a token estimate.
@@ -97,7 +98,7 @@ extension OpenRouterService {
                 }
             }
             for result in interaction.results {
-                let text = try ProviderToolResultRenderer.wireText(for: result, chronology: &chronology)
+                let text = try ProviderToolResultRenderer.wireText(for: result, chronology: &chronology, roomOwner: roomOwner)
                 // Render succeeded from typed state. Never infer receipt membership
                 // by looking for marker-like text in tool/media/model content.
                 for annotation in result.harnessAnnotations { nonces.insert(annotation.deliveryNonce) }
@@ -151,6 +152,7 @@ extension OpenRouterService {
         }
 
         for message in conversation.messages {
+            if let batch = message.roomDelivery, batch.recipient != roomOwner { continue }
             if message.role == .assistant {
                 if let summary = message.activeTurnCompaction {
                     input.append(ResponsesAdapter.message(role: "assistant", text: summary.promptText))
@@ -201,7 +203,7 @@ extension OpenRouterService {
                     hints.append(await documentPathHint(url: conversation.documentsDirectory.appendingPathComponent(name),
                         fileName: name, descriptor: "Document"))
                 }
-                let canonical = message.kind == .userText ? message.content : MarkerNeutralizer.escape(message.content)
+                let canonical = message.kind == .userText ? message.content : MarkerNeutralizer.escape(message.roomPromptText)
                 // A compaction summary is not an event: no header, no prefix,
                 // and it does not move the cursor (its creation time and the
                 // period it covers are stated inside it).

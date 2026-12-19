@@ -16,6 +16,8 @@ import Crypto
 extension ConversationManager {
 
     func stopActiveExecution(notify address: ChannelAddress? = nil) async {
+        roomStopsInProgress += 1
+        defer { roomStopsInProgress -= 1 }
         // 1. Cut off and persist FIRST (mid-turn early wake §3.9.1): the
         //    stop marker names every unsettled agent-started item, the
         //    stopped turn's trigger and every queued pre-stop user message,
@@ -86,6 +88,7 @@ extension ConversationManager {
             }
         }
         var markerFailure: String? = nil
+        stopRoomWakes()
         if !affected.isEmpty || !held.isEmpty || trigger != nil || heldQueueUnreadable || turnMarkerUnreadable {
             let entry = StopEntry(stopId: UUID(), at: Date(), stoppedTurnTriggerId: trigger,
                                   heldQueueMessageIds: held, heldNoteMessageId: UUID(),

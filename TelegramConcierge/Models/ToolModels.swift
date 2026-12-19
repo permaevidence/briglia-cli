@@ -569,6 +569,8 @@ struct ToolResultMessage: Codable {
     /// Additive optional field: absent in legacy JSON, omitted when empty so
     /// ordinary tool-result encoding is byte-identical to before.
     var harnessAnnotations: [HarnessAnnotation]
+    /// Peer data stays outside both ordinary output and direct-user blocks.
+    var roomDelivery: RoomDelivery? = nil
 
     /// When this result was delivered to the model: the completion time of the
     /// tool batch it belongs to (every result of one round carries the same
@@ -620,6 +622,7 @@ struct ToolResultMessage: Codable {
         case content
         case fileAttachmentReferences
         case harnessAnnotations
+        case roomDelivery
         case completedAt
         case outcomeBinding
         case deliveredCompletions
@@ -635,6 +638,7 @@ struct ToolResultMessage: Codable {
             try container.encode(harnessAnnotations, forKey: .harnessAnnotations)
         }
         try container.encodeIfPresent(completedAt, forKey: .completedAt)
+        try container.encodeIfPresent(roomDelivery, forKey: .roomDelivery)
         try container.encodeIfPresent(outcomeBinding, forKey: .outcomeBinding)
         if !deliveredCompletions.isEmpty {
             try container.encode(deliveredCompletions, forKey: .deliveredCompletions)
@@ -681,6 +685,8 @@ struct ToolResultMessage: Codable {
         // Lossy at the field boundary: a malformed recorded time is dropped
         // (the result then renders without a note), never a load failure.
         self.completedAt = (try? container.decodeIfPresent(Date.self, forKey: .completedAt)) ?? nil
+        if role == "tool", let batch = try? container.decode(RoomDelivery.self, forKey: .roomDelivery),
+           batch.valid { roomDelivery = batch }
         // Lossy like completedAt: a malformed binding leaves the result
         // unbound (it then proves nothing), never fails the history load.
         if container.contains(.outcomeBinding) {

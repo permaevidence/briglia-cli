@@ -756,7 +756,8 @@ extension ConversationManager {
     /// (`commitTurnRecord`); nil when the work holds no phone message, and
     /// the record is committed here (the shipped order: Telegram, the
     /// terminal, ambient turns, the resume, a recovered job's wake).
-    func startActiveProcessing(for userMessage: Message, record committed: TurnRecordCommit? = nil) {
+    func startActiveProcessing(for userMessage: Message, record committed: TurnRecordCommit? = nil,
+                               roomBatch: RoomDelivery? = nil) {
         guard activeRunId == nil, activeProcessingTask == nil else {
             print("[ConversationManager] Ignoring startActiveProcessing because a run is already active")
             return
@@ -809,6 +810,8 @@ extension ConversationManager {
         // its body first runs): a wipe or Mind import bumps it.
         let historyGeneration = archiveGeneration
         activeProcessingTask = Task { [weak self] in
+            // Setup recovery switches to full mode before the task runs.
+            self?.beginRoomTurn(run: runId, waking: roomBatch)
             await self?.runActiveProcessing(for: userMessage, runId: runId, historyGeneration: historyGeneration)
         }
     }
@@ -870,6 +873,7 @@ extension ConversationManager {
             // delivery; those still carried by unsaved history stay reserved
             // until a later save. Run-scoped: never a newer run's items.
             releaseRoundDeliveryReservations(ofRun: runId)
+            endRoomTurn(run: runId)
             // /stop visibility: this run's own phase record (run-keyed; a
             // newer run's entry is never touched).
             runPhases.removeValue(forKey: runId)

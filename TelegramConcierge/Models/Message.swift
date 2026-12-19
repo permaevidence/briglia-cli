@@ -142,6 +142,7 @@ struct Message: Identifiable, Codable, Equatable {
     // Origin classification for synthetic user messages — drives Watermark-time compression.
     // Default `.userText` means the user actually typed this and it must NEVER be compressed.
     var kind: MessageKind
+    var roomDelivery: RoomDelivery? = nil
 
     // Transport the message arrived on (user messages) — the turn's replies are
     // routed back to this address. nil for legacy messages and synthetic
@@ -178,7 +179,7 @@ struct Message: Identifiable, Codable, Equatable {
     /// otherwise a rough estimate (~4 chars/token + media + tool costs).
     var displayTokenCount: Int {
         if let measured = measuredTokens { return measured }
-        var tokens = max(content.count / 4, 1) + renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
+        var tokens = max(roomPromptText.count / 4, 1) + renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         tokens += demotedSummaryNotes.reduce(0) { $0 + $1.count / 4 }
         if let prunedContextSummary, !prunedContextSummary.isEmpty {
             tokens += prunedContextSummary.count / 4
@@ -199,6 +200,7 @@ struct Message: Identifiable, Codable, Equatable {
                     }
                     for result in interaction.results {
                         tokens += result.content.count / 4
+                        tokens += (result.roomDelivery?.wireText(topLevel: false).count ?? 0) / 4
                     }
                 }
             }
@@ -286,6 +288,7 @@ struct Message: Identifiable, Codable, Equatable {
     // MARK: - Codable (with backward compatibility)
     
     enum CodingKeys: String, CodingKey {
+        case roomDelivery
         case responsesReplay, pruneArchiveReferences, activeTurnCompaction
         case id, role, content, timestamp
         // New array fields
@@ -423,6 +426,18 @@ struct Message: Identifiable, Codable, Equatable {
         // Origin channel (new field, nil for old stored messages → falls back
         // to the last active channel at send time).
         originChannel = try? container.decodeIfPresent(ChannelAddress.self, forKey: .originChannel)
+        if role == .user, container.contains(.roomDelivery) {
+            // Even a broken room payload or an unknown kind must never fall
+            // back to a human message. Keep peer text out of legacy content.
+            if kind == .bashComplete, content == RoomDelivery.fallback, originChannel == nil,
+               let batch = try? container.decode(RoomDelivery.self, forKey: .roomDelivery),
+               batch.valid, batch.rows.first?.id == id {
+                roomDelivery = batch
+            }
+            kind = .bashComplete
+            content = RoomDelivery.fallback
+            originChannel = nil
+        }
     }
     
     func encode(to encoder: Encoder) throws {
@@ -478,6 +493,7 @@ struct Message: Identifiable, Codable, Equatable {
             try container.encode(kind, forKey: .kind)
         }
         try container.encodeIfPresent(originChannel, forKey: .originChannel)
+        try container.encodeIfPresent(roomDelivery, forKey: .roomDelivery)
     }
 
     // Manual Equatable — excludes toolInteractions (ToolInteraction is not Equatable)
@@ -504,6 +520,6 @@ struct Message: Identifiable, Codable, Equatable {
         lhs.demotedPruneSummaries == rhs.demotedPruneSummaries &&
         lhs.activeTurnCompaction == rhs.activeTurnCompaction &&
         lhs.providerRejectedImageFileNames == rhs.providerRejectedImageFileNames &&
-        lhs.kind == rhs.kind
+        lhs.kind == rhs.kind && lhs.roomDelivery == rhs.roomDelivery
     }
 }

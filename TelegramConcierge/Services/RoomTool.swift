@@ -163,8 +163,11 @@ struct RoomTool {
     let room: Room
     let text: RoomHistoryText
 
+    nonisolated(unsafe) static var currentForTesting: Room?
+
     static var current: Room? {
         guard MultiAssistant.context() != nil else { return nil }
+        if let currentForTesting { return currentForTesting }
         return try? Room.current()
     }
 

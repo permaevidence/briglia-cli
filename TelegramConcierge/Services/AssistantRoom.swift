@@ -173,9 +173,9 @@ struct AssistantRoom {
         return .idle
     }
 
-    func access<T>(asAssistant: Bool = false,
+    func access<T>(asAssistant: Bool = false, waitSeconds: Double = 10,
                    _ body: (inout Head, [Member], Member) throws -> T) throws -> T {
-        try disk.locked { head, members in
+        try disk.locked(waitSeconds: waitSeconds) { head, members in
             guard let me = members.first(where: { $0.id == owner }) else { throw Failure.unavailable }
             if asAssistant {
                 guard members.count > 1, let lease, lease.held, lease.sidecar.role == "assistant",
@@ -295,10 +295,15 @@ struct AssistantRoom {
         try access(asAssistant: true) { _, _, _ in
             let rows = try disk.pending(owner, limit: batch.messages.count).messages
             guard rows == batch.messages else { throw Failure.staleBatch }
-            try persist(rows)
-            try saveHistory(rows)
-            try disk.ack(owner, rows: rows, sent: false)
+            try commitDelivery(rows, persist: persist)
         }
+    }
+
+    /// Caller holds the room lock and has selected the rows under it.
+    func commitDelivery(_ rows: [Message], persist: ([Message]) throws -> Void) throws {
+        try persist(rows)
+        try saveHistory(rows)
+        try disk.ack(owner, rows: rows, sent: false)
     }
 
     func drops(limit: Int = 30) throws -> [Drop] {
