@@ -45,7 +45,7 @@ struct AssistantRoom {
         let wake: Bool
         var text: String     // empty only for a wiped shared row
 
-        func involves(_ id: ID) -> Bool {
+        func involves(_ id: AssistantRoom.ID) -> Bool {
             from.id == id || to.contains { $0.id == id }
         }
     }

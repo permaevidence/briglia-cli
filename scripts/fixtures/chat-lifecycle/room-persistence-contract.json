@@ -3,7 +3,7 @@
   "sha256": {
     "TelegramConcierge/Models/Message.swift": "892cfe6db3f69ddcca699e008bf283ca12af2d0c62ab454352a8b60f4efd4018",
     "TelegramConcierge/Models/ToolModels.swift": "84dbf7a68029b3da7cce2388f410e95a727abf337c67c1a797fb676129040d6b",
-    "TelegramConcierge/Services/AssistantRoom.swift": "a9095fe4bf4a19e7b1ef8e74752f36c1b275d0b6f0170232f31fadf68246c04c",
+    "TelegramConcierge/Services/AssistantRoom.swift": "202d047a43a22719c947e999ab494f32e945bd87c23f96ec03c3b97605dcbd1d",
     "TelegramConcierge/Services/ConversationManager.swift#declaration": "53b709e51efe69a0eeca2bff35671296cfd64c5810a2ddc71b0aed1005e4fa06",
     "TelegramConcierge/Services/HarnessAnnotations.swift": "d4e0df46d1acc8787cef31d522d0b71456f614166f9f22a4c761472221d5df5c",
     "TelegramConcierge/Services/OpenRouterService.swift#declaration": "51272020cb6063053dc3d5831c878acf9f440945b1925200cc6e5259e6efd804",
