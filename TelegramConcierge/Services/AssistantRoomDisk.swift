@@ -9,6 +9,68 @@ extension AssistantRoom {
     struct Counter: Codable {
         var total: Int64 = 0
         var seen: Int64 = 0
+
+        // One byte per log row since the first counted message, ending at
+        // head.last and trimmed with head.first. Zero skips participation
+        // and absence. Both other states occupy a historical ordinal.
+        static let unread: UInt8 = 1
+        static let dismissed: UInt8 = 2
+        var window: Data? = Data() // absent on older heads
+
+        // The historical prefix can also advance via markOthersRead(through:).
+        // Reading newest first leaves holes above that prefix.
+        func badge() -> (count: Int, through: Int64) {
+            var ordinal = total
+            var through = total
+            var count = 0
+            for state in (window ?? Data()).reversed() where state != 0 {
+                if ordinal <= seen { break }
+                ordinal -= 1
+                if state == Self.unread {
+                    count += 1
+                    through = ordinal
+                }
+            }
+            return (count, through)
+        }
+
+        mutating func append(other: Bool, retained: Int) {
+            if other { total += 1 }
+            window?.append(other ? Self.unread : 0)
+            if let count = window?.count, count > retained { window?.removeFirst(count - retained) }
+        }
+
+        mutating func dismiss(_ seq: Int64, last: Int64) -> Bool {
+            guard seq > 0, seq <= last, let end = window?.endIndex else { return false }
+            let index = end - 1 - Int(last - seq)
+            guard let start = window?.startIndex, index >= start, window?[index] == Self.unread else { return false }
+            window?[index] = Self.dismissed
+            return true
+        }
+    }
+
+    func unreadOthersCount() throws -> Int {
+        try access { head, _, _ in
+            if try disk.migrateCounters(&head) { try disk.store(head) }
+            return head.counters[owner.key]?.badge().count ?? 0
+        }
+    }
+
+    func acknowledgeOthers(_ sequences: [Int64], checkCancellation: () throws -> Void) throws {
+        try access(asAssistant: true) { head, _, _ in
+            guard head.counters[owner.key] != nil else { return }
+            let migrated = try disk.migrateCounters(&head)
+            var changed = false
+            for seq in sequences {
+                if head.counters[owner.key]?.dismiss(seq, last: head.last) == true { changed = true }
+            }
+            guard changed || migrated else { return }
+            if changed, let counter = head.counters[owner.key] {
+                head.counters[owner.key]?.seen = counter.badge().through
+            }
+            try checkCancellation()
+            try disk.store(head)
+        }
     }
 
     struct Retry: Codable {
@@ -121,7 +183,10 @@ extension AssistantRoom {
             guard head.version == 1, head.first >= 1, head.last >= 0, head.last < Int64.max,
                   head.first <= head.last + 1, head.bytes >= 0, head.known.allSatisfy(\.valid),
                   head.reset.isSubset(of: head.known),
-                  head.counters.values.allSatisfy({ $0.seen >= 0 && $0.seen <= $0.total && $0.total <= head.last })
+                  head.counters.values.allSatisfy({
+                      $0.seen >= 0 && $0.seen <= $0.total && $0.total <= head.last &&
+                      Int64($0.window?.count ?? 0) <= head.last - head.first + 1
+                  })
             else { throw Failure.damaged }
             return head
         }
@@ -157,6 +222,29 @@ extension AssistantRoom {
             return try body(&head, members)
         }
 
+        // Old heads know only the number of unacknowledged messages.
+        // Recover that suffix once after redo, stopping at retention or
+        // the generation's watermark. Wiped rows still used an ordinal.
+        func migrateCounters(_ head: inout Head) throws -> Bool {
+            var remaining: [ID: Int64] = [:]
+            for id in head.known {
+                guard let counter = head.counters[id.key], counter.window == nil else { continue }
+                guard head.last - head.first < Int64(AssistantRoom.logRecordLimit) else { throw Failure.damaged }
+                remaining[id] = counter.total - counter.seen
+                head.counters[id.key]?.window = Data(count: Int(head.last - head.first + 1))
+            }
+            guard !remaining.isEmpty else { return false }
+            for seq in (head.first..<(head.last + 1)).reversed() {
+                if remaining.values.allSatisfy({ $0 == 0 }) { break }
+                let row = try logRow(seq)
+                for id in head.known where (remaining[id] ?? 0) > 0 && !row.involves(id) {
+                    remaining[id, default: 0] -= 1
+                    head.counters[id.key]?.window?[Int(seq - head.first)] = row.text.isEmpty ? Counter.dismissed : Counter.unread
+                }
+            }
+            return true
+        }
+
         func retry(_ id: ID, _ token: String) throws -> Retry? {
             let dir = keys(id)
             let file = dir.appendingPathComponent(token)
@@ -180,6 +268,7 @@ extension AssistantRoom {
             let row = retry.row(text)
             let size = try MultiAssistant.encoder.encode(row).count
             guard size <= byteLimit else { throw Failure.invalidRequest }
+            _ = try migrateCounters(&head)
             let previous = head.first
             while head.bytes > byteLimit - size || row.seq - head.first >= Int64(recordLimit) {
                 guard head.first <= head.last, try Self.exists(log, directory: true),
@@ -193,7 +282,13 @@ extension AssistantRoom {
             head.last = row.seq
             for member in members {
                 if !head.known.contains(member.id) { head.known.append(member.id) }
-                if !row.involves(member.id) { head.counters[member.id.key, default: Counter()].total += 1 }
+            }
+            // Advance even temporarily inactive generations to keep sequence
+            // offsets aligned. Publish the entire window in the append redo.
+            for id in head.known {
+                let other = members.contains { $0.id == id } && !row.involves(id)
+                guard other || head.counters[id.key] != nil else { continue }
+                head.counters[id.key, default: Counter()].append(other: other, retained: Int(row.seq - head.first + 1))
             }
             head.change = .append(retry, text: text, previousFirst: previous)
             // Still under room.lock. Everything above is local to this
@@ -390,9 +485,15 @@ extension AssistantRoom {
             head.bytes = 0
             for seq in head.first..<(head.last + 1) {
                 var row = try logRow(seq)
-                if row.from.id == id && !row.text.isEmpty {
-                    row.text = ""
-                    try Self.write(row, segment(seq))
+                if row.from.id == id {
+                    // Also repeat on redo after the body was already blanked.
+                    for peer in head.known where peer != id {
+                        _ = head.counters[peer.key]?.dismiss(seq, last: head.last)
+                    }
+                    if !row.text.isEmpty {
+                        row.text = ""
+                        try Self.write(row, segment(seq))
+                    }
                 }
                 head.bytes += try Data(contentsOf: segment(seq)).count
             }

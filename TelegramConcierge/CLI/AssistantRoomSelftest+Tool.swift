@@ -51,6 +51,112 @@ extension AssistantRoomSelftest {
         try toolSend(Fixture(root.appendingPathComponent("send")))
         try toolRead(Fixture(root.appendingPathComponent("read")))
         try toolHostile(Fixture(root.appendingPathComponent("hostile")))
+        try badgePages(Fixture(root.appendingPathComponent("badge-pages")))
+        try badgeRetention(Fixture(root.appendingPathComponent("badge-retention"), records: 3))
+        try badgeByteEviction(Fixture(root.appendingPathComponent("badge-bytes"), bytes: 24 * 1024))
+        try badgeRecovery(Fixture(root.appendingPathComponent("badge-recovery"), records: 2))
+    }
+
+    private func badgePages(_ f: Fixture) throws {
+        let a = try f.open(0), b = try f.open(1), c = try f.open(2), d = try f.open(3)
+        let zero = "Room: 0 new messages for other assistants"
+        let one = "Room: 1 new message for other assistants"
+        let latest = #"{"action":"read","limit":1}"#
+        let all = #"{"action":"read"}"#
+        _ = try a.send(to: ["Birch"], text: "for Birch", wake: false, key: "first")
+        try check("received-only and authored rows never count", RoomTool.status(b) == zero && RoomTool.status(a) == zero)
+        _ = try a.send(to: ["Cedar"], text: "for Cedar", wake: true, key: "second")
+        let page = try invoke(c, latest)
+        try check("latest addressed row leaves older traffic for others unread",
+                  page.contains("for Cedar") && !page.contains("for Birch") && page.contains("before=2") &&
+                  RoomTool.status(c) == one)
+        let older = try invoke(c, #"{"action":"read","before":2,"limit":1}"#)
+        try check("older unfiltered page clears just the displayed row",
+                  older.contains("for Birch") && RoomTool.status(c) == zero)
+
+        _ = try invoke(d, latest)
+        let reopened = try f.open(3)
+        _ = try invoke(reopened, latest)
+        _ = try invoke(d, #"{"action":"read","seq":1}"#)
+        _ = try invoke(d, #"{"action":"read","containing":"Birch"}"#)
+        _ = try invoke(d, #"{"action":"read","after":0,"limit":1}"#)
+        try check("duplicate latest, lookup, search and partial forward page preserve the older hole",
+                  RoomTool.status(reopened) == one)
+        let full = try invoke(reopened, all)
+        try check("full read closes the gap across leases",
+                  full.contains("for Birch") && full.contains("for Cedar") && RoomTool.status(d) == zero)
+
+        let large = String(repeating: "x", count: 8_000)
+        _ = try a.send(to: ["Birch"], text: large, wake: false, key: "large1")
+        _ = try a.send(to: ["Birch"], text: large, wake: false, key: "large2")
+        let bounded = try invoke(c, all)
+        try check("byte-limited page skips the fetched row that did not fit",
+                  bounded.contains("before=4") && !bounded.contains("Peer #3 ") && RoomTool.status(c) == one)
+        _ = try invoke(d, #"{"action":"read","after":3}"#)
+        try check("forward page reaching the tail cannot consume a skipped row", RoomTool.status(d) == one)
+        let lock = c.disk.root.appendingPathComponent("room.lock")
+        do {
+            _ = try invoke(c, #"{"action":"read","before":4}"#) {
+                if ProfileFileLock.probe(lock) == .live { throw CancellationError() }
+            }
+            throw Failure("read missed cancellation under the room lock")
+        } catch is CancellationError {}
+        try check("cancel at badge commit preserves the unseen row", RoomTool.status(c) == one)
+        try a.wipe()
+        try check("wiped bodies leave no unread placeholders", RoomTool.status(c) == zero && RoomTool.status(d) == zero)
+    }
+
+    private func badgeRetention(_ f: Fixture) throws {
+        let a = try f.open(0), c = try f.open(2), d = try f.open(3)
+        for n in 1...6 {
+            _ = try a.send(to: ["Birch"], text: "line \(n)", wake: false, key: "\(n)")
+        }
+        let three = "Room: 3 new messages for other assistants"
+        try check("three readable messages versus six historical messages",
+                  try RoomTool.status(d) == three && d.others().unseen == 6)
+        try c.markOthersRead(through: 4)
+        try check("historical watermark excludes the retained seen prefix", try c.unreadOthersCount() == 2)
+        // Encode a pre-window head. Only the retained suffix is recoverable.
+        try a.access { head, _, _ in
+            head.counters[c.owner.key]?.window = nil
+            head.counters[d.owner.key]?.window = nil
+            try a.disk.store(head)
+        }
+        try check("legacy migration respects retention and each generation's watermark",
+                  try f.open(2).unreadOthersCount() == 2 && RoomTool.status(d) == three)
+        var appended = false
+        let page = try tool(d).read(.init(before: 6, limit: 1), user: false) {
+            guard !appended else { return }
+            appended = true
+            _ = try a.send(to: ["Birch"], text: "concurrent", wake: false, key: "7")
+        }
+        try check("eviction during acknowledgement preserves both neighbors of the displayed row",
+                  try page.contains("line 5") && !page.contains("concurrent") &&
+                  d.read().messages.map(\.seq) == [5, 6, 7] && d.unreadOthersCount() == 2)
+        _ = try invoke(d, #"{"action":"read","before":6,"limit":1}"#)
+        try check("acknowledging the same retained row twice is harmless", try d.unreadOthersCount() == 2)
+        _ = try a.send(to: ["Cedar"], text: "next", wake: false, key: "8")
+        try check("evicting a read row preserves the other unread rows", RoomTool.status(d) == three)
+        try Room.Disk.remove(a.disk.segment(6))
+        try check("normal status reads only metadata even with an inaccessible log segment", RoomTool.status(d) == three)
+    }
+
+    private func badgeByteEviction(_ f: Fixture) throws {
+        let a = try f.open(0), c = try f.open(2)
+        let first = String(repeating: "x", count: 10_000)
+        let second = String(repeating: "y", count: Room.maxTextBytes)
+        _ = try a.send(to: ["Birch"], text: first, wake: false, key: "first")
+        var appended = false
+        let page = try tool(c).read(.init(), user: false) {
+            guard !appended else { return }
+            appended = true
+            _ = try a.send(to: ["Birch"], text: second, wake: false, key: "second")
+        }
+        try check("an evicted page cannot acknowledge the row that replaced it",
+                  try page.contains("Peer #1 ") && c.read().messages.map(\.seq) == [2] && c.unreadOthersCount() == 1)
+        let opened = try invoke(c, #"{"action":"read"}"#)
+        try check("opening an oversized row counts once even when it needs a continuation",
+                  try opened.contains("seq=2 offset=") && c.unreadOthersCount() == 0)
     }
 
     private func toolValidation(_ f: Fixture) throws {

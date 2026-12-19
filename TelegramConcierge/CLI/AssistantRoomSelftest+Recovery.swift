@@ -2,6 +2,37 @@ import Foundation
 import Dispatch
 
 extension AssistantRoomSelftest {
+    func badgeRecovery(_ f: Fixture) throws {
+        let a = try f.open(0), c = try f.open(2)
+        _ = try a.send(to: ["Birch"], text: "evict", wake: false, key: "first")
+        _ = try a.send(to: ["Cedar"], text: "addressed", wake: false, key: "second")
+        try interrupted({ $0.hasSuffix("/log/3.json") }) {
+            _ = try a.send(to: ["Birch"], text: "retry", wake: false, key: "third")
+        }
+        let reopened = try f.open(2)
+        try check("append redo commits retention and the new badge together",
+                  try reopened.unreadOthersCount() == 1 && reopened.read().messages.map(\.seq) == [2, 3])
+        _ = try a.send(to: ["Birch"], text: "retry", wake: false, key: "third")
+        try interrupted({ $0.hasSuffix("/head.json") }) {
+            try reopened.acknowledgeOthers([3], checkCancellation: {})
+        }
+        try check("failed badge publication leaves the row unread once", try f.open(2).unreadOthersCount() == 1)
+        try interrupted(afterRename: true, { $0.hasSuffix("/head.json") }) {
+            try c.acknowledgeOthers([3], checkCancellation: {})
+        }
+        _ = try a.send(to: ["Birch"], text: "later", wake: false, key: "fourth")
+        try reopened.acknowledgeOthers([3], checkCancellation: {})
+        try check("retry after uncertain publication leaves the later row unread", try c.unreadOthersCount() == 1)
+        f.doc.records[2] = Fixture.member("c", "Cedar", 33)
+        try f.publish()
+        let replacement = try f.open(2)
+        try check("replacement starts with an empty badge", try replacement.unreadOthersCount() == 0)
+        _ = try a.send(to: ["Birch"], text: "new generation", wake: false, key: "fifth")
+        try check("stale handle cannot acknowledge a replacement's badge",
+                  try refuses(.unavailable) { try c.acknowledgeOthers([4], checkCancellation: {}) } &&
+                  replacement.unreadOthersCount() == 1)
+    }
+
     func lifecycle(_ f: Fixture) throws {
         let a = try f.open(0), b = try f.open(1), c = try f.open(2)
         let first = try a.send(to: ["Birch", "Cedar"], text: "original", wake: true, key: "one")

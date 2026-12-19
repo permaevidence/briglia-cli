@@ -54,9 +54,6 @@ extension RoomTool {
 
     func read(_ query: Query, user: Bool, checkCancellation: () throws -> Void) throws -> String {
         let filter = try filter(query)
-        // Capture *before* reading. New arrivals can never be acknowledged
-        // by a page that did not have a chance to include them.
-        let snapshot = user ? nil : try room.others()
         let page: Room.Page
         if let seq = query.seq {
             page = try room.read(after: seq - 1, limit: 1)
@@ -104,16 +101,18 @@ extension RoomTool {
         let result = MarkerNeutralizer.escape(([header] + lines).joined(separator: "\n"))
         guard result.utf8.count <= (user ? Self.userBytes : Self.pageBytes) else { throw Room.Failure.invalidRequest }
         try checkCancellation()
-        if let snapshot {
-            // Opening the current log clears its badge. Searching, paging
-            // through older rows, viewing a specific body and /room do not.
-            let currentLog = query.seq == nil && query.before == nil &&
-                query.from == nil && query.to == nil && query.containing == nil
+        if !user {
+            // Use the rendered prefix, excluding lookahead and rows that
+            // missed the byte budget. An opened row can have a continuation.
+            let unfiltered = query.seq == nil && query.from == nil && query.to == nil && query.containing == nil
             do {
-                if snapshot.unseen > 0, currentLog, shown.map(\.seq).max() == page.latest {
-                    try room.markOthersRead(through: snapshot.total)
+                if unfiltered, !forward || shown.last?.seq == page.latest {
+                    let others = shown.filter { !$0.involves(room.owner) && !$0.text.isEmpty }.map(\.seq)
+                    if !others.isEmpty { try room.acknowledgeOthers(others, checkCancellation: checkCancellation) }
                 }
                 if !drops.isEmpty { try room.acknowledgeDrops(Array(drops.prefix(4))) }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // A failed barrier may already have consumed some notices.
                 // Return the rendered page even on an uncertain acknowledgement.
