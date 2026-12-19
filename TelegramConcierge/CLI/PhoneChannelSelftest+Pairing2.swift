@@ -1,3 +1,4 @@
+import ArgumentParser
 import BrigliaLink
 import Foundation
 import NIOCore
@@ -548,6 +549,85 @@ extension PhoneChannelSelftest {
                   "\(String(describing: busyEN)) \(String(describing: busyIT)) \(String(describing: other))")
         await menuPhoneAuthority(log)
         await menuPhoneSwitch(log)
+        pairingConfirmation(log)
+    }
+
+    @MainActor
+    private static func pairingConfirmation(_ log: TransportLog) {
+        let warning = "Only pair with someone you trust. This assistant can read all messages in the shared room, including those addressed to other assistants. It may also be able to read files on this computer."
+        func terminal(_ args: [String], extra: Bool, answer: String?) -> (made: Bool, events: [String], text: String) {
+            var events = [String](), text = ""
+            guard let command = try? PhoneCommand.parse(args) else { return (false, ["parse failed"], "") }
+            let result = command.beginPairing(isExtra: extra, read: {
+                events.append("read")
+                return answer
+            }, write: { line in
+                if line.contains(warning) { events.append("warning") }
+                text += line
+            }, request: { body in
+                let action = body["action"] as? String ?? ""
+                events.append(action)
+                if action == "status" { return ["status": ["phones": [["id": "existing", "name": "Phone"]]]] }
+                return ["ok": true, "payload": "test-code"]
+            })
+            let made = result?.known == Set(["existing"]) && result?.reply["payload"] as? String == "test-code"
+            return (made, events, text)
+        }
+        let main = terminal(["pair"], extra: false, answer: nil)
+        let accepted = terminal(["pair"], extra: true, answer: " YES ")
+        let scripted = terminal(["pair", "--yes", "--no-wait"], extra: true, answer: nil)
+        log.check("ME16 main pairs directly, extra asks once before making a code, explicit --yes skips input",
+                  main.made && main.events == ["status", "pair"] && main.text.isEmpty
+                    && accepted.made && accepted.events == ["warning", "read", "status", "pair"]
+                    && accepted.text.contains("Show pairing code") && accepted.text.contains("Cancel")
+                    && scripted.made && scripted.events == ["warning", "status", "pair"] && scripted.text == warning + "\n")
+        let refusals: [String?] = [nil, "", "cancel", "no", "yes please"]
+        let closed = refusals.allSatisfy { answer in
+            let cancelled = terminal(["pair", "--no-wait"], extra: true, answer: answer)
+            return !cancelled.made && cancelled.events == ["warning", "read"]
+        }
+        log.check("ME17 with --no-wait, EOF, blank, cancellation and unexpected input all stop before the first request", closed)
+
+        let assistant = MenuPhoneStandIn()
+        var live = MenuEnvironment()
+        live.language = "en"
+        live.phone.enabled = { true }
+        live.phone.saved = { (true, .default) }
+        live.phone.remote = { assistant.answer($0) }
+        live.phone.switchState = { MenuPhoneStandIn.runningOn }
+        live.phone.isExtra = false
+        let first = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
+        log.check("ME18 the main menu needs no confirmation to pair",
+                  first.phoneStatus()?["pair_warning"] == nil && first.phoneAction("phone_pair", [:])?.0 == true && assistant.serial == 1)
+
+        live.phone.isExtra = true
+        let extra = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
+        extra.now = { Date(timeIntervalSince1970: 0) }
+        let prompt = extra.phoneStatus()?["pair_warning"] as? String
+        let refused = extra.phoneAction("phone_pair", [:])
+        let cancelled = extra.phoneAction("phone_pair", ["pair_confirmation": "cancel"])
+        log.check("ME19 the extra menu refuses a missing or cancelled choice and leaves another page's code alone",
+                  prompt == warning && refused?.0 == false && refused?.1 == warning && cancelled?.0 == false
+                    && extra.phoneCode == nil && assistant.serial == 1 && assistant.pairingOpen)
+        let confirm = ["pair_confirmation": "show_code"]
+        let made = extra.phoneAction("phone_pair", confirm)
+        let request = assistant.requests.last
+        let shown = (extra.phoneStatus()?["code"] as? [String: Any])?["payload"] as? String
+        let polled = (extra.phoneStatus()?["code"] as? [String: Any])?["payload"] as? String
+        _ = extra.phoneAction("phone_pair_cancel", [:])
+        let retry = extra.phoneAction("phone_pair", [:])
+        log.check("ME23 confirmation makes one code, stays out of the phone request and is needed again after cancellation",
+                  made?.0 == true && request?["action"] as? String == "pair" && request?.count == 1
+                    && shown != nil && shown == polled
+                    && retry?.0 == false && extra.phoneCode == nil && assistant.serial == 2 && !assistant.pairingOpen)
+        live.language = "it"
+        let italian = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:])).phoneStatus()?["pair_warning"] as? String
+        live.phone.enabled = { false }
+        let hidden = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
+        log.check("ME24 localized warning and no pairing through a hidden settings card even with confirmation",
+                  italian?.contains("persona di cui ti fidi") == true && italian?.contains("stanza condivisa") == true
+                    && italian?.contains("altri assistenti") == true && italian?.contains("file su questo computer") == true
+                    && hidden.phoneAction("phone_pair", confirm)?.0 == false && assistant.serial == 2)
     }
 
     /// PHONE_MENU_DEFAULT_ON_PLAN §3.3: the switch's action and the pages

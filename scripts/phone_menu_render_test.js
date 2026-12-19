@@ -108,6 +108,43 @@ const words = {
   for (const lang of ['en', 'it']) {
     const w = words[lang];
     {
+      const state = { posts: [], status: () => Object.assign(baseStatus(lang, true, null), { assistants: { cards: [], max: 8 } }), act: () => ({}) };
+      const s = await session(state);
+      await s.click('assistant-add');
+      check(`${lang}: Add an assistant describes the shared room and who can read messages`,
+            !!s.el('assistant-create') && s.text().includes(lang === 'it' ? 'stanza condivisa' : 'shared room')
+              && s.text().includes(lang === 'it' ? 'indirizzati ad altri assistenti' : 'addressed to other assistants'));
+    }
+    for (const phones of [[], PHONES]) {
+      const warning = lang === 'it' ? 'Avviso di abbinamento' : 'Pairing warning';
+      const phone = { running: true, switch_running: ON, phones, known: true, pair_warning: warning };
+      const state = { posts: [], status: () => baseStatus(lang, true, phone), act: req => {
+        if (req.action === 'phone_pair') phone.code = { payload: 'test-code', qr: ['1'], seconds_left: 600 };
+        if (req.action === 'phone_pair_cancel') delete phone.code;
+        return {};
+      } };
+      const s = await session(state);
+      const label = `${lang}: extra assistant with ${phones.length} paired phones`;
+      const quiet = !s.text().includes(warning);
+      await s.click('phone-pair');
+      const show = s.el('phone-pair-show'), dismiss = s.el('phone-pair-dismiss');
+      check(label + ' asks before making a code', quiet && s.text().includes(warning) && !state.posts.length && !s.el('phone-pairing')
+            && show && show.textContent === (lang === 'it' ? 'Mostra codice di abbinamento' : 'Show pairing code')
+            && dismiss && dismiss.textContent === (lang === 'it' ? 'Annulla' : 'Cancel'));
+      await s.click('phone-pair-dismiss');
+      check(label + ' cancels locally', !state.posts.length && !s.text().includes(warning) && !!s.el('phone-pair'));
+      await s.click('phone-pair');
+      await s.click('phone-pair-show');
+      const box = s.el('phone-code-text');
+      check(label + ' sends one confirmation and shows the code without asking again', state.posts.length === 1
+            && state.posts[0].action === 'phone_pair' && state.posts[0].pair_confirmation === 'show_code'
+            && box && box.value === 'test-code' && !s.text().includes(warning));
+      await s.click('phone-pair-cancel');
+      await s.click('phone-pair');
+      check(label + ' asks again on re-pair', state.posts.length === 2 && state.posts[1].action === 'phone_pair_cancel'
+            && s.text().includes(warning) && !s.el('phone-pairing'));
+    }
+    {
       const s = await session({ posts: [], status: () => baseStatus(lang, false, { running: false }), act: () => ({}) });
       check(`${lang}: Briglia stopped — the card says Briglia must run, and offers no button`, !!s.el('phone-section') && s.text().includes(w.stopped) && !s.el('phone-pair') && !s.el('phone-reset'), s.text().slice(0, 300));
     }

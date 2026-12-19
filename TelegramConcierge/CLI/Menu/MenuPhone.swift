@@ -31,6 +31,8 @@ struct MenuPhoneEnvironment {
     /// opened for another assistant: that page's remote would be the first
     /// assistant's, so it points at the assistant's own menu instead.
     var enabled: () -> Bool = { !MenuChild.active }
+    /// The profile serving this menu owns the phone link.
+    var isExtra = AssistantProfile.isExtra
     /// The running assistant's phone surface
     /// (`ConversationManager.phoneRemote`); nil when no assistant runs.
     var remote: (([String: Any]) -> [String: Any])?
@@ -51,6 +53,12 @@ struct MenuPhoneEnvironment {
 }
 
 extension MenuWorkflow {
+    private var phonePairWarning: String? {
+        guard env.phone.isExtra else { return nil }
+        return L(PhoneCommand.pairingWarning,
+                 "Esegui l’abbinamento solo con una persona di cui ti fidi. Questo assistente può leggere tutti i messaggi nella stanza condivisa, compresi quelli indirizzati ad altri assistenti. Potrebbe anche essere in grado di leggere i file su questo computer.")
+    }
+
     /// The `phone` block of the page status (PHONE_MENU_DEFAULT_ON_PLAN §3.3).
     /// `saved` is the saved choice; `switch_running` and `pending` come from
     /// the running assistant's own answer; the pairing status is asked only
@@ -81,6 +89,7 @@ extension MenuWorkflow {
         out["pending"] = state["pending"] as? Bool ?? false
         out["applies_on_restart"] = state["applies_on_restart"] as? Bool ?? runningOn
         guard runningOn else { return out }
+        if let warning = phonePairWarning { out["pair_warning"] = warning }
         if let code = phoneCode {
             let open = out["pairing_open"] as? Bool ?? false
             let ids = ((out["phones"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
@@ -178,6 +187,11 @@ extension MenuWorkflow {
         }
         switch action {
         case "phone_pair":
+            // Only the menu consumes this choice. Never save it or forward
+            // it to the phone link, even when replacing an existing code.
+            if let warning = phonePairWarning, body["pair_confirmation"] as? String != "show_code" {
+                return (false, warning)
+            }
             let before = ((remote(["action": "status"])["status"] as? [String: Any])?["phones"] as? [[String: Any]] ?? [])
                 .compactMap { $0["id"] as? String }
             let reply = try change(["action": "pair"])

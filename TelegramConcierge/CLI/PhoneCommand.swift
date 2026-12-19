@@ -25,7 +25,7 @@ struct PhoneCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "With unpair: also tell the phone to erase its chat when it is next online (for a lost phone; Briglia keeps trying for 30 days)")
     var erase = false
 
-    @Flag(name: .long, help: "With reset: do not ask for confirmation")
+    @Flag(name: .long, help: "Skip confirmation for reset or for pairing a phone with an additional assistant")
     var yes = false
 
     @Flag(name: .long, help: "With pair: print the code and return at once, without waiting for the phone")
@@ -306,10 +306,34 @@ struct PhoneCommand: AsyncParsableCommand {
     static let untrackedCodeWords =
         "This code is no longer tracked here. It may still work until its ten minutes are over; to be sure, run briglia phone pair again for a new one."
 
-    private func pair() async throws {
-        guard let before = Self.ask(["action": "status"]) else { throw ExitCode(1) }
+    static let pairingWarning = "Only pair with someone you trust. This assistant can read all messages in the shared room, including those addressed to other assistants. It may also be able to read files on this computer."
+
+    /// Ask before taking the snapshot and making a code, including with
+    /// --no-wait. Keep the warning off stdout for scripts that read the code.
+    func beginPairing(
+        isExtra: Bool = AssistantProfile.isExtra,
+        read: () -> String? = { readLine() },
+        write: (String) -> Void = { FileHandle.standardError.write(Data($0.utf8)) },
+        request: ([String: Any]) -> [String: Any]? = { PhoneCommand.ask($0) }
+    ) -> (known: Set<String>, reply: [String: Any])? {
+        if isExtra {
+            write(Self.pairingWarning + "\n")
+            if !yes {
+                write("Show pairing code (type yes) / Cancel (press Enter) ")
+                guard read()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "yes" else {
+                    write("Pairing cancelled.\n")
+                    return nil
+                }
+            }
+        }
+        guard let before = request(["action": "status"]) else { return nil }
         let known = Set(Self.phones(before).map(\.id))
-        guard let reply = Self.ask(["action": "pair"]) else { throw ExitCode(1) }
+        guard let reply = request(["action": "pair"]) else { return nil }
+        return (known, reply)
+    }
+
+    private func pair() async throws {
+        guard let (known, reply) = beginPairing() else { throw ExitCode(1) }
         guard reply["ok"] as? Bool == true, let payload = reply["payload"] as? String else {
             print(reply["message"] as? String ?? "The pairing code could not be made.")
             throw ExitCode(1)

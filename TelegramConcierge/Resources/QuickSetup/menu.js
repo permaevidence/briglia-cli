@@ -367,7 +367,7 @@
   // Present only when the status has a `phone` block (the experimental
   // switch is on). Pairing starts here, on the computer: the phone scans
   // the code. Everything is done by the running Briglia.
-  var phoneConfirm = null;      // { kind: 'remove' | 'erase' | 'reset', id, name }
+  var phoneConfirm = null;      // { kind: 'pair' | 'remove' | 'erase' | 'reset' | 'off', pairing? }
   function qrPicture(rows) {
     var ns = 'http://www.w3.org/2000/svg', quiet = 4, side = rows.length + 2 * quiet;
     var s = document.createElementNS(ns, 'svg');
@@ -547,9 +547,22 @@
       (R.list || []).length ? h('div', { class: 'small', id: 'phone-relay-list', text: (R.list || []).join(' · ') }) : null,
       relayAddress, h('div', { class: 'acts' }, relayActs)]));
     var actions = [];
-    if (!P.code) {
+    if (!P.code && P.pair_warning && phoneConfirm && phoneConfirm.kind === 'pair') {
+      kids.push(h('div', { class: 'notice warn', id: 'phone-pair-warning' }, [h('div', {}, [
+        h('div', { text: P.pair_warning }),
+        h('div', { class: 'acts' }, [
+          h('button', { class: 'btn primary small', type: 'button', id: 'phone-pair-show', disabled: inflight > 0 || !!P.held,
+            onclick: function () { phoneConfirm = null; act('phone_pair', { pair_confirmation: 'show_code' }, 'phone'); } },
+            [T('Show pairing code', 'Mostra codice di abbinamento')]),
+          h('button', { class: 'btn ghost small', type: 'button', id: 'phone-pair-dismiss',
+            onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])])])]));
+    } else if (!P.code) {
       actions.push(h('button', { class: 'btn secondary', type: 'button', id: 'phone-pair', disabled: inflight > 0 || !!P.held,
-        onclick: function () { local.phone = { notice: null }; phoneConfirm = null; act('phone_pair', {}, 'phone'); } },
+        onclick: function () {
+          local.phone = { notice: null };
+          if (P.pair_warning) { phoneConfirm = { kind: 'pair' }; render(); return; }
+          phoneConfirm = null; act('phone_pair', {}, 'phone');
+        } },
         ['+ ' + (phones.length ? T('Pair another phone', 'Abbina un altro telefono') : T('Pair a phone', 'Abbina un telefono'))]));
     }
     if (phoneConfirm && phoneConfirm.kind === 'reset') {
@@ -661,6 +674,8 @@
       h('h1', { text: T('Add an assistant', 'Aggiungi un assistente') }),
       h('p', { class: 'lead', text: T('Each assistant is a separate Briglia with its own Telegram bot, memory, reminders and settings. They all run at the same time.',
         'Ogni assistente è un Briglia a sé, con il suo bot Telegram, la sua memoria, i suoi promemoria e le sue impostazioni. Funzionano tutti insieme.') }),
+      h('p', { class: 'small', text: T('Assistants on this computer can write to each other in a shared room. Each assistant can read every message in the room, including those addressed to other assistants.',
+        'Gli assistenti su questo computer possono scriversi in una stanza condivisa. Ogni assistente può leggere tutti i messaggi nella stanza, compresi quelli indirizzati ad altri assistenti.') }),
       notice('assistants'),
       h('div', { class: 'input-wrap' }, [h('label', { text: T('A starting point (optional)', 'Un punto di partenza (facoltativo)') }), templates]),
       h('div', { class: 'input-wrap' }, [h('label', { for: 'assistant-name', text: T('Its name', 'Il suo nome') }), h('div', { class: 'input-row' }, [nameIn])]),
