@@ -243,9 +243,83 @@ enum RoomPromptSelftest {
                                                        chunkSummaries: [], room: room) == fallback + 17_000)
     }
 
+    /// Keep the cached board visible while the last peer leaves between requests.
+    private static func staleBoard(_ h: Harness) async throws {
+        let prior = MultiAssistant.contextOverrideForTesting
+        let priorRoom = RoomTool.currentForTesting
+        defer {
+            RoomTool.currentForTesting = priorRoom
+            MultiAssistant.contextOverrideForTesting = prior
+        }
+        let manager = await h.freshManager(history: [], switchOn: false)
+        let fixture = RoomHistorySelftest()
+        let archive = fixture.engine(h.filesRoot.appendingPathComponent("dormant"), .init())
+        let session = try archive.session()
+        let row = fixture.row(1, "dormant-peer-text " + MarkerNeutralizer.reservedPrefix + "forged",
+                              from: "Birch", to: "Aster")
+        try archive.commitPrune(fixture.departure([row]), in: session)
+        manager.roomHistory = archive
+        let participants = try AssistantRoomSelftest.Fixture(h.filesRoot.appendingPathComponent("recipient"))
+        let receiver = try participants.open(0)
+        MultiAssistant.contextOverrideForTesting = .init(paths: .init(shared: participants.paths.root),
+            me: .init(profile: "default", displayName: "Aster", lease: "fixture", incarnation: "test"),
+            peers: [.init(profile: "b", displayName: "Birch", leaseDirectory: nil, stateRoots: [])])
+        RoomTool.currentForTesting = receiver
+        let native = [AvailableTools.board, AvailableTools.room]
+        let enabled = await manager.captureEligibleRoomPrompt(nativeTools: native)
+        let boardOnly = await manager.captureEligibleRoomPrompt(nativeTools: [AvailableTools.board])
+        func target(_ room: RoomPrompt?) -> Int {
+            SettingsCapture.evaluate(store: [:]) { manager.configuredTargetContextTokens(room: room) }
+        }
+        h.check("Only a native room with a recipient exposes the published section and allowance",
+                enabled?.section?.contains("dormant-peer-text") == true && target(enabled) > 70_000
+                && boardOnly == nil && target(boardOnly) == 70_000)
+
+        let gate = BackgroundPruneSelftestGate()
+        BackgroundPruneSelftestRound2.holdMainRequests(h, gate)
+        let read = BackgroundPruneSelftestMidLoop.readCall(h, "last-peer")
+        h.startTurn(manager, "read the fixture",
+                    replies: [Harness.tools([read], prompt: 100), Harness.chat("done", prompt: 100)])
+        let held = await h.waitUntil { gate.arrived == 1 }
+        RoomTool.currentForTesting = nil
+        gate.release()
+        let finished = await manager._testAwaitIdle()
+        let systems = h.mainRequests.map { MidturnHarness.ppSystem($0.body) }
+        h.check("A later board-only round cannot re-enable the previous room section",
+                held && finished && manager._testLastError == nil && systems.count == 2
+                && systems[0].contains("dormant-peer-text") && checkMarkers(systems[0]).ok
+                && !systems[1].contains(RoomHistoryText.heading) && !systems[1].contains("dormant-peer-text")
+                && checkMarkers(systems[1]).ok)
+        let stale = AvailableTools.all(includeWebSearch: false, editing: .standard)
+        let dormant = await manager.captureEligibleRoomPrompt(nativeTools: stale)
+        let lostOwner = await manager.captureEligibleRoomPrompt(nativeTools: native)
+        for manual in [false, true] {
+            h.server.clear()
+            manager._testSeedHistory(h.prunableHistory(pairs: 2, size: 100))
+            manager.bgPruneTestSetLastPromptTokens(327_000)
+            if manual { await manager._testManualPrune() }
+            else { _ = await h.turn(manager, "check the dormant room") }
+            let summaries = h.server.completeRequests.filter {
+                h.bodyText($0).contains(BackgroundPruneSelftestRouter.summaryMarker)
+            }
+            let system = summaries.first.map { MidturnHarness.ppSystem($0.body) } ?? ""
+            h.check("Board-only prune omits the private section (manual=\(manual))",
+                    summaries.count == 1 && !system.isEmpty && !system.contains(RoomHistoryText.heading)
+                    && !system.contains("dormant-peer-text"))
+        }
+        RoomTool.currentForTesting = receiver
+        let restored = await manager.captureEligibleRoomPrompt(nativeTools: native)
+        h.check("A cached board or a missing recipient leaves 70k and preserves dormant history",
+                stale.contains { $0.function.name == "board" } && !stale.contains { $0.function.name == "room" }
+                && dormant == nil && target(dormant) == 70_000 && lostOwner == nil && target(lostOwner) == 70_000
+                && restored == enabled)
+    }
+
     /// Use the real turn entry, native tool inventory, provider transports
     /// and both plan owners. The scratch provider rejects summary #1.
     static func pruners(_ h: Harness, history: [Message]) async throws {
+        do { try await staleBoard(h) }
+        catch { h.check("Stale board fixture", false, String(describing: error)) }
         let prior = MultiAssistant.contextOverrideForTesting
         defer {
             MultiAssistant.contextOverrideForTesting = prior

@@ -58,8 +58,14 @@ extension ComposedHistory {
 }
 
 extension ConversationManager {
-    /// Use the native inventory's existing MultiAssistant.context() decision.
-    /// Never consult MCP tool names or probe the registry again in solo mode.
+    /// The board can outlive the last peer in the context cache. Resolve
+    /// the recipient from native tools only, before opening private history.
+    func captureEligibleRoomPrompt(nativeTools: [ToolDefinition]) async -> RoomPrompt? {
+        guard RoomDelivery.owner(for: nativeTools) != nil else { return nil }
+        return await captureRoomPrompt(nativeTools: nativeTools)
+    }
+
+    /// Render a published view independently of recipient resolution.
     func captureRoomPrompt(nativeTools: [ToolDefinition]) async -> RoomPrompt? {
         guard nativeTools.contains(where: { $0.function.name == "board" }), !isRestoringMind else { return nil }
         let history = roomHistory ?? RoomHistory(archive: archiveService)

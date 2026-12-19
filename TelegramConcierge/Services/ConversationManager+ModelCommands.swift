@@ -1503,7 +1503,7 @@ extension ConversationManager {
             editing: idleEditing
         )
         let toolsForSummary = nativeTools + mainMcpTools
-        let room = await captureRoomPrompt(nativeTools: nativeTools)
+        let room = await captureEligibleRoomPrompt(nativeTools: nativeTools)
         let persona = room?.section == nil ? nil : PromptPersona.live().withRoom(room)
         let targetTokens = configuredTargetContextTokens(room: room)
         let mandatoryEstimate = try? await openRouterService.activeTurnRequestEstimate(messages: [], rounds: [],

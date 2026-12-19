@@ -272,7 +272,7 @@ extension ConversationManager {
         // Freeze the section with the initial inventory. A later solo
         // round must also omit a previously captured section.
         try roomHistory?.flushCommit()
-        let initialRoom = await captureRoomPrompt(nativeTools: initialNativeTools)
+        let initialRoom = await captureEligibleRoomPrompt(nativeTools: initialNativeTools)
         var roomEnabled = initialRoom != nil
         var room: RoomPrompt? { roomEnabled ? publishedRoom(initialRoom) : nil }
         var turnPersona: PromptPersona { persona.withRoom(room) }
@@ -492,7 +492,7 @@ extension ConversationManager {
             )
             let toolsForRound = nativeTools + mainMcpTools
             let roomOwner = RoomDelivery.owner(for: nativeTools)
-            roomEnabled = nativeTools.contains { $0.function.name == "board" }
+            roomEnabled = roomOwner != nil
             lastRoomOwner = roomOwner
             lastToolsForRound = toolsForRound
             lastDeferredSummaries = deferredSummaries
