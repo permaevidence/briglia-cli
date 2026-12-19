@@ -1224,6 +1224,12 @@ def _section_room_history():
           and result.stdout.splitlines()[-1:] == ["Room history checks passed"],
           f"rc={result.returncode} stdout={result.stdout[-2500:]!r} stderr={result.stderr[-2500:]!r}")
 
+    result = run_selftest([os.path.abspath(ADA), "__room-mind-transfer-selftest"], capture_output=True,
+                          text=True, timeout=600)
+    check("room-mind-transfer-selftest", result.returncode == 0
+          and result.stdout.splitlines()[-1:] == ["Room Mind transfer checks passed"],
+          f"rc={result.returncode} stdout={result.stdout[-2500:]!r} stderr={result.stderr[-2500:]!r}")
+
 
 @section("cache-boundary")
 def _section_cache_boundary():
