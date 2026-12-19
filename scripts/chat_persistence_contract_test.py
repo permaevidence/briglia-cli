@@ -69,6 +69,9 @@ class ContractTests(unittest.TestCase):
                 dest = tree / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes((ROOT / name).read_bytes())
+            # The current candidate also requires the two room source files.
+            for name in contract.ROOM_FILES:
+                (tree / name).write_bytes((ROOT / name).read_bytes())
             verify(tree)
             path = tree / 'TelegramConcierge/Models/Message.swift'
             text = path.read_text()
@@ -178,10 +181,13 @@ class DiscoveryWordingTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.tree = Path(folder.name)
+        # These literal hashes and the reversal to GPT patch require the exact
+        # v0.2.85 inputs. Only the historical test setup needs Git history.
+        revision = '49b7b511fb4d207762bc6bab276dee7e740f2167'
         for name in FILES + list(REGIONS):
             dest = self.tree / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes((ROOT / name).read_bytes())
+            dest.write_bytes(subprocess.check_output(['git', 'show', revision + ':' + name], cwd=ROOT))
         self.path = self.tree / FILES[1]
         self.candidate = self.path.read_bytes()
         self.assertEqual(self.candidate.count(self.after), 1)
@@ -264,6 +270,161 @@ class DiscoveryWordingTests(unittest.TestCase):
                     manifest.read_text.return_value = json.dumps(reference)
                     with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
                         verify(self.tree)
+
+
+class RoomPersistenceTests(DiscoveryWordingTests):
+    """Run the same migration mutations on real room bytes. Only the raw
+    digest and the outcome of restoring the old sentence differ from v0.2.85."""
+
+    delivery = 'TelegramConcierge/Services/RoomDelivery.swift'
+    rows = 'TelegramConcierge/Services/AssistantRoom.swift'
+
+    def setUp(self):
+        import grep_description_migration as migration
+        self.before, self.after = migration.BEFORE, migration.AFTER
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tree = Path(folder.name)
+        names = FILES + list(REGIONS) + [self.delivery, self.rows]
+        self.sources = {name: (ROOT / name).read_bytes() for name in names}
+        for name, data in self.sources.items():
+            dest = self.tree / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        self.path = self.tree / FILES[1]
+        self.candidate = self.path.read_bytes()
+        self.assertEqual(self.candidate.count(self.after), 1)
+        self.assertNotIn(self.before, self.candidate)
+
+    def test_raw_digest_and_intact_original(self):
+        import hashlib
+        from chat_wire_baseline import SOURCE
+        raw = digest(self.sources.__getitem__)
+        self.assertEqual(set(raw), set(FILES) | {name + '#declaration' for name in REGIONS})
+        self.assertEqual(raw[FILES[1]], '84dbf7a68029b3da7cce2388f410e95a727abf337c67c1a797fb676129040d6b')
+        room = json.loads(contract.ROOM_MANIFEST.read_text())
+        self.assertEqual(room['source'], SOURCE)
+        extra = {name: hashlib.sha256(self.sources[name]).hexdigest() for name in (self.delivery, self.rows)}
+        self.assertEqual(room['sha256'], {**raw, **extra})
+        with patch('subprocess.Popen', side_effect=AssertionError('verify must work without Git')):
+            verify(self.tree)
+        for name, data in self.sources.items():
+            self.assertEqual((self.tree / name).read_bytes(), data, name)
+        restored = self.candidate.replace(self.after, self.before, 1)
+        self.assertEqual(hashlib.sha256(restored).hexdigest(),
+                         '657317ae4c5ac771c2328585e4a82b975ea12034e22d8f5628e2827417252e71')
+        self.path.write_bytes(restored)
+        with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+            verify(self.tree)
+
+    def test_both_manifests_are_required_in_full(self):
+        for slot in ('ROOM_MANIFEST', 'GPT_PATCH_MANIFEST'):
+            original = getattr(contract, slot)
+            reference = json.loads(original.read_text())
+            hashes = reference['sha256']
+            alternate = self.tree / original.name
+            # No other historical slot can authorize either half of the chain.
+            with patch.object(contract, slot, alternate), patch.object(contract, 'P2_MANIFEST', original):
+                with self.subTest(slot=slot, case='absent'), self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                    verify(self.tree)
+                alternate.write_text(json.dumps(reference))
+                verify(self.tree)
+                cases = {
+                    'source': {**reference, 'source': 'wrong-source'},
+                    'missing source': {'sha256': hashes},
+                    'missing map': {'source': reference['source']},
+                    'extra key': {**reference, 'sha256': {**hashes, 'unexpected': '0' * 64}},
+                }
+                for key, value in hashes.items():
+                    incomplete = dict(hashes)
+                    del incomplete[key]
+                    cases['missing ' + key] = {**reference, 'sha256': incomplete}
+                    for label, wrong in [('changed', '0' * 64), ('short', value[:-1]), ('long', value + '0')]:
+                        cases[label + ' ' + key] = {**reference, 'sha256': {**hashes, key: wrong}}
+                for case, candidate in cases.items():
+                    with self.subTest(slot=slot, case=case):
+                        alternate.write_text(json.dumps(candidate))
+                        with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                            verify(self.tree)
+
+    def test_room_manifest_cannot_authorize_a_widened_reversal(self):
+        import hashlib
+        widened = self.after + b' '
+        edited = self.candidate.replace(self.after, widened, 1)
+        self.path.write_bytes(edited)
+        room = json.loads(contract.ROOM_MANIFEST.read_text())
+        room['sha256'][FILES[1]] = hashlib.sha256(edited).hexdigest()
+        alternate = self.tree / 'room.json'
+        alternate.write_text(json.dumps(room))
+        with patch.object(contract, 'ROOM_MANIFEST', alternate), patch('grep_description_migration.AFTER', widened):
+            with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                verify(self.tree)
+
+    def test_room_manifest_cannot_rebaseline_a_declaration(self):
+        name = 'TelegramConcierge/Services/SubagentSessionRegistry.swift'
+        start = REGIONS[name][0].encode()
+        data = self.sources[name]
+        self.assertEqual(data.count(start), 1)
+        (self.tree / name).write_bytes(data.replace(start, start + b'\n        var silentOptional: String? = nil', 1))
+        raw = digest(lambda path: (self.tree / path).read_bytes())
+        room = json.loads(contract.ROOM_MANIFEST.read_text())
+        key = name + '#declaration'
+        self.assertNotEqual(room['sha256'][key], raw[key])
+        room['sha256'][key] = raw[key]
+        alternate = self.tree / 'room.json'
+        alternate.write_text(json.dumps(room))
+        with patch.object(contract, 'ROOM_MANIFEST', alternate):
+            with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                verify(self.tree)
+
+    def test_missing_room_sources_and_malformed_manifest(self):
+        for name in (self.delivery, self.rows):
+            with self.subTest(name=name):
+                path = self.tree / name
+                path.unlink()
+                with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                    verify(self.tree)
+                path.write_bytes(self.sources[name])
+        alternate = self.tree / 'room.json'
+        with patch.object(contract, 'ROOM_MANIFEST', alternate):
+            for text in ('{', 'null', '[]', '{}'):
+                with self.subTest(text=text):
+                    alternate.write_text(text)
+                    with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                        verify(self.tree)
+
+    def test_each_file_and_declaration_rejects_one_byte(self):
+        for name, data in self.sources.items():
+            with self.subTest(name=name):
+                # Insert inside each guarded region, including the promoted spelling.
+                offset = len(data)
+                if name in REGIONS:
+                    anchor = (START_I if name == cmp.MAIN else REGIONS[name][0]).encode()
+                    self.assertEqual(data.count(anchor), 1)
+                    offset = data.index(anchor) + len(anchor)
+                path = self.tree / name
+                path.write_bytes(data[:offset] + b' ' + data[offset:])
+                with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                    verify(self.tree)
+                path.write_bytes(data)
+
+    def test_optional_fields_in_carriers_and_nested_rows(self):
+        for name, anchor in (
+            (FILES[0], b'struct Message: Identifiable, Codable, Equatable {'),
+            (FILES[1], b'struct ToolResultMessage: Codable {'),
+            (self.delivery, b'struct RoomDelivery: Codable, Equatable {'),
+            (self.rows, b'struct ID: Hashable, Codable {'),
+            (self.rows, b'struct Member: Codable, Equatable {'),
+            (self.rows, b'struct Message: Codable, Equatable, Identifiable {'),
+        ):
+            with self.subTest(anchor=anchor):
+                data = self.sources[name]
+                self.assertEqual(data.count(anchor), 1)
+                path = self.tree / name
+                path.write_bytes(data.replace(anchor, anchor + b'\n        var silentOptional: String? = nil', 1))
+                with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                    verify(self.tree)
+                path.write_bytes(data)
 
 
 if __name__ == '__main__': unittest.main()

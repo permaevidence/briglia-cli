@@ -21,6 +21,10 @@ CHRONOLOGY_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/chronology-persist
 WEB_SUBAGENT_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/web-subagent-persistence-contract.json'
 ORPROVIDER_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/orprovider-persistence-contract.json'
 GPT_PATCH_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/gpt-patch-persistence-contract.json'
+ROOM_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/room-persistence-contract.json'
+ROOM_FILES = ['TelegramConcierge/Services/RoomDelivery.swift', 'TelegramConcierge/Services/AssistantRoom.swift']
+_TOOL_MODELS_ROOM = '84dbf7a68029b3da7cce2388f410e95a727abf337c67c1a797fb676129040d6b'
+_TOOL_MODELS_ROOM_BEFORE_DISCOVERY = '657317ae4c5ac771c2328585e4a82b975ea12034e22d8f5628e2827417252e71'
 _TOOL_MODELS_0284 = '270183317f9b37326d91d1260e43bb4ceb6b3423aa013d59c30b30cd3f4167d4'
 _TOOL_MODELS_DISCOVERY = '4ef41485a0cd50c1e05f0ae60a5cf08114812b99a2da04f5d3663e9f9221fd2e'
 FILES = ['TelegramConcierge/Models/Message.swift', 'TelegramConcierge/Models/ToolModels.swift',
@@ -106,6 +110,39 @@ def _positions(text, needle):
 def _count(text, needle):
     return text.count(needle)
 
+
+def _reverse_discovery(tool_models):
+    from grep_description_migration import AFTER, BEFORE
+    if tool_models.count(AFTER) != 1 or BEFORE in tool_models:
+        raise RuntimeError('Invalid grep description migration in ' + FILES[1])
+    return hashlib.sha256(tool_models.replace(AFTER, BEFORE, 1)).hexdigest()
+
+
+def _room_reference(root, current, tool_models, source):
+    # Require the complete raw candidate before reversing even the grep sentence.
+    # Keep the new files out of digest() so historical trees need neither file.
+    failure = 'Persisted model contract changed (nil fields count): room'
+    try:
+        room = json.loads(ROOM_MANIFEST.read_text())
+        extra = {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in ROOM_FILES}
+    except (OSError, ValueError) as error:
+        raise RuntimeError(failure) from error
+    if (not isinstance(room, dict) or room.get('source') != source
+            or room.get('sha256') != {**current, **extra}):
+        raise RuntimeError(failure)
+    if _reverse_discovery(tool_models) != _TOOL_MODELS_ROOM_BEFORE_DISCOVERY:
+        raise RuntimeError('Grep description migration did not restore pre-discovery room ' + FILES[1])
+
+    # The three declarations were unchanged. Carry their actual digests into
+    # the independent GPT patch comparison and pin all three pre-room files.
+    return {
+        **current,
+        FILES[0]: 'ede6d4122232db43ffa9b6aa31d58c81d9a4b65daf39916f6d524a2d4657bbfc',
+        FILES[1]: _TOOL_MODELS_0284,
+        FILES[2]: 'eb5b8169c68bd4fea5d9a4c4e99da47178a059a0fd8b9ba1640222f0c98a51e3',
+    }
+
+
 def verify(root=ROOT):
     from chat_wire_baseline import SOURCE
     frozen = json.loads(MANIFEST.read_text())
@@ -118,11 +155,11 @@ def verify(root=ROOT):
     # P0 remains immutable. P2's additive optional fields have a separate exact
     # candidate manifest, reviewed with the P2 implementation, never a rewritten
     # baseline. Raw no-Responses fixture bytes must still match the old binary.
-    if current[FILES[1]] == _TOOL_MODELS_DISCOVERY:
-        from grep_description_migration import AFTER, BEFORE
-        if tool_models.count(AFTER) != 1 or BEFORE in tool_models:
-            raise RuntimeError('Invalid grep description migration in ' + FILES[1])
-        original = hashlib.sha256(tool_models.replace(AFTER, BEFORE, 1)).hexdigest()
+    if current[FILES[1]] == _TOOL_MODELS_ROOM:
+        comparison = _room_reference(root, current, tool_models, SOURCE)
+        manifests = (GPT_PATCH_MANIFEST,)
+    elif current[FILES[1]] == _TOOL_MODELS_DISCOVERY:
+        original = _reverse_discovery(tool_models)
         if original != _TOOL_MODELS_0284:
             raise RuntimeError('Grep description migration did not restore v0.2.84 ' + FILES[1])
         comparison = {**current, FILES[1]: original}
