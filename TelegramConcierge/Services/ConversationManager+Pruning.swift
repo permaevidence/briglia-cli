@@ -35,13 +35,14 @@ extension ConversationManager {
            let value = Int(raw), value >= 5000 {
             return value
         }
-        // Only the increment may be clipped. Leave a useful gap below the
-        // trigger even if a large batch of wakes has yet to be chunked.
         let base = defaultTargetContextTokens
         guard let room else { return base }
         let allowance = room.tokens()
         guard allowance > 0 else { return base }
         let limit = maximum ?? configuredMaxContextTokens()
+        // Headroom is a fallback only for an unreachable target. Background
+        // admission still checks the independent provider ceiling.
+        if base + allowance < limit { return base + allowance }
         let minimum = base + BackgroundPruneCeiling.minimumHeadroom
         guard limit > minimum else { return base }
         return base + min(limit - minimum, allowance)
@@ -394,7 +395,7 @@ extension ConversationManager {
             tokens += estimatedPromptTokens(for: currentUser, isLMStudio: isLMStudio)
         }
         if let batch = roomInFlight?.batch,
-           let joined = (view ?? messages).last(where: { $0.roomDelivery == batch }), joined.id != currentUserMessageId {
+           let joined = (view ?? messages).last(where: { batch.overlaps($0.roomDelivery) }), joined.id != currentUserMessageId {
             tokens += estimatedPromptTokens(for: joined, isLMStudio: isLMStudio)
         }
         return tokens
@@ -500,6 +501,22 @@ extension ConversationManager {
         return max(summary.count / 4, 1) + demoted
     }
 
+    /// A joining FYI can follow the trigger. Keep the whole live suffix
+    /// out of the manifest, including media and synthetic script output.
+    func pruneSelection(_ source: [Message], total: Int, target: Int, trigger: UUID?, local: Bool)
+        -> (plan: PrunePlan, boundary: Int, compressed: [Int]) {
+        let triggerIndex = trigger.flatMap { id in source.firstIndex { $0.id == id } }
+        // The ordinary solo path retains its existing media policy. A room
+        // trigger or a joining FYI keeps the whole triggering message.
+        let protectedIndex = triggerIndex.flatMap { index in
+            source[index...].contains(where: { $0.roomDelivery != nil }) ? index : nil
+        }
+        let plan = buildPrunePlan(for: source, totalTokens: total, targetTokens: target,
+                                  protectedIndex: protectedIndex, providerIsLMStudio: local)
+        let boundary = min(plan.pruningBoundary, max(0, source.count - 1), triggerIndex ?? source.count)
+        return (plan, boundary, compressibleUserMessageIndices(upToIndex: boundary, in: source))
+    }
+
     func buildPrunePlan(
         for sourceMessages: [Message],
         totalTokens initialTotalTokens: Int,
@@ -515,9 +532,10 @@ extension ConversationManager {
         for i in 0..<sourceMessages.count {
             guard totalTokens > targetTokens else { break }
             pruningBoundary = i + 1
-            guard i != protectedIndex else { continue }
+            if let protectedIndex, i >= protectedIndex { break }
+            guard !awaitingRoomReply(sourceMessages[i]) else { continue }
             if i < sourceMessages.count - 1, let batch = sourceMessages[i].roomDelivery,
-               batch.recipient == roomOwner, batch != roomInFlight?.batch {
+               batch.recipient == roomOwner {
                 totalTokens -= batch.wireText(topLevel: true).count / 4
                 continue
             }
@@ -550,9 +568,9 @@ extension ConversationManager {
         let owner = sourceMessages.prefix(stableEnd).contains(where: { $0.roomDelivery != nil }) ? RoomTool.current?.owner : nil
         return (0..<stableEnd).filter { i in
             let msg = sourceMessages[i]
-            guard msg.role == .user else { return false }
+            guard msg.role == .user, !awaitingRoomReply(msg) else { return false }
             if let batch = msg.roomDelivery {
-                return batch.recipient == owner && batch != roomInFlight?.batch
+                return batch.recipient == owner
             }
             guard !RoomConversation.carrier(msg) else { return false }
             guard Self.compressibleSyntheticKinds.contains(msg.kind) else { return false }
@@ -738,9 +756,8 @@ extension ConversationManager {
         var count = 0
         for i in 0..<stableEnd {
             let msg = messages[i]
-            guard msg.role == .user else { continue }
-            if let batch = msg.roomDelivery {
-                guard selected.contains(i), batch != roomInFlight?.batch else { continue }
+            guard selected.contains(i), msg.role == .user, !awaitingRoomReply(msg) else { continue }
+            if msg.roomDelivery != nil {
                 messages[i].roomDelivery = nil
                 messages[i].measuredTokens = nil
                 count += 1
@@ -1057,10 +1074,16 @@ extension ConversationManager {
         try Task.checkCancellation()
         guard activeRunId == runID else { throw CancellationError() }
         let fixed = before - original.retainedInteractions.reduce(0) { $0 + ActiveTurnBudget.round($1) } + ActiveTurnBudget.summaryAllowance
+        let pendingRoom = roomInFlight?.batch
         let count = budget.prefixCount(rounds: original.retainedInteractions, fixed: fixed,
-            target: target, pendingNonce: inFlightMidTurnBatch?.nonce)
-        guard count > 0 else { throw PruneArchiveStore.Failure("Context is full and no completed prefix can be compacted safely; work retained") }
+            target: target, pendingNonce: inFlightMidTurnBatch?.nonce, pendingRoom: pendingRoom)
         let prefix = Array(original.retainedInteractions.prefix(count))
+        let protectedRound = original.retainedInteractions.firstIndex { round in
+            round.results.contains { pendingRoom?.overlaps($0.roomDelivery) == true }
+        }
+        guard count > 0 || protectedRound != nil else {
+            throw PruneArchiveStore.Failure("Context is full and no completed prefix can be compacted safely; work retained")
+        }
         let callIDs = prefix.flatMap { $0.assistantMessage.toolCalls.map(\.id) }
         // Checkpoint references to canonical users may only follow a checked
         // save. Maintenance never acknowledges or restores an ordinary receipt.
@@ -1089,34 +1112,55 @@ extension ConversationManager {
             alternateMessages: history, trigger: "active-turn-compaction", removedIDs: [], removedCallIDs: callIDs,
             priorActiveSummary: original.activeTurnCompaction, pin: true)
         defer { PruneArchiveStore.release(reference) }
-        // Raw checkpoint comes before the first maintenance network call. A
-        // crash here becomes bounded interrupted work backed by the snapshot.
-        var pending = original
-        pending.pendingRecovery = true; pending.overflowReference = reference
-        try writeTurnCheckpoint(pending)
-        activeTurnCheckpoints[runID] = pending
-        let contextIDs = Set([original.taskMessageID] + original.deliveredUserMessageIDs)
-        let summary = try await summarizeActivePrefix(prefix, previous: original.activeTurnCompaction?.summaryText,
-            execution: execution, date: date,
-            // /keepsummaries: composed before it is flattened into source text.
-            contextMessages: PruneSummaryRetention.compose(messages, limit: KeepSummariesSetting.current()).messages.filter { contextIDs.contains($0.id) },
-            persona: persona)
-        try Task.checkCancellation()
-        guard activeRunId == runID,
-              activeTurnCheckpoints[runID]?.generation == original.generation,
-              activeTurnCheckpoints[runID]?.nextRoundSequence == original.nextRoundSequence else {
-            throw PruneArchiveStore.Failure("Active-turn source changed during maintenance")
-        }
-        guard saveConversation() else { throw PruneArchiveStore.Failure("Canonical user history could not be preserved") }
-        candidate.activeTurnCompaction = try ActiveTurnCompaction(summaryText: summary, reference: reference,
-            through: (original.activeTurnCompaction?.throughRoundSequence ?? 0) + count)
         candidate.retainedInteractions = Array(original.retainedInteractions.dropFirst(count))
+        // Never start summary work or install a pending-recovery checkpoint
+        // for an unremovable delivery. If even dropping the completed prefix
+        // cannot make room, leave the batch on its original call and move
+        // only bulky foreground text to the checked snapshot.
+        var reduced: [ToolResultMessage] = []
+        if let protectedRound {
+            let remaining = before - prefix.reduce(0) { $0 + ActiveTurnBudget.round($1) }
+            if count == 0 || remaining > budget.maximum {
+                let i = protectedRound - count
+                reduced = candidate.retainedInteractions[i].boundForeground(using: reference)
+                guard !reduced.isEmpty, remaining - ActiveTurnBudget.round(original.retainedInteractions[protectedRound])
+                        + ActiveTurnBudget.round(candidate.retainedInteractions[i]) <= budget.maximum else {
+                    throw PruneArchiveStore.Failure("The pending delivery and remaining instructions exceed the context budget. Work retained.")
+                }
+            }
+        }
+        if count > 0 {
+            // Raw checkpoint comes before the first maintenance network call. A
+            // crash here becomes bounded interrupted work backed by the snapshot.
+            var pending = original
+            pending.pendingRecovery = true; pending.overflowReference = reference
+            try writeTurnCheckpoint(pending)
+            activeTurnCheckpoints[runID] = pending
+            let contextIDs = Set([original.taskMessageID] + original.deliveredUserMessageIDs)
+            let summary = try await summarizeActivePrefix(prefix, previous: original.activeTurnCompaction?.summaryText,
+                execution: execution, date: date,
+                // /keepsummaries: composed before it is flattened into source text.
+                contextMessages: PruneSummaryRetention.compose(messages, limit: KeepSummariesSetting.current()).messages.filter { contextIDs.contains($0.id) },
+                persona: persona)
+            try Task.checkCancellation()
+            guard activeRunId == runID,
+                  activeTurnCheckpoints[runID]?.generation == original.generation,
+                  activeTurnCheckpoints[runID]?.nextRoundSequence == original.nextRoundSequence else {
+                throw PruneArchiveStore.Failure("Active-turn source changed during maintenance")
+            }
+            guard saveConversation() else { throw PruneArchiveStore.Failure("Canonical user history could not be preserved") }
+            candidate.activeTurnCompaction = try ActiveTurnCompaction(summaryText: summary, reference: reference,
+                through: (original.activeTurnCompaction?.throughRoundSequence ?? 0) + count)
+        }
         candidate.maintenanceSpendUSD = activeTurnCheckpoints[runID]?.maintenanceSpendUSD ?? original.maintenanceSpendUSD
         candidate.generation += 1; candidate.pendingRecovery = false
         candidate.overflowReference = nil; candidate.overflowLog = nil
-        let intent = try roomTransfer?.prepare(self, before: messages, after: messages,
-            rounds: original.retainedInteractions, retained: candidate.retainedInteractions,
-            prune: true, witness: .checkpoint(reference.id))
+        var intent: RoomHistoryStore.Intent?
+        if count > 0 {
+            intent = try roomTransfer?.prepare(self, before: messages, after: messages,
+                rounds: original.retainedInteractions, retained: candidate.retainedInteractions,
+                prune: true, witness: .checkpoint(reference.id))
+        }
         let liveBeforeEstimate = messages
         var nextPersona = persona
         if let intent, let roomTransfer, roomTransfer.enabled, let persona, persona.room != nil {
@@ -1154,21 +1198,19 @@ extension ConversationManager {
             throw error
         }
         activeTurnCheckpoints[runID] = candidate
-        if let intent { roomTransfer?.history.confirm(intent) }
         pendingCompactionCalibration = (latestEstimateScope, after, candidate.generation)
+        if let intent { roomTransfer?.history.confirm(intent) }
         lastPromptTokens = nil; lastCompletionTokens = nil
-        for round in prefix {
-            for result in round.results {
-                let foreground = RoundDelivery.foregroundContent(of: result)
-                for path in ProjectInstructionsTracker.markerPaths(in: foreground) {
-                    toolExecutor.projectInstructions.clearLoaded(instructionFilePath: path)
-                }
-                for root in ProjectInstructionsTracker.verificationMarkerRoots(in: foreground) {
-                    toolExecutor.projectInstructions.clearVerification(root: root)
-                }
-                for root in GitCheckpointTracker.markerRoots(in: foreground) {
-                    toolExecutor.gitCheckpoints.clearCheckpoint(root: root)
-                }
+        for result in prefix.flatMap(\.results) + reduced {
+            let foreground = RoundDelivery.foregroundContent(of: result)
+            for path in ProjectInstructionsTracker.markerPaths(in: foreground) {
+                toolExecutor.projectInstructions.clearLoaded(instructionFilePath: path)
+            }
+            for root in ProjectInstructionsTracker.verificationMarkerRoots(in: foreground) {
+                toolExecutor.projectInstructions.clearVerification(root: root)
+            }
+            for root in GitCheckpointTracker.markerRoots(in: foreground) {
+                toolExecutor.gitCheckpoints.clearCheckpoint(root: root)
             }
         }
         cleanupOrphanedToolAttachmentSnapshots(additionalLiveInteractions: candidate.retainedInteractions)
@@ -1177,7 +1219,7 @@ extension ConversationManager {
         // The loop adds this maintenance delta to its ordinary turn total
         // on return. Account for it here while that addition is still pending.
         let unposted = max(0, candidate.maintenanceSpendUSD - original.maintenanceSpendUSD)
-        try await roomTransfer?.finish(inline: true, manager: self, unposted: unposted)
+        if count > 0 { try await roomTransfer?.finish(inline: true, manager: self, unposted: unposted) }
         print("[ActiveCompaction] generation=\(candidate.generation) removed=\(count) retained=\(candidate.retainedInteractions.count) before=\(before) after=\(after) configuredMax=\(budget.maximum) outputReserve=\(budget.reserve) margin=10%")
     }
 

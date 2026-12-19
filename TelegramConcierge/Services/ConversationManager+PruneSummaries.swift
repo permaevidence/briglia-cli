@@ -759,7 +759,6 @@ extension ConversationManager {
             print("[ConversationManager] Using estimated tokens: \(totalTokens)")
         }
 
-        // Calculate prunable savings — use measured data when available
         var prunableToolTokens = 0
         var prunableMediaTokens = 0
         for message in messages {
@@ -779,31 +778,15 @@ extension ConversationManager {
             return false
         }
 
-        // Skip if nothing is prunable
-        guard prunableToolTokens > 0 || prunableMediaTokens > 0 || !compressibleUserMessageIndices(upToIndex: max(0, messages.count - 1), in: messages).isEmpty else {
-            print("[ConversationManager] Context budget exceeded (~\(totalTokens) > \(maxTokens)) but nothing prunable — skipping")
-            return false
+        let plannedSource = messages
+        let (plan, safeBoundary, compressedIndices) = pruneSelection(plannedSource, total: totalTokens,
+            target: targetTokens, trigger: currentUserMessageId, local: providerIsLMStudio)
+        guard prunableToolTokens > 0 && plan.toolActionCount > 0
+                || prunableMediaTokens > 0 && plan.mediaActionCount > 0 || !compressedIndices.isEmpty else {
+            return try await pruneRoomAlone(persona?.room)
         }
-
-        print("[ConversationManager] Context budget exceeded: ~\(totalTokens) tokens > \(maxTokens). Pruning to ~\(targetTokens)...")
-
         let pruneActivityId = beginMaintenance(.pruning)
         defer { endMaintenance(pruneActivityId) }
-
-        let plannedSource = messages
-        let plan = buildPrunePlan(
-            for: plannedSource,
-            totalTokens: totalTokens,
-            targetTokens: targetTokens,
-            protectedIndex: nil,
-            providerIsLMStudio: providerIsLMStudio
-        )
-
-        // Compress synthetic messages up to the same boundary the pruning loop
-        // reached, but never the triggering message — it will be compressed on
-        // the next pruning event after the model has seen and responded to it.
-        let safeBoundary = min(plan.pruningBoundary, max(messages.count - 1, 0))
-        let compressedIndices = compressibleUserMessageIndices(upToIndex: safeBoundary, in: messages)
 
         await notifyAutomaticPruningStarted(
             plan: plan,
@@ -892,30 +875,23 @@ extension ConversationManager {
         }
 
         guard totalTokens > maxTokens else { return .underBudget }
-        guard prunableToolTokens > 0 || prunableMediaTokens > 0 || !compressibleUserMessageIndices(upToIndex: max(0, messagesForLLM.count - 1), in: messagesForLLM).isEmpty else {
-            print("[ConversationManager] Mid-loop context exceeded (~\(totalTokens) > \(maxTokens)) but nothing prunable — exhausted")
-            return .exhausted
+        let plannedSource = messagesForLLM
+        let (plan, safeBoundary, compressedIndices) = pruneSelection(plannedSource, total: totalTokens,
+            target: targetTokens, trigger: currentUserMessageId, local: providerIsLMStudio)
+        guard prunableToolTokens > 0 && plan.toolActionCount > 0
+                || prunableMediaTokens > 0 && plan.mediaActionCount > 0 || !compressedIndices.isEmpty else {
+            guard try await pruneRoomAlone(persona?.room) else { return .exhausted }
+            // The prepared estimate uses UTF-8 bytes, while the target
+            // allowance uses characters. Recompute the fixed input after a cut.
+            let refreshed = try await openRouterService.activeTurnRequestEstimate(messages: [], rounds: [],
+                images: imagesDirectory, documents: documentsDirectory, tools: tools,
+                calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
+                totalChunks: totalChunkCount, date: turnStartDate, deferred: deferredMCPSummaries,
+                persona: persona?.withRoom(publishedRoom(persona?.room)))
+            return totalTokens + refreshed.tokens - mandatoryEstimate.tokens > maxTokens ? .exhausted : .pruned
         }
-
-        print("[ConversationManager] Mid-loop context exceeded: ~\(totalTokens) > \(maxTokens). Pruning...")
-
         let pruneActivityId = beginMaintenance(.pruning)
         defer { endMaintenance(pruneActivityId) }
-
-        let plannedSource = messagesForLLM
-        let plan = buildPrunePlan(
-            for: plannedSource,
-            totalTokens: totalTokens,
-            targetTokens: targetTokens,
-            protectedIndex: nil,
-            providerIsLMStudio: providerIsLMStudio
-        )
-
-        // Compress synthetic messages up to the same boundary the pruning loop
-        // reached, but never the triggering message — it will be compressed on
-        // the next pruning event after the model has seen and responded to it.
-        let safeBoundary = min(plan.pruningBoundary, max(messages.count - 1, 0))
-        let compressedIndices = compressibleUserMessageIndices(upToIndex: safeBoundary, in: messagesForLLM)
 
         await notifyAutomaticPruningStarted(
             plan: plan,

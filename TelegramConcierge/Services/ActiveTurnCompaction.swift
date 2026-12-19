@@ -186,13 +186,17 @@ struct ActiveTurnBudget {
     static func summarySourceCapacity(priorSummaryBytes: Int) -> Int {
         112_000 - max(0, priorSummaryBytes - CompactionSummaryPolicy.legacyMaxBytes)
     }
-    func prefixCount(rounds: [ToolInteraction], fixed: Int, target: Int, pendingNonce: String?) -> Int {
+    func prefixCount(rounds: [ToolInteraction], fixed: Int, target: Int, pendingNonce: String?,
+                     pendingRoom: RoomDelivery? = nil) -> Int {
         guard !rounds.isEmpty else { return 0 }
         let costs = rounds.map(Self.round)
         let desired = min(inputCeiling, max(target, fixed + min(20_000, inputCeiling / 3)))
         var total = fixed + costs.reduce(0, +)
         var count = 0, removed = 0
         for index in rounds.indices {
+            if let pendingRoom, rounds[index].results.contains(where: {
+                pendingRoom.overlaps($0.roomDelivery)
+            }) { break }
             if index == rounds.count - 1 && costs[index] + fixed < inputCeiling { break }
             if let nonce = pendingNonce, rounds[index].results.contains(where: {
                 $0.harnessAnnotations.contains { $0.deliveryNonce == nonce }
@@ -203,6 +207,36 @@ struct ActiveTurnBudget {
             if total <= desired && removed >= Self.summaryAllowance { break }
         }
         return count
+    }
+}
+
+extension RoomDelivery {
+    /// A replay can project only the missing subset of a journal batch.
+    func overlaps(_ other: RoomDelivery?) -> Bool {
+        guard let other, recipient == other.recipient else { return false }
+        let ids = Set(rows.map(\.id))
+        return other.rows.contains { ids.contains($0.id) }
+    }
+}
+
+extension ToolInteraction {
+    /// Last resort for an over-budget round carrying an unanswered delivery.
+    /// Preserve call/result pairing, send receipts, typed annotations and
+    /// attached completion notices. The snapshot already holds the full text.
+    mutating func boundForeground(using reference: PruneArchiveReference) -> [ToolResultMessage] {
+        let pointer = MarkerNeutralizer.escape("[Large tool output saved in snapshot]\n" + reference.promptText)
+        var removed: [ToolResultMessage] = []
+        for i in results.indices {
+            let result = results[i]
+            guard let call = assistantMessage.toolCalls.first(where: { $0.id == result.toolCallId }),
+                  RoomTool.sentID(call: call, result: result) == nil else { continue }
+            let foreground = RoundDelivery.foregroundContent(of: result)
+            guard foreground.utf8.count > pointer.utf8.count else { continue }
+            removed.append(result)
+            results[i].content = pointer + String(result.content.dropFirst(foreground.count))
+        }
+        if !removed.isEmpty { measuredTokenCost = nil; measuredReplayTokenCost = nil }
+        return removed
     }
 }
 

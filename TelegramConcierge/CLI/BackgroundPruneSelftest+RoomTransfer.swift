@@ -37,6 +37,11 @@ enum RoomTransferSelftest {
             try await boundaries(h, sample)
             try await archive(h, sample)
             try await active(h, sample)
+            try await archivedCopies(h, sample)
+            try await roomOnly(h)
+            try await reminder(h, other: other)
+            try await activeLoop(h, other: other)
+            try await interrupted(h, me: me, other: other)
             MultiAssistant.contextOverrideForTesting = nil
             RoomTool.currentForTesting = nil
             let plain = h.prunableHistory()
@@ -258,6 +263,251 @@ enum RoomTransferSelftest {
         await manager._testManualPrune()
         let count = await model.requests.count
         h.check("manual prune cuts an overfull archive even with no new peer rows", count == 2)
+    }
+
+    static func archivedCopies(_ h: Harness, _ sample: Sample) async throws {
+        let copy = Message(role: .assistant, content: "still live", toolInteractions: [sample.read])
+        let manager = await h.freshManager(history: sample.history + [copy], switchOn: false)
+        let transfer = try manager.beginRoomTransfer()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try manager.writeRoomBoundary([copy], using: encoder, transfer: transfer, rounds: [sample.send], prune: false)
+        let first = try store.load()
+        try manager.writeRoomBoundary([], using: encoder, transfer: transfer, rounds: [sample.send], prune: false)
+        let second = try store.load()
+        let sent = Message(role: .assistant, content: "finished", toolInteractions: [sample.send])
+        manager._testSeedHistory([sent])
+        try manager.writeRoomBoundary([], using: encoder, transfer: transfer, prune: false)
+        let last = try store.load()
+        h.check("Archiving transfers received rounds and sends only after their last projection leaves",
+                first.seen == [sample.wake.rows[0].historyID]
+                && second.seen == sample.ids.subtracting([sample.sent])
+                && last.seen == sample.ids && last.tail.map(\.source) == [.topLevel, .received, .sent]
+                && last.chunks.isEmpty && last.lastPruneID == nil && h.server.completeRequests.isEmpty)
+    }
+
+    static func roomOnly(_ h: Harness) async throws {
+        let fixture = RoomHistorySelftest()
+        let plain = [Message(role: .user, content: "ordinary question"), Message(role: .assistant, content: "answer")]
+        for mode in ["manual", "inline", "background", "under", "mid-loop"] {
+            let manager = await h.freshManager(history: plain, switchOn: mode == "background")
+            let maximum = mode == "under" ? "280000" : "100000"
+            try KeychainHelper.save(key: KeychainHelper.maxContextTokensKey, value: maximum)
+            let fake = RoomHistorySelftest.Fake()
+            let history = fixture.engine(StoragePaths.dataRoot, fake)
+            manager.roomHistory = history
+            let session = try history.session()
+            let count = mode == "mid-loop" ? 5 : 30
+            let rows = (1...count).map { n in
+                fixture.row(n, "ARCHIVED_\(n)_ " + marker + String(repeating: "r", count: 12_000), .topLevel)
+            }
+            try history.commitConversationChunk(fixture.departure(rows), in: session)
+            let before = try history.capturePrompt()
+            let unmeasured = manager.lastPromptTokens == nil
+            var finished = true
+            if mode == "manual" {
+                await manager._testManualPrune()
+            } else if mode == "mid-loop" {
+                let call = BackgroundPruneSelftestMidLoop.readCall(h, "room-mid")
+                h.startTurn(manager, "continue", replies: [Harness.tools([call], prompt: 105_000),
+                                                           Harness.chat("done", prompt: 100)])
+                finished = await manager._testAwaitIdle()
+            } else {
+                finished = await h.turn(manager, "continue")
+            }
+            let after = try history.capturePrompt()
+            let calls = await fake.requests
+            let index = try store.load()
+            let systems = h.mainRequests.map { MidturnHarness.ppSystem($0.body) }
+            let regular = h.encoded(Array(h.diskHistory().prefix(plain.count))) == h.encoded(plain)
+            let intact = mode == "under"
+            let expected = mode == "manual" ? 0 : (mode == "mid-loop" ? 2 : 1)
+            h.check("Room-only \(mode) without a conversation anchor or prior measurement",
+                    unmeasured && finished && manager._testLastError == nil && regular
+                    && systems.count == expected && h.router.summaries == 0
+                    && (systems.last?.contains(after.section ?? "") ?? (mode == "manual"))
+                    && (mode != "mid-loop" || systems.first?.contains("ARCHIVED_1_") == true)
+                    && after.section?.contains("ARCHIVED_1_") == intact
+                    && after.section?.contains("ARCHIVED_\(count)_") == true
+                    && (after == before) == intact && index.chunks.isEmpty == intact && calls.isEmpty == intact
+                    && !calls.contains { $0.input.contains(marker) })
+        }
+    }
+
+    static func reminder(_ h: Harness, other: AssistantRoom) async throws {
+        let body = "[SCHEDULED REMINDER]\n" + String(repeating: "prompt ", count: 30)
+            + "END_PROMPT\nThis reminder has an attached check script\n--- check output\n"
+            + String(repeating: "x", count: 20_000) + "END_SCRIPT\n[END OF REMINDER]"
+        for mode in ["inline", "fallback", "mid-loop", "freeze"] {
+            let old = Message(role: .user, content: "[SCHEDULED REMINDER]\nexpired", kind: .reminderFired)
+            let trigger = Message(role: .user, content: body, kind: .reminderFired)
+            let manager = await h.freshManager(history: [old] + h.prunableHistory(pairs: 3), switchOn: mode != "inline")
+            try KeychainHelper.save(key: KeychainHelper.maxContextTokensKey, value: "100000")
+            let receipt = try other.send(to: ["Aster"], text: "JOINED_FYI " + marker + "hostile", wake: false,
+                                         key: "reminder-" + mode)
+            manager._testSetPolling(true)
+            defer { manager._testSetPolling(false) }
+            let mid = mode == "mid-loop"
+            manager.bgPruneTestSetLastPromptTokens(mid ? 100 : (mode == "freeze" ? 96_000 : 115_000))
+            if mid { manager.bgPruneTestSetFallbackDue(true) }
+            var replies = [Harness.chat("[SKIP]", prompt: 100)]
+            if mid {
+                replies.insert(Harness.tools([BackgroundPruneSelftestMidLoop.readCall(h, "join")], prompt: 103_000), at: 0)
+            }
+            h.server.script(replies)
+            manager._testStartTurn(for: trigger)
+            let finished = await manager._testAwaitIdle()
+            let requests = h.mainRequests.map { h.bodyText($0) }
+            if mode == "freeze" {
+                let ready = await h.waitPhase(manager, "ready")
+                let manifest = manager.backgroundPruneJob?.manifestIDs ?? []
+                h.check("Background manifest excludes both live messages", ready && manifest.contains(old.id)
+                        && !manifest.contains(trigger.id) && !manifest.contains(receipt.id))
+                manager.bgPruneTestSetLastPromptTokens(100)
+                _ = await h.turn(manager, "apply reminder prune")
+                _ = await h.waitPhase(manager, "none")
+            }
+            let saved = h.diskHistory()
+            h.check("Reminder script and joining FYI survive \(mode) pruning",
+                    finished && manager._testLastError == nil && requests.count == (mid ? 2 : 1)
+                    && requests.allSatisfy { $0.contains("END_PROMPT") && $0.contains("END_SCRIPT")
+                        && $0.components(separatedBy: "JOINED_FYI").count == 2 && !$0.contains(marker + "hostile") }
+                    && saved.first?.content.hasPrefix("[Reminder archived]") == true
+                    && saved.first(where: { $0.id == trigger.id })?.content == body
+                    && saved.compactMap(\.roomDelivery).flatMap(\.rows).map(\.id) == [receipt.id]
+                    && (mode != "fallback" || h.eventCount("bgprune.ineligible.insufficient") == 1))
+        }
+    }
+
+    static func activeLoop(_ h: Harness, other: AssistantRoom) async throws {
+        let prior = ConversationManager.roundDeliveryInterleaveForTesting
+        defer { ConversationManager.roundDeliveryInterleaveForTesting = prior }
+        let manager = await h.freshManager(history: [], switchOn: false)
+        try KeychainHelper.save(key: KeychainHelper.maxContextTokensKey, value: "50000")
+        var calls: [(id: String, name: String, args: [String: Any])] = []
+        for i in 1...4 {
+            let file = h.filesRoot.appendingPathComponent("large-\(i).txt")
+            let lines = String(repeating: String(repeating: "t", count: 1000) + "\n", count: 44)
+            try lines.write(to: file, atomically: true, encoding: .utf8)
+            calls.append(("large-\(i)", "read_file", ["path": file.path]))
+        }
+        let report = "LIVE_REPORT " + marker + "hostile"
+        ConversationManager.roundDeliveryInterleaveForTesting = { stage in
+            guard stage == "after-reads" else { return }
+            _ = try? other.send(to: ["Aster"], text: report,
+                                wake: true, key: "during-large-batch")
+        }
+        manager._testSetPolling(true)
+        defer { manager._testSetPolling(false) }
+        h.startTurn(manager, "read the batch", replies: [Harness.tools(calls, prompt: 35_000),
+                                                        Harness.chat("done", prompt: 100)])
+        let finished = await manager._testAwaitIdle()
+        let requests = h.mainRequests.map { h.bodyText($0) }
+        let wire = requests.last ?? ""
+        let index = try store.load()
+        let results = h.diskHistory().flatMap(\.toolInteractions).flatMap(\.results)
+        h.check("The same turn continues with the full peer delivery on its original tool batch",
+                finished && manager._testLastError == nil && requests.count == 2 && index.seen.isEmpty
+                && wire.contains("Large tool output saved in snapshot") && !wire.contains(marker + "hostile")
+                && wire.components(separatedBy: "LIVE_REPORT").count == 2
+                && results.count == calls.count && results.compactMap(\.roomDelivery).count == 1
+                && results.last?.roomDelivery?.rows.first?.text.hasPrefix("LIVE_REPORT") == true)
+    }
+
+    static func interrupted(_ h: Harness, me: AssistantRoom, other: AssistantRoom) async throws {
+        for mode in ["compact", "raw", "pending", "no-fit", "retry"] {
+            let task = Message(role: .user, content: "Check the output")
+            let manager = await h.freshManager(history: [task], switchOn: false)
+            try KeychainHelper.save(key: KeychainHelper.maxContextTokensKey, value: "100000")
+            let id = UUID()
+            manager.activeRunId = id
+            manager._testSetPolling(true)
+            let receipt = try other.send(to: ["Aster"], text: "PENDING_REPORT " + marker + "hostile",
+                                         wake: true, key: "interrupted-" + mode)
+            // In the no-fit case even an empty output would leave the
+            // original call too large. No summary can remove that call.
+            let args = mode == "no-fit" ? String(repeating: "a", count: 360_000) : nil
+            var round = h.toolRound(id: "protected", size: 360_000, args: args)
+            manager.attachRoomDelivery(run: id, to: &round.results)
+            guard let batch = manager.roomInFlight?.batch, batch.rows.first?.id == receipt.id else { throw Fault() }
+            var checkpoint = TurnCheckpoint(runID: id, taskMessageID: task.id)
+            checkpoint.retainedInteractions = [round]
+            checkpoint.nextRoundSequence = 2
+            checkpoint.pendingRecovery = mode == "pending" || mode == "retry"
+            manager.activeTurnCheckpoints[id] = checkpoint
+            guard manager.persistTurnSalvage([round], runId: id) else { throw Fault() }
+            let budget = ActiveTurnBudget(maximum: 100_000)
+            let prior = h.toolRound(id: "earlier", size: 50)
+            h.check("Pending round is never a removable prefix (\(mode))",
+                    budget.prefixCount(rounds: [prior, round], fixed: 30_000, target: 70_000,
+                                       pendingNonce: nil, pendingRoom: batch) == 1
+                    && budget.prefixCount(rounds: [round], fixed: 30_000, target: 70_000,
+                                          pendingNonce: nil, pendingRoom: batch) == 0)
+            if mode == "compact" || mode == "no-fit" {
+                var failed = false
+                do {
+                    try await manager.compactActiveTurn(runID: id, history: [task], tools: [], calendar: nil,
+                        email: nil, summaries: [], totalChunks: 0, date: task.timestamp, deferred: [],
+                        execution: nil, persona: PromptPersona.live().withRoom(RoomPrompt(section: nil)))
+                } catch { failed = true }
+                let live = manager.activeTurnCheckpoints[id]
+                let saved = try store.load()
+                let raw = try Data(contentsOf: manager._testSalvageURL)
+                h.check("No pending checkpoint or summary of protected work (\(mode))",
+                        failed == (mode == "no-fit") && live?.pendingRecovery == false
+                        && live?.retainedInteractions.first?.results.first?.roomDelivery == batch
+                        && saved.seen.isEmpty && h.server.completeRequests.isEmpty)
+                if failed {
+                    let original = try JSONDecoder().decode([ToolInteraction].self, from: raw)
+                    let partial = manager.preserveInterruptedCheckpoint(runID: id)
+                    h.check("No-fit interruption saves its carrier before replacing the raw checkpoint",
+                            original.first?.results.first?.roomDelivery == batch && partial?.overflowReference != nil
+                            && partial?.pendingRecovery == false && !manager._testRecoveryBlocked
+                            && h.diskHistory().compactMap(\.roomDelivery) == [batch])
+                } else {
+                    let disk = try JSONDecoder().decode(TurnCheckpoint.self, from: raw)
+                    let result = disk.retainedInteractions.first?.results.first
+                    let entries = try PruneArchiveStore.entries()
+                    guard let ref = entries.first?.reference else { throw Fault() }
+                    let snapshot = try String(contentsOf: StoragePaths.dataRoot.appendingPathComponent(ref.relativePath),
+                                              encoding: .utf8)
+                    h.check("A bulky result shrinks in place with a recoverable full snapshot",
+                            result?.roomDelivery == batch && result?.content.contains(ref.basename) == true
+                            && snapshot.contains(round.results[0].content) && disk.activeTurnCompaction == nil)
+                }
+            }
+            manager._testSetPolling(false)
+            manager.activeRunId = nil
+            if mode == "retry" {
+                ConversationManager.historyPostWriteFaultForTesting = { throw Fault() }
+                let failed = ConversationManager()
+                ConversationManager.historyPostWriteFaultForTesting = nil
+                h.check("Interrupted carrier save leaves the source available for retry",
+                        failed._testRecoveryBlocked && FileManager.default.fileExists(atPath: failed._testSalvageURL.path))
+            }
+            let restarted = ConversationManager()
+            let recovered = try store.load()
+            let pending = try me.takeDelivery(at: .idle)
+            let durable = h.diskHistory()
+            let carriers = durable.compactMap(\.roomDelivery)
+            let results = durable.flatMap(\.toolInteractions).flatMap(\.results).compactMap(\.roomDelivery)
+            h.check("Restart preserves one pending projection and no published copy (\(mode))",
+                    !restarted._testRecoveryBlocked && !FileManager.default.fileExists(atPath: restarted._testSalvageURL.path)
+                    && pending == batch && carriers + results == [batch] && recovered.seen.isEmpty
+                    && h.server.completeRequests.isEmpty)
+            await restarted._testPrepareScriptedProvider(apiKey: h.apiKey)
+            restarted._testSetPolling(true)
+            h.server.script([Harness.chat("[SKIP]", prompt: 100)])
+            restarted.drainRoomWake()
+            let finished = await restarted._testAwaitIdle()
+            restarted._testSetPolling(false)
+            let wire = h.mainRequests.first.map { h.bodyText($0) } ?? ""
+            let settled = try me.takeDelivery(at: .idle)
+            h.check("Recovered wake reaches the main request exactly once (\(mode))",
+                    finished && restarted._testLastError == nil && h.mainRequests.count == 1
+                    && wire.components(separatedBy: "PENDING_REPORT").count == 2
+                    && !wire.contains(marker + "hostile") && settled == nil)
+        }
     }
 
     static func active(_ h: Harness, _ sample: Sample) async throws {

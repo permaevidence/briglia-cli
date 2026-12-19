@@ -1543,6 +1543,25 @@ extension ConversationManager {
             }
         }
 
+        let plannedSource = messages
+        let (plan, safeBoundary, compressedIndices) = pruneSelection(plannedSource, total: totalTokens,
+            target: targetTokens, trigger: nil, local: providerIsLMStudio)
+        if plan.isEmpty && compressedIndices.isEmpty {
+            do {
+                if try await pruneRoomAlone(room) {
+                    refreshSystemPromptTimestamp()
+                    CacheDiagnostics.noteTransition("prune", lane: .main)
+                    let msg = "Compacted older room history. Conversation details are unchanged."
+                    showMaintenanceNotice(msg)
+                    try? await sendText(msg, to: address)
+                    return
+                }
+            } catch {
+                showMaintenanceNotice(error.localizedDescription)
+                try? await sendText(error.localizedDescription, to: address)
+                return
+            }
+        }
         guard prunableToolTokens > 0 || messages.contains(where: \.hasUnprunedMedia)
                 || !compressibleUserMessageIndices(upToIndex: max(0, messages.count - 1), in: messages).isEmpty else {
             let msg = "Nothing to compact: no tool details, media or synthetic messages are left to summarize."
@@ -1552,19 +1571,6 @@ extension ConversationManager {
         }
 
         let beforeTokens = totalTokens
-
-
-
-        let plannedSource = messages
-        let plan = buildPrunePlan(
-            for: plannedSource,
-            totalTokens: totalTokens,
-            targetTokens: targetTokens,
-            protectedIndex: nil,
-            providerIsLMStudio: providerIsLMStudio
-        )
-        let safeBoundary = min(plan.pruningBoundary, max(messages.count - 1, 0))
-        let compressedIndices = compressibleUserMessageIndices(upToIndex: safeBoundary, in: messages)
 
         // Cache preservation: exclude trailing assistant messages so the
         // array boundary matches the previous turn's API request. That

@@ -63,6 +63,15 @@ enum RoomPromptSelftest {
                 && target(summaries) == 70_000 + (section.count + 3) / 4
                 && manager.promptMeasurement(for: view.includingRoom(summaries)) == nil)
         let full = try await fill(archive, session: session, number: 10, existing: section)
+        let eight = RoomPrompt(section: String(repeating: "é", count: 31_999))
+        h.check("The full 8k allowance fits even inside the background headroom",
+                eight.tokens() == 8_000 && target(eight, maximum: 100_000) == 78_000
+                && target(eight, maximum: 90_000) == 78_000 && target(eight, maximum: 78_001) == 78_000
+                && target(full, maximum: 90_000) == 87_000)
+        h.check("Only an unreachable target falls back, and explicit settings win",
+                target(eight, maximum: 78_000) == 70_000 && target(eight, maximum: 77_999) == 70_000
+                && target(eight, maximum: 90_000, saved: "83000") == 83_000
+                && target(RoomPrompt(section: String(repeating: "r", count: 120_000)), maximum: 100_000) == 75_000)
         h.check("Saved targets win over room and custom maximum headroom",
                 target(full, saved: "55000") == 55_000 && target(full, maximum: 80_000, saved: "75000") == 75_000)
         try await estimates(h, manager: manager, solo: solo, empty: empty, room: full)

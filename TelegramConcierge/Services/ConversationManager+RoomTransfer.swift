@@ -85,6 +85,11 @@ extension RoomHistory {
     /// summary cannot become visible at an unrelated save.
     func flushCommit() throws {
         guard let intent = pendingCommit else { return }
+        // Unlike commitConversationChunk's top-level-only input, this
+        // journal contains the difference of two complete projections.
+        // Archiving a whole conversation batch can remove sends and round
+        // deliveries too. Only their last live copy qualifies, verbatim
+        // until a prune. Never infer departures from the archive batch alone.
         _ = try transfer(intent.change, prune: intent.prune, in: session(), archivedBatch: true)
         try PrivateStorage.fsyncDirectory(store.folder.path)
         try store.acknowledge()
@@ -117,6 +122,32 @@ extension RoomHistoryStore.Intent {
 }
 
 extension ConversationManager {
+    func awaitingRoomReply(_ message: Message) -> Bool {
+        guard let batch = roomInFlight?.batch else { return false }
+        return batch.overlaps(message.roomDelivery) || message.toolInteractions.contains {
+            $0.results.contains { batch.overlaps($0.roomDelivery) }
+        }
+    }
+
+    /// Only called by a manual prune or an over-budget automatic pass.
+    /// With no conversation changes the private index is the sole commit.
+    /// There is no summary anchor, history rewrite or cross-file intent.
+    func pruneRoomAlone(_ room: RoomPrompt?) async throws -> Bool {
+        guard let room, room.section != nil, let transfer = try beginRoomTransfer(), transfer.enabled else {
+            return false
+        }
+        let history = transfer.history
+        try history.flushCommit()
+        guard history.unconfirmedWrite == nil, try history.capturePrompt() == room,
+              try history.needsPrune(in: transfer.session) else { return false }
+        try Task.checkCancellation()
+        let activity = beginMaintenance(.pruning)
+        defer { endMaintenance(activity) }
+        try history.commitPrune(.empty, in: transfer.session)
+        try await transfer.finish(inline: true, manager: self)
+        return try history.capturePrompt() != room
+    }
+
     func beginRoomTransfer(rounds: [ToolInteraction] = []) throws -> RoomTransfer? {
         guard !isRestoringMind else { throw RoomHistoryError.replacementInProgress }
         let current = RoomTool.current
@@ -174,6 +205,20 @@ extension ConversationManager {
             try writeTurnCheckpoint(original)
             try transfer.history.store.acknowledge()
             transfer.history.unconfirmedWrite = nil
+        }
+        // A snapshot contains ordinary output, never typed deliveries. Save
+        // the live carrier FIRST. On restart there is no in-memory receipt
+        // proving which incoming batch was answered, so conservatively keep
+        // those rows live until the next ordinary prune. Installation checks
+        // every row ID against history, including a previous interrupted save.
+        // Outgoing receipts and known settled batches can still depart.
+        for round in original.retainedInteractions {
+            for batch in round.results.compactMap(\.roomDelivery) where batch.recipient == transfer.room.owner {
+                if activeRunId == original.runID, roomInFlight?.batch.overlaps(batch) != true { continue }
+                guard installRoomCarrier(batch) != nil else {
+                    throw PruneArchiveStore.Failure("Could not preserve interrupted colleague delivery")
+                }
+            }
         }
         let intent = try transfer.prepare(self, before: messages, after: messages,
             rounds: original.retainedInteractions, retained: [], prune: true, witness: .checkpoint(ref.id))

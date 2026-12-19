@@ -136,7 +136,11 @@ extension ConversationManager {
         // MaintenanceAlertCenter tells the user when this enters/leaves a degraded
         // state, so persistent failures surface instead of spinning silently.
         var archiveGateRefusal: String? = nil
-        if contextResult.needsArchiving && !contextResult.messagesToArchive.isEmpty {
+        if roomInFlight != nil, contextResult.messagesToArchive.contains(where: {
+            $0.id == currentUserMessageId || awaitingRoomReply($0)
+        }) {
+            archiveGateRefusal = "current trigger or unanswered colleague delivery"
+        } else if contextResult.needsArchiving && !contextResult.messagesToArchive.isEmpty {
             do { try settleJobEvidenceBeforeRemoval(of: contextResult.messagesToArchive) }
             catch { archiveGateRefusal = error.localizedDescription }
         }
@@ -548,11 +552,24 @@ extension ConversationManager {
             // }BGPRUNE
             let projectedView = try requestView(messagesForLLM, runId: salvageRunId, limit: roundLimit)
             let projected = projectedView.messages
-            let estimate = try await openRouterService.activeTurnRequestEstimate(messages: projected, rounds: toolInteractions,
-                images: imagesDirectory, documents: documentsDirectory, tools: toolsForRound,
-                calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
-                totalChunks: totalChunkCount, date: systemPromptDate, deferred: deferredSummaries,
-                persona: turnPersona, editing: editingRun.config)
+            func requestEstimate() async throws -> (tokens: Int, fixedTextTokens: Int, scope: String) {
+                try await openRouterService.activeTurnRequestEstimate(messages: projected, rounds: toolInteractions,
+                    images: imagesDirectory, documents: documentsDirectory, tools: toolsForRound,
+                    calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
+                    totalChunks: totalChunkCount, date: systemPromptDate, deferred: deferredSummaries,
+                    persona: turnPersona, editing: editingRun.config)
+            }
+            var estimate = try await requestEstimate()
+            // The final fixed-text guard counts bytes and message framing
+            // that the ordinary prune estimate can miss. Give this same
+            // over-budget request one chance to cut an oversized room tail.
+            if toolInteractions.isEmpty, room?.section != nil,
+               promptMeasurement(for: projectedView.includingRoom(room)) == nil,
+               estimate.fixedTextTokens > configuredMaxContextTokens(),
+               try await pruneRoomAlone(room) {
+                CacheDiagnostics.noteTransition("prune", lane: .main)
+                estimate = try await requestEstimate()
+            }
             let scope = estimate.scope + ":" + String(activeTurnCheckpoints[salvageRunId ?? UUID()]?.generation ?? 0)
                 + ":" + String(messagesForLLM.count)
             if let previousPromptScope, previousPromptScope != scope {

@@ -212,10 +212,8 @@ extension ConversationManager {
         // Step 3: today's plan on the same source.
         let providerIsLMStudio = currentProviderIsLMStudio()
         let targetTokens = configuredTargetContextTokens(maximum: limits.maximum, room: publishedRoom(inputs.persona?.room))
-        let plan = buildPrunePlan(for: source, totalTokens: totalTokens, targetTokens: targetTokens,
-                                  protectedIndex: nil, providerIsLMStudio: providerIsLMStudio)
-        let safeBoundary = min(plan.pruningBoundary, max(messages.count - 1, 0))
-        let compressedIndices = compressibleUserMessageIndices(upToIndex: safeBoundary, in: source)
+        let (plan, safeBoundary, compressedIndices) = pruneSelection(source, total: totalTokens,
+            target: targetTokens, trigger: inputs.currentUserMessageId, local: providerIsLMStudio)
         let manifestIndices = Array(Set(plan.affectedIndices + compressedIndices)).sorted()
         // Step 4: eligibility (any failure → today's inline statement).
         func ineligible(_ reason: String) -> Bool { bgPruneLog("bgprune.ineligible.\(reason)"); return false }
@@ -437,6 +435,9 @@ extension ConversationManager {
     /// prefix of the live history (one allow-listed field), source ⊆ live.
     private func bgPruneGuardFailure(_ job: BackgroundPruneJob) -> String? {
         let frozen = job.frozenPreimage
+        let manifest = Set(job.manifestIDs)
+        if messages.contains(where: { manifest.contains($0.id)
+            && ($0.id == activeTurnTriggerMessage?.id || awaitingRoomReply($0)) }) { return "trigger" }
         guard messages.count >= frozen.count else { return "shrunk" }
         let liveIDs = messages.map(\.id)
         guard Set(liveIDs).count == liveIDs.count else { return "duplicate" }
@@ -1002,6 +1003,7 @@ extension ConversationManager {
         let after = try? encoder.encode(messagesForLLM)
         let generationAfter = salvageRunId.flatMap { activeTurnCheckpoints[$0]?.generation }
         return precomputed != nil || before != after || generationBefore != generationAfter
+            || publishedRoom(persona.room) != persona.room
     }
 
     /// Estimate of a forced-final attempt (§7.3): history, rounds plus the
