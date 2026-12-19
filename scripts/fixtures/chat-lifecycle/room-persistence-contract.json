@@ -1,9 +1,9 @@
 {
   "note": "Message and ToolResultMessage encode roomDelivery only when present. Peer deliveries are separate from direct-user annotations. RoomDelivery and the nested AssistantRoom ID, Member and Message types are covered by whole-file hashes. The three declaration regions are unchanged.",
   "sha256": {
-    "TelegramConcierge/Models/Message.swift": "892cfe6db3f69ddcca699e008bf283ca12af2d0c62ab454352a8b60f4efd4018",
+    "TelegramConcierge/Models/Message.swift": "f76442b008667dc381f15b6c98e664c50a9d00e60354c9a8fa44467ab0db9c28",
     "TelegramConcierge/Models/ToolModels.swift": "84dbf7a68029b3da7cce2388f410e95a727abf337c67c1a797fb676129040d6b",
-    "TelegramConcierge/Services/AssistantRoom.swift": "202d047a43a22719c947e999ab494f32e945bd87c23f96ec03c3b97605dcbd1d",
+    "TelegramConcierge/Services/AssistantRoom.swift": "fcedb4897993967a704f6af31808d9eb8d8c6214a847909b505085a403f190e5",
     "TelegramConcierge/Services/ConversationManager.swift#declaration": "53b709e51efe69a0eeca2bff35671296cfd64c5810a2ddc71b0aed1005e4fa06",
     "TelegramConcierge/Services/HarnessAnnotations.swift": "d4e0df46d1acc8787cef31d522d0b71456f614166f9f22a4c761472221d5df5c",
     "TelegramConcierge/Services/OpenRouterService.swift#declaration": "51272020cb6063053dc3d5831c878acf9f440945b1925200cc6e5259e6efd804",
