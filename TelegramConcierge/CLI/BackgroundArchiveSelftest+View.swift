@@ -168,33 +168,85 @@ extension BackgroundArchiveHarness {
     /// V7: a prune-summary request inside a hidden-row turn carries the same
     /// archive section (with the disclosure) as the main request.
     private func pruneRequestViewSection() async {
+        // The isolated provider starts without a maximum. Keep the original
+        // 260k fixture above its legacy trigger for this case alone.
+        let key = KeychainHelper.maxContextTokensKey
+        let legacyMaximum = 250_000
+        do {
+            guard try KeychainHelper.strictSnapshot()[key] == nil else {
+                check("BV7 setup: expected an unset maximum", false); return
+            }
+            defer {
+                do {
+                    try KeychainHelper.delete(key: key)
+                    let restored = try KeychainHelper.strictSnapshot()[key] == nil
+                    check("BV7 restored the unset maximum", restored)
+                } catch { check("BV7 restore maximum", false, "\(error)") }
+            }
+            try KeychainHelper.save(key: key, value: String(legacyMaximum))
+            await hiddenRowTurn(promptTokens: 260_000, maximumOverride: legacyMaximum, expectPrune: true)
+        } catch { check("BV7 configure legacy maximum", false, "\(error)") }
+
+        await hiddenRowTurn(promptTokens: 260_000, maximumOverride: nil, expectPrune: false)
+        await hiddenRowTurn(promptTokens: 290_000, maximumOverride: nil, expectPrune: true)
+    }
+
+    private func hiddenRowTurn(promptTokens: Int, maximumOverride: Int?, expectPrune: Bool) async {
+        let suffix = maximumOverride == nil ? " (default 280k, prime \(promptTokens))" : ""
         let channel = SVRecordingChannel(kind: .telegram)
-        guard let (manager, batch) = await publishedButUncommitted(channel: channel, history: detailHistory()) else {
-            check("BV7 setup", false); return
+        let history = detailHistory()
+        guard let (manager, batch) = await publishedButUncommitted(channel: channel, history: history) else {
+            check("BV7 setup" + suffix, false); return
+        }
+        let maximum = maximumOverride ?? 280_000
+        let stored = KeychainHelper.load(key: KeychainHelper.maxContextTokensKey)
+        guard stored == maximumOverride.map({ String($0) }), manager.configuredMaxContextTokens() == maximum else {
+            check("BV7 expected maximum \(maximum)" + suffix, false); return
         }
         let archive = manager._testArchiveService
         await archive._testAcquireWriter()
-        server.script([chatText("primed", promptTokens: 260_000)])
+        server.script([chatText("primed", promptTokens: promptTokens)])
         manager._testStartTurn(for: Message(role: .user, content: "prime the prompt tokens"))
-        _ = await manager._testAwaitIdle(timeout: 40)
+        let primed = await manager._testAwaitIdle(timeout: 40)
+        let view = PruneSummaryRetention.compose(manager._testMessages, limit: KeepSummariesSetting.current())
+        check("BV7 usable prompt measurement of \(promptTokens) tokens" + suffix,
+              primed && manager.promptMeasurement(for: view) == promptTokens)
         server.clear()
+        // Keep the same script on both sides of the trigger. Without a
+        // prune only the first response is consumed before turn() rescripts.
         server.script([MidturnHarness.chatText("Prune summary of the older tool rounds."), MidturnHarness.chatText("after prune")])
         manager._testStartTurn(for: Message(role: .user, content: "this turn prunes first"))
-        _ = await manager._testAwaitIdle(timeout: 60)
+        let idle = await manager._testAwaitIdle(timeout: 60)
         let withSection = server.completeRequests.filter { system($0).contains("## ARCHIVED CONVERSATION HISTORY") }
         let sections = Set(withSection.map(archiveSection))
         let pruned = manager._testMessages.contains { $0.prunedContextSummary != nil }
-        check("BV7 a pre-request prune ran in the hidden-row turn", pruned && withSection.count >= 2, "requests \(withSection.count)")
-        check("BV7 the prune-summary and main requests carry one identical archive section with the disclosure",
-              sections.count == 1 && (sections.first ?? "").contains("left out of this table"), "\(sections.count) distinct")
+        check("BV7 hidden-row turn finished with the batch still live" + suffix, idle && contains(manager, batch))
+        if expectPrune {
+            check("BV7 a pre-request prune ran in the hidden-row turn" + suffix, pruned && withSection.count >= 2, "requests \(withSection.count)")
+            check("BV7 the prune-summary and main requests carry one identical archive section with the disclosure" + suffix,
+                  sections.count == 1 && (sections.first ?? "").contains("left out of this table"), "\(sections.count) distinct")
+        } else {
+            func toolIDs(_ messages: [Message]) -> [String] {
+                messages.flatMap(\.toolInteractions).flatMap(\.assistantMessage.toolCalls).map(\.id)
+            }
+            let original = toolIDs(history)
+            check("BV7 no prune and all tool rounds retained" + suffix,
+                  !pruned && manager.bgPruneTestPhase == "none" && !original.isEmpty && toolIDs(manager._testMessages) == original)
+            check("BV7 only the main request ran and it carries the disclosure" + suffix,
+                  server.completeRequests.count == 1 && mainRequests.count == 1 && withSection.count == 1
+                    && (sections.first ?? "").contains("left out of this table"))
+        }
         let batchDetail = manager._testMessages.filter { batch.contains($0.id) && PruneArchiveStore.needsSnapshot([$0]) }
         let summaryInBatch = batchDetail.contains { $0.prunedContextSummary != nil }
         await archive._testReleaseWriter()
-        await turn(manager, "commit after a prune", reply: "ok")
+        let recovered = await turn(manager, "commit after a prune", reply: "ok")
         let evidence = await archive.lastReconcileEvidence
-        check("BV7 after the writer frees: committed after the prune (baseline B, no model call)",
+        check("BV7 recovery turn finished" + suffix, recovered)
+        let commitLabel = expectPrune ? "BV7 after the writer frees: committed after the prune (baseline B, no model call)"
+                                     : "BV7 after the writer frees: committed without a prune (baseline B, no model call)"
+        check(commitLabel + suffix,
               containsNone(manager, batch) && evidence.count == 1, "\(evidence)")
-        check("BV7 baseline B: live detail on the batch → covering receipt plus a fresh snapshot; no detail left → none needed",
+        check("BV7 baseline B: live detail on the batch → covering receipt plus a fresh snapshot; no detail left → none needed" + suffix,
               batchDetail.isEmpty ? evidence.first?.fresh == nil
                                   : (evidence.first?.covering != nil && evidence.first?.fresh != nil),
               "summary in batch \(summaryInBatch), detail msgs \(batchDetail.count), \(evidence)")
