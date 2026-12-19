@@ -72,7 +72,63 @@ struct RoomHistorySelftest: AsyncParsableCommand {
         try await transitions(root.appendingPathComponent("groups"))
         try await hostile(root.appendingPathComponent("hostile"))
         try await lifecycle(root.appendingPathComponent("lifecycle"))
+        try await transferOrder(root.appendingPathComponent("transfer-order"))
         print("Room history checks passed")
+    }
+
+    func transferOrder(_ root: URL) async throws {
+        let store = RoomHistoryStore(root: root)
+        let model = Fake()
+        let history = engine(root, model)
+        let session = try await history.session()
+        let sent = row(90, "earlier send", .sent)
+        let receipt = row(8, "delayed receipt")
+        try await history.commitPrune(departure([sent]), in: session)
+        try await history.commitPrune(departure([receipt]), in: session)
+        try check(try store.load().tail.map(\.id) == [receipt.id, sent.id], "late receipt precedes send")
+
+        // The second wake arrives after the overrun but sorts ahead of it.
+        let body = (0..<20_000).map { "wake-\($0)🍃" }.joined()
+        let overrun = row(70, body, .topLevel)
+        let queued = row(4, "later wake", .topLevel)
+        try await history.commitConversationChunk(departure([overrun]), in: session)
+        try await history.commitConversationChunk(departure([queued]), in: session)
+        let waiting = try store.load()
+        try check(waiting.chunks.isEmpty && waiting.tail.map(\.id) == [queued.id, receipt.id, overrun.id, sent.id],
+                  "archive keeps both wakes in sequence without cutting")
+        try check(await model.requests.isEmpty, "no model work for queued wakes")
+
+        let restart = engine(root, model)
+        let fresh = try await restart.session()
+        let late = row(2, "last receipt")
+        let epoch = row(4, "restarted numbering", log: "B")
+        let change = departure([late, queued, epoch, overrun, late])
+        try check(try await restart.commitPrune(change, in: fresh) == 2, "only new identities transfer")
+        let saved = try store.load()
+        let text = RoomHistoryText(redactor: BashTools.SecretRedactor(environment: [:]))
+        let kept = text.render(saved.tail).utf8.count
+        try check(saved.tail.map(\.id) == [late.id, queued.id, epoch.id, overrun.id] &&
+                  saved.tail.last?.continuation == true && (20_000..<40_000).contains(kept),
+                  "retain by transfer, display by sequence with stable ties")
+        let older = try saved.chunks.flatMap { try store.read($0) }
+        try check(saved.chunks.count == 2 && saved.chunks.allSatisfy { (20_000...160_000).contains($0.bytes) } &&
+                  older.map(\.id) == [receipt.id, overrun.id, overrun.id, sent.id],
+                  "older records in sequence across bounded chunks")
+        let originals = [sent, receipt, overrun, queued, late, epoch]
+        let pieces = Dictionary(grouping: older + saved.tail, by: \.id)
+        try check(saved.seen == Set(originals.map(\.id)) && Set(pieces.keys) == saved.seen, "exact identity coverage")
+        for record in originals {
+            let lines = pieces[record.id] ?? []
+            try check(lines.first?.continuation == false && lines.dropFirst().allSatisfy(\.continuation) &&
+                      lines.map(\.body).joined().utf8.elementsEqual(record.text.utf8),
+                      "reconstruct each transferred body exactly once")
+        }
+        let replay = engine(root, model)
+        let resumed = try await replay.session()
+        try check(try await replay.commitPrune(change, in: resumed) == 0, "restart skips replayed break")
+        let again = try store.load()
+        try check(again.chunks.map(\.id) == saved.chunks.map(\.id) && again.tail.map(\.id) == saved.tail.map(\.id),
+                  "replay preserves sealed chunks and stable tail")
     }
 
     func bursts(_ root: URL) async throws {

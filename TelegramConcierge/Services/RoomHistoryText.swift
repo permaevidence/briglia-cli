@@ -110,6 +110,8 @@ struct RoomHistoryText {
         let to: [String]
         var continuation: Bool
         var body: String
+        // Private tail metadata, independent of the order shown to the model.
+        var transferOrder: Int? = nil
     }
 
     func line(_ record: RoomHistoryRecord) throws -> Line {
@@ -202,7 +204,15 @@ struct RoomHistoryText {
             return taken.reversed()
         }
 
+        // Restore transfer order across earlier breaks and restarts. Older
+        // indexes without ordinals keep their stored order before new rows.
+        stack.sort { ($0.line.transferOrder ?? -1) < ($1.line.transferOrder ?? -1) }
         let tail = takeSuffix(target: Self.keep + 1, minimum: Self.keep + 1, limit: Self.keep * 2)
+
+        // Order the entire older range before splitting it into model inputs.
+        // Only the retained suffix needs recency at a future break.
+        for i in stack.indices { stack[i].line.transferOrder = nil }
+        stack.sort { $0.line.id.seq < $1.line.id.seq }
         var newestFirst: [[Line]] = []
         while remaining > Self.ceiling + 1 {
             let count = (remaining + Self.ceiling - 1) / Self.ceiling

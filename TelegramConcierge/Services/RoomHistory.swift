@@ -215,16 +215,17 @@ final class RoomHistory {
         var accepted = 0
         for record in change.records where needed.remove(record.id) != nil {
             guard prune || archivedBatch || record.source == .topLevel else { continue }
-            index.tail.append(try text.line(record))
+            // Only first transfers advance this ordinal. A late receipt can
+            // have a smaller sequence than a wake already in the tail.
+            var line = try text.line(record)
+            line.transferOrder = index.seen.count
+            index.tail.append(line)
             index.seen.insert(record.id)
             accepted += 1
         }
         guard needed.isEmpty else { throw RoomHistoryError.missingRecord }
         guard accepted > 0 || (prune && !index.seen.isEmpty) else { return nil }
 
-        // Late receipts can predate a send already in the verbatim tail.
-        // Never reopen a sealed chunk or use a sequence high-water mark.
-        if accepted > 0 { index.tail.sort { $0.id.seq < $1.id.seq } }
         var files: [(UUID, [RoomHistoryText.Line])] = []
         if prune {
             index.lastPruneID = change.breakID
@@ -240,6 +241,9 @@ final class RoomHistory {
             index.updateGroups()
             index.publish()
         }
+        // Stable for equal sequences from independent logs, including
+        // after an archive-only transfer or a prune with no new records.
+        index.tail.sort { $0.id.seq < $1.id.seq }
         return (index, files, accepted)
     }
 
