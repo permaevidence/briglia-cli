@@ -1089,15 +1089,22 @@ extension ConversationManager {
                 }
 
                 // Deliver any user messages that arrived while this round ran.
-                // Tail-appending to the last tool result keeps the prompt
-                // prefix stable (same mechanism as the timestamp note above),
-                // so the cache is preserved and the model can steer mid-turn.
+                // Normally these ride the last result. In rollback mode a
+                // removable room result needs a separate user history entry.
                 // The wake note (§3.11) lists what is still running.
                 let wakeStatus: HarnessBackgroundStatus? = pendingMidTurnMessages.isEmpty ? nil
                     : await wakeNoteStatus(movedThisRound: Set(orderedToolResults.compactMap {
                         $0.outcomeBinding?.kind == .moved ? $0.outcomeBinding?.jobId : nil }))
-                if let consumed = deliverMidTurnMessages(into: &orderedToolResults, backgroundStatus: wakeStatus),
-                   let runID = activeRunId {
+                let historyCount = messagesForLLM.count
+                let consumed = deliverMidTurnMessages(into: &orderedToolResults, calls: assistantMessage.toolCalls,
+                                                       requestHistory: &messagesForLLM, backgroundStatus: wakeStatus)
+                if messagesForLLM.count != historyCount {
+                    // The last measurement plus this round would miss the
+                    // correction, and the next delta would charge it to the tool.
+                    lastPromptTokens = nil
+                    prevRoundPromptTokens = nil
+                }
+                if let consumed, let runID = activeRunId {
                     await TurnWakeCenter.shared.consume(runId: runID, upTo: consumed)
                 }
 

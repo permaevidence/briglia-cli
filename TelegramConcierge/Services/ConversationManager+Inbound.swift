@@ -821,8 +821,16 @@ extension ConversationManager {
         return true
     }
 
-    /// Drain queued mid-turn user messages into the last tool result of the
-    /// current round so the model sees them before its next LLM call. The
+    /// Result-only callers have no room calls or active request view.
+    @discardableResult
+    func deliverMidTurnMessages(into results: inout [ToolResultMessage],
+                                backgroundStatus: HarnessBackgroundStatus? = nil) -> UInt64? {
+        var history: [Message] = []
+        return deliverMidTurnMessages(into: &results, calls: [], requestHistory: &history,
+                                     backgroundStatus: backgroundStatus)
+    }
+
+    /// Drain queued mid-turn user messages before the next LLM call. The
     /// drained messages are appended to conversation history at this moment —
     /// they land just before the turn's final assistant message, matching what
     /// the model actually saw. Attachments can't ride inline mid-turn, so the
@@ -830,17 +838,22 @@ extension ConversationManager {
     /// Returns the highest wake generation whose message reached durable
     /// history in this drain (the caller consumes the wake up to it), or nil
     /// when nothing was delivered.
-    @discardableResult
-    func deliverMidTurnMessages(into results: inout [ToolResultMessage],
-                                        backgroundStatus: HarnessBackgroundStatus? = nil) -> UInt64? {
-        guard !pendingMidTurnMessages.isEmpty, !results.isEmpty else { return nil }
+    func deliverMidTurnMessages(into results: inout [ToolResultMessage], calls: [ToolCall],
+                                requestHistory: inout [Message],
+                                backgroundStatus: HarnessBackgroundStatus?) -> UInt64? {
+        guard !pendingMidTurnMessages.isEmpty, let host = results.last?.toolCallId else { return nil }
         guard !pendingMidTurnMessages.contains(where: { $0.roomDelivery != nil }) else { return nil }
         let queued = pendingMidTurnMessages
         let delivered: Bool
         if MidTurnDelivery.typedAnnotationsEnabled {
             delivered = deliverMidTurnMessagesTyped(into: &results, backgroundStatus: backgroundStatus)
         } else {
-            delivered = deliverMidTurnMessagesLegacy(into: &results, backgroundStatus: backgroundStatus)
+            // A room call can disappear from the very next request. Decide
+            // by the host call's identity while we still have the real queue,
+            // independent of peer presence or anything in the result text.
+            let roomHost = calls.contains { $0.id == host && $0.function.name == "room" }
+            delivered = deliverMidTurnMessagesLegacy(into: &results, roomHost: roomHost,
+                                                       requestHistory: &requestHistory, backgroundStatus: backgroundStatus)
         }
         guard delivered else { return nil }
         return noteAppendedToHistory(queued)
@@ -908,12 +921,13 @@ extension ConversationManager {
         return true
     }
 
-    /// Legacy flattened delivery — reachable only through the rollback flag
+    /// Legacy delivery — reachable only through the rollback flag
     /// (BRIGLIA_MIDTURN_TYPED_ANNOTATIONS=0 / ada.midturnLegacyDelivery). Restores
     /// the weaker static-marker behavior documented in the plan's Phase D.
     @discardableResult
-    private func deliverMidTurnMessagesLegacy(into results: inout [ToolResultMessage],
-                                              backgroundStatus: HarnessBackgroundStatus? = nil) -> Bool {
+    private func deliverMidTurnMessagesLegacy(into results: inout [ToolResultMessage], roomHost: Bool,
+                                              requestHistory: inout [Message],
+                                              backgroundStatus: HarnessBackgroundStatus?) -> Bool {
         let drained = pendingMidTurnMessages
         // (S7 correction round 3: as in the typed delivery.)
         guard recordJoiningPhoneQuestions(drained) else {
@@ -923,7 +937,6 @@ extension ConversationManager {
         pendingMidTurnMessages.removeAll()
         defer { persistPendingMidTurnQueue() }  // after saveConversation below
 
-        var blocks: [String] = []
         for message in drained {
             if !messages.contains(where: { $0.id == message.id }) {
                 messages.append(message)
@@ -931,19 +944,6 @@ extension ConversationManager {
             if let origin = message.originChannel {
                 lastMidTurnUserAddress = origin
             }
-            var block = """
-            [USER MESSAGE — arrived while you were working. This is the user speaking, with the same authority as any chat message. Factor it into the current task — adjust course if it asks you to, and make sure your final reply addresses it. If it needs an answer before your work completes, reply right away with the mid_turn_message_user tool.]
-            \(message.content)
-            """
-            let attachmentPaths =
-                message.imageFileNames.map { imagesDirectory.appendingPathComponent($0).path }
-                + message.documentFileNames.map { documentsDirectory.appendingPathComponent($0).path }
-                + message.referencedImageFileNames.map { imagesDirectory.appendingPathComponent($0).path }
-                + message.referencedDocumentFileNames.map { documentsDirectory.appendingPathComponent($0).path }
-            if !attachmentPaths.isEmpty {
-                block += "\n[Attached files (use read_file to view): \(attachmentPaths.joined(separator: ", "))]"
-            }
-            blocks.append(block)
             DebugTelemetry.log(
                 .info,
                 summary: "delivered mid-turn msg to model (legacy)",
@@ -960,10 +960,37 @@ extension ConversationManager {
             return false
         }
 
+        var blocks: [String] = []
+        for message in drained {
+            var body = message.content
+            let attachmentPaths =
+                message.imageFileNames.map { imagesDirectory.appendingPathComponent($0).path }
+                + message.documentFileNames.map { documentsDirectory.appendingPathComponent($0).path }
+                + message.referencedImageFileNames.map { imagesDirectory.appendingPathComponent($0).path }
+                + message.referencedDocumentFileNames.map { documentsDirectory.appendingPathComponent($0).path }
+            if !attachmentPaths.isEmpty {
+                body += "\n[Attached files (use read_file to view): \(attachmentPaths.joined(separator: ", "))]"
+            }
+            if roomHost {
+                // Request-only, path-only copy. Keep the original in history
+                // and leave the room result free of any human echo.
+                guard !requestHistory.contains(where: { $0.id == message.id }) else { continue }
+                requestHistory.append(Message(id: message.id, role: message.role, content: MarkerNeutralizer.escape(body),
+                                              timestamp: message.timestamp, kind: message.kind))
+            } else {
+                blocks.append("""
+                [USER MESSAGE — arrived while you were working. This is the user speaking, with the same authority as any chat message. Factor it into the current task — adjust course if it asks you to, and make sure your final reply addresses it. If it needs an answer before your work completes, reply right away with the mid_turn_message_user tool.]
+                \(body)
+                """)
+            }
+        }
+
         if let backgroundStatus, backgroundStatus.isValid {
             blocks.append(HarnessAnnotationRenderer.renderBackgroundStatus(backgroundStatus))
         }
-        results[results.count - 1].content += "\n\n" + blocks.joined(separator: "\n\n")
+        if !blocks.isEmpty {
+            results[results.count - 1].content += "\n\n" + blocks.joined(separator: "\n\n")
+        }
         noteJoinedUser(drained)
         return true
     }
