@@ -149,5 +149,27 @@ enum BackgroundPruneSelftestUnits {
         } catch {
             h.check("Room prompt fixtures", false, String(describing: error))
         }
+
+        // Stay over target so only protection can stop the scan.
+        let short = Array(history.prefix(3))
+        let skipped = manager.buildPrunePlan(for: short, totalTokens: total, targetTokens: target,
+                                             protectedIndex: 1, providerIsLMStudio: false)
+        h.check("A protected tool row still lets the scan reach the trailing user message",
+                skipped.isEmpty && skipped.pruningBoundary == 3)
+        let continued = manager.buildPrunePlan(for: short + [history[3]], totalTokens: total, targetTokens: target,
+                                               protectedIndex: 1, providerIsLMStudio: false)
+        h.check("Only the protected row is skipped when a later tool row is eligible",
+                continued.affectedIndices == [3] && continued.pruningBoundary == 4)
+
+        let author = AssistantRoom.Member(AssistantRoomSelftest.Fixture.member("b", "Birch", 2))
+        let recipient = AssistantRoom.Member(AssistantRoomSelftest.Fixture.member("default", "Aster", 1))
+        let row = AssistantRoom.Message(seq: 1, id: UUID(), at: short[2].timestamp, from: author,
+                                        to: [recipient], wake: false, text: "FYI")
+        let carrier = RoomDelivery(recipient: recipient.id, rows: [row]).carrier
+        let joined = manager.pruneSelection(short + [carrier, history[3]], total: total, target: target,
+                                            trigger: short[2].id, local: false)
+        h.check("A joining room delivery protects the trigger and every later row",
+                joined.plan.affectedIndices == [1] && joined.plan.pruningBoundary == 3
+                && joined.boundary == 2 && joined.compressed.isEmpty)
     }
 }

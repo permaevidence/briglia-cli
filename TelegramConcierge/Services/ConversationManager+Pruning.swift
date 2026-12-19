@@ -552,11 +552,12 @@ extension ConversationManager {
         let triggerIndex = trigger.flatMap { id in source.firstIndex { $0.id == id } }
         // The ordinary solo path retains its existing media policy. A room
         // trigger or a joining FYI keeps the whole triggering message.
-        let protectedIndex = triggerIndex.flatMap { index in
+        let protectedSuffixStart = triggerIndex.flatMap { index in
             source[index...].contains(where: { $0.roomDelivery != nil }) ? index : nil
         }
         let plan = buildPrunePlan(for: source, totalTokens: total, targetTokens: target,
-                                  protectedIndex: protectedIndex, providerIsLMStudio: local)
+                                  protectedIndex: nil, providerIsLMStudio: local,
+                                  protectedSuffixStart: protectedSuffixStart)
         let boundary = min(plan.pruningBoundary, max(0, source.count - 1), triggerIndex ?? source.count)
         return (plan, boundary, compressibleUserMessageIndices(upToIndex: boundary, in: source))
     }
@@ -566,7 +567,8 @@ extension ConversationManager {
         totalTokens initialTotalTokens: Int,
         targetTokens: Int,
         protectedIndex: Int?,
-        providerIsLMStudio: Bool
+        providerIsLMStudio: Bool,
+        protectedSuffixStart: Int? = nil
     ) -> PrunePlan {
         var totalTokens = initialTotalTokens
         var actions: [PruneAction] = []
@@ -578,7 +580,8 @@ extension ConversationManager {
         for i in 0..<sourceMessages.count {
             guard totalTokens > targetTokens else { break }
             pruningBoundary = i + 1
-            if let protectedIndex, i >= protectedIndex { break }
+            if let protectedSuffixStart, i >= protectedSuffixStart { break }
+            guard i != protectedIndex else { continue }
             guard !awaitingRoomReply(sourceMessages[i]) else { continue }
             if i < sourceMessages.count - 1, let batch = sourceMessages[i].roomDelivery,
                batch.recipient == roomOwner {
