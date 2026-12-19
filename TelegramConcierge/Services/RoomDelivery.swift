@@ -59,9 +59,15 @@ struct RoomDelivery: Codable, Equatable {
         return MarkerNeutralizer.escape(lines.joined(separator: "\n"))
     }
 
+    /// Native inventory and recipient lookup only. Transfers still require
+    /// a real participant, even in the isolated prompt selftest.
+    static var nativeOwner: AssistantRoom.ID? {
+        MultiAssistant.contextOverrideForTesting?.roomInventoryOwnerForTesting ?? RoomTool.current?.owner
+    }
+
     static func owner(for nativeTools: [ToolDefinition]) -> AssistantRoom.ID? {
         guard nativeTools.contains(where: { $0.function.name == "room" }) else { return nil }
-        return RoomTool.current?.owner
+        return nativeOwner
     }
 }
 

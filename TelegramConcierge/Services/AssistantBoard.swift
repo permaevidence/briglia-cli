@@ -76,6 +76,9 @@ enum MultiAssistant {
         var paths: Paths
         var me: Identity
         var peers: [Peer]
+        // Only read from contextOverrideForTesting. A prompt fixture can
+        // advertise a recipient without opening a delivery store.
+        var roomInventoryOwnerForTesting: AssistantRoom.ID? = nil
         func peer(_ profile: String) -> Peer? { peers.first { $0.profile == profile } }
     }
 

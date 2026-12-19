@@ -321,14 +321,11 @@ enum RoomPromptSelftest {
         do { try await staleBoard(h) }
         catch { h.check("Stale board fixture", false, String(describing: error)) }
         let prior = MultiAssistant.contextOverrideForTesting
-        let priorRoom = RoomTool.currentForTesting
         defer {
-            RoomTool.currentForTesting = priorRoom
             MultiAssistant.contextOverrideForTesting = prior
             BackgroundPruneSelftestRelease.useChat(h)
         }
-        let participants = try AssistantRoomSelftest.Fixture(h.filesRoot)
-        let receiver = try participants.open(0)
+        let recipient = AssistantRoom.ID(AssistantRoomSelftest.Fixture.member("default", "Green", 1))
         let multi = MultiAssistant.Context(
             paths: .init(shared: h.filesRoot.appendingPathComponent("shared")),
             me: .init(profile: "default", displayName: "Green", lease: "fixture", incarnation: "test"),
@@ -346,7 +343,7 @@ enum RoomPromptSelftest {
             let room = try await fill(archive, session: session, number: 1, existing: "")
             let section = room.section ?? ""
             MultiAssistant.contextOverrideForTesting = multi
-            RoomTool.currentForTesting = receiver
+            MultiAssistant.contextOverrideForTesting?.roomInventoryOwnerForTesting = recipient
             let view = PruneSummaryRetention.compose(history, limit: .defaultValue)
             manager._testSetPromptMeasurement(327_000, key: view.includingRoom(room).renderKey)
             h.router.summaryReply = { n, responses in
@@ -390,7 +387,6 @@ enum RoomPromptSelftest {
                     "idle=\(idle) noError=\(noError) sectionChars=\(section.count) requests=\(requests.count) "
                     + "summaries=\(summaries) mains=\(mains) " + checks.map { $0.detail }.joined(separator: " "))
             MultiAssistant.contextOverrideForTesting = nil
-            RoomTool.currentForTesting = nil
             h.server.clear()
             let soloReply = background ? Harness.rText("solo") : Harness.chat("solo", prompt: 100)
             h.startTurn(manager, "solo again", replies: [soloReply])
@@ -417,5 +413,84 @@ enum RoomPromptSelftest {
                     clean && manager._testLastError == nil && h.mainRequests.count == 1
                     && !cleanSystem.isEmpty && system.utf8.elementsEqual(cleanSystem.utf8))
         }
+        try await liveInline(h, history: history)
+    }
+
+    /// With a delivery store, the same oversized wake must be cut by the
+    /// inline commit between the summary retry and the first main request.
+    private static func liveInline(_ h: Harness, history: [Message]) async throws {
+        let prior = MultiAssistant.contextOverrideForTesting
+        let priorRoom = RoomTool.currentForTesting
+        defer {
+            RoomTool.currentForTesting = priorRoom
+            MultiAssistant.contextOverrideForTesting = prior
+        }
+        BackgroundPruneSelftestRelease.useChat(h)
+        let manager = await h.freshManager(history: history, switchOn: false)
+        try KeychainHelper.delete(key: KeychainHelper.maxContextTokensKey)
+        try KeychainHelper.delete(key: KeychainHelper.targetContextTokensKey)
+        let participants = try AssistantRoomSelftest.Fixture(h.filesRoot.appendingPathComponent("live-inline"))
+        let receiver = try participants.open(0)
+        MultiAssistant.contextOverrideForTesting = .init(paths: .init(shared: participants.paths.root),
+            me: .init(profile: "default", displayName: "Aster", lease: "fixture", incarnation: "test"),
+            peers: [.init(profile: "b", displayName: "Birch", leaseDirectory: nil, stateRoots: [])])
+        RoomTool.currentForTesting = receiver
+
+        let model = RoomHistorySelftest.Fake()
+        let archive = RoomHistorySelftest().engine(receiver.dataRoot, model)
+        manager.roomHistory = archive
+        let original = try await fill(archive, session: archive.session(), number: 1, existing: "")
+        let before = try archive.store.load()
+        guard let section = original.section, let wake = before.tail.first else { throw RoomHistoryError.missingRecord }
+        let view = PruneSummaryRetention.compose(history, limit: .defaultValue)
+        manager._testSetPromptMeasurement(327_000, key: view.includingRoom(original).renderKey)
+        h.router.summaryReply = { n, _ in n == 1 ? Harness.chat("", prompt: 100) : nil }
+        let idle = await h.turn(manager, "check the room view")
+        h.check("Live inline prune uses 87k and removes 15 rounds",
+                idle && manager._testLastError == nil && h.prunedIds(manager).count == 15
+                && h.noticeTexts.first?.contains("target ~87K") == true)
+
+        let requests = h.server.completeRequests.filter {
+            h.isMain($0) || h.bodyText($0).contains(BackgroundPruneSelftestRouter.summaryMarker)
+        }
+        func containsOnce(_ system: String, _ expected: String) -> Bool {
+            system.contains(expected) && system.components(separatedBy: RoomHistoryText.heading).count == 2
+                && checkMarkers(system).ok
+        }
+        h.check("Live inline summary and retry each see the original 68k section before the main request",
+                section.count == 68_000 && section.contains(MarkerNeutralizer.neutralizedForm)
+                && requests.count == 3 && h.router.summaries == 2 && h.mainRequests.count == 1
+                && requests.allSatisfy { $0.target.hasSuffix("/chat/completions") }
+                && requests.prefix(2).allSatisfy { !h.isMain($0) && containsOnce(MidturnHarness.ppSystem($0.body), section) }
+                && h.isMain(requests[2]))
+
+        // Reopen from disk so the expected main section cannot come from
+        // the manager's cached view or from the captured request itself.
+        let reopened = RoomHistorySelftest().engine(receiver.dataRoot, .init())
+        let committed = try reopened.capturePrompt()
+        let saved = try reopened.store.load()
+        let raw = try saved.chunks.flatMap { try reopened.store.read($0) }
+        let pending = try reopened.store.pending()
+        let calls = await model.requests
+        h.check("Inline cut preserves the entire wake across the raw chunk and its continuation",
+                before.chunks.isEmpty && before.tail.count == 1 && saved.chunks.count == 1 && pending == nil
+                && raw.count == 1 && saved.tail.count == 1 && raw[0].id == wake.id && saved.tail[0].id == wake.id
+                && !raw[0].continuation && saved.tail[0].continuation && raw[0].body.contains("room-sentinel")
+                && raw[0].body.contains(MarkerNeutralizer.neutralizedForm)
+                && (raw[0].body + saved.tail[0].body).utf8.elementsEqual(wake.body.utf8))
+        let current = committed.section ?? ""
+        let main = h.mainRequests.first.map { MidturnHarness.ppSystem($0.body) } ?? ""
+        h.check("Live main sees exactly one committed section with the inline summary and colleague notes",
+                calls.map(\.kind) == [.chunk, .colleagues] && !saved.hasWork
+                && calls.first?.input == reopened.makeText().render(raw)
+                && current.contains("exchange 1") && current.contains("peer roles 2")
+                && committed != original && containsOnce(main, current) && !main.contains("room-sentinel"))
+        let snapshot = try JSONDecoder().decode(ConversationManager.ContextUsageSnapshot.self,
+                                               from: Data(contentsOf: manager.contextUsageFileURL))
+        let updated = view.includingRoom(committed)
+        h.check("Live main measurement and saved metadata match only the newly committed section",
+                manager._testPromptRenderKey == updated.renderKey && snapshot.effectiveRenderKey == updated.renderKey
+                && snapshot.lastPromptTokens == 100 && manager.promptMeasurement(for: updated) == 100
+                && manager.promptMeasurement(for: view.includingRoom(original)) == nil)
     }
 }
