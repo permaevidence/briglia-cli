@@ -38,6 +38,7 @@ extension MidturnHarness {
         try await roomSettlement(fixture, sender)
         try await roomParking(fixture, sender)
         try await cancelRoomSend(root.appendingPathComponent("cancel-send"))
+        try await roomContention(root.appendingPathComponent("contention"))
     }
 
     private func cancelRoomSend(_ root: URL) async throws {

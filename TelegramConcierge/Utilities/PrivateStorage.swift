@@ -231,8 +231,9 @@ enum PrivateStorage {
     /// caller can tell "nothing changed" from "changed, durability unknown".
     /// Every other error means the target was not replaced.
     @discardableResult
-    static func writeAtomicallyPhased(_ data: Data, to url: URL, mode explicitMode: mode_t? = nil) throws -> String {
-        try writeAtomically(data, to: url, mode: explicitMode, phased: true)
+    static func writeAtomicallyPhased(_ data: Data, to url: URL, mode explicitMode: mode_t? = nil,
+                                      publicationLock: NSLock? = nil, validate: () throws -> Void = {}) throws -> String {
+        try writeAtomically(data, to: url, mode: explicitMode, phased: true, publicationLock: publicationLock, validate: validate)
     }
 
     @discardableResult
@@ -240,7 +241,8 @@ enum PrivateStorage {
         try writeAtomically(data, to: url, mode: explicitMode, phased: false)
     }
 
-    private static func writeAtomically(_ data: Data, to url: URL, mode explicitMode: mode_t?, phased: Bool) throws -> String {
+    private static func writeAtomically(_ data: Data, to url: URL, mode explicitMode: mode_t?, phased: Bool,
+                                        publicationLock: NSLock? = nil, validate: () throws -> Void = {}) throws -> String {
         let requested = url.standardizedFileURL.path
         let (kind, currentMode) = lstatKind(requested)
         let target: String
@@ -281,7 +283,8 @@ enum PrivateStorage {
         case .other:
             throw StorageError(description: "refusing to write \(requested): not a regular file (socket, FIFO or device)")
         }
-        try replaceContents(of: target, with: data, mode: finalMode, phased: phased)
+        try replaceContents(of: target, with: data, mode: finalMode, phased: phased,
+                            publicationLock: publicationLock, validate: validate)
         return target
     }
 
@@ -327,7 +330,8 @@ enum PrivateStorage {
     }
 
     /// The write proper — `target` is already resolved and classified.
-    private static func replaceContents(of target: String, with data: Data, mode: mode_t, phased: Bool = false) throws {
+    private static func replaceContents(of target: String, with data: Data, mode: mode_t, phased: Bool,
+                                        publicationLock: NSLock?, validate: () throws -> Void) throws {
         let targetURL = URL(fileURLWithPath: target)
         let dir = targetURL.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
@@ -363,10 +367,19 @@ enum PrivateStorage {
             unlink(tmp.path)
             throw StorageError(description: "could not move \(tmp.lastPathComponent) into place at \(target): injected failure (test seam)")
         }
-        guard rename(tmp.path, target) == 0 else {
-            let why = String(cString: strerror(errno))
+        // A caller can serialize the final validity check and rename with
+        // revocation without holding its lock across either fsync.
+        do {
+            publicationLock?.lock()
+            defer { publicationLock?.unlock() }
+            try validate()
+            guard rename(tmp.path, target) == 0 else {
+                let why = String(cString: strerror(errno))
+                throw StorageError(description: "could not move \(tmp.lastPathComponent) into place at \(target): \(why)")
+            }
+        } catch {
             unlink(tmp.path)
-            throw StorageError(description: "could not move \(tmp.lastPathComponent) into place at \(target): \(why)")
+            throw error
         }
         guard phased else {
             try fsyncDirectory(dir.path)

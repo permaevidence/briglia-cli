@@ -968,7 +968,8 @@ extension ConversationManager {
                         // change).
                         do {
                             let executedResults = try await StageMarkers.$round.withValue(round) {
-                                let batch = RoomTool.Batch(trigger: currentUserMessageId, round: round)
+                                let sender = salvageRunId.map { (gate: roomSendGate, run: $0) }
+                                let batch = RoomTool.Batch(trigger: currentUserMessageId, round: round, sender: sender)
                                 return try await RoomTool.$batch.withValue(batch) {
                                     try await toolExecutor.executeParallel(executableCalls)
                                 }

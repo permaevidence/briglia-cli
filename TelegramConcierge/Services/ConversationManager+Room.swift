@@ -16,10 +16,11 @@ extension ConversationManager {
               pendingAmbientTriggers.isEmpty, admitsRoom, roomInFlight == nil,
               let room = RoomTool.current else { return }
         do {
-            guard let batch = try room.takeDelivery(at: .idle),
+            let run = UUID()
+            guard let batch = try room.takeDelivery(at: .idle, attempt: run),
                   let trigger = installRoomCarrier(batch) else { return }
             statusMessage = "Processing room messages..."
-            startActiveProcessing(for: trigger, roomBatch: batch)
+            startActiveProcessing(for: trigger, roomBatch: (run, batch))
         } catch { reportRoomFailure(error) }
     }
 
@@ -30,7 +31,7 @@ extension ConversationManager {
         do {
             if let waking, waking.recipient == room.owner {
                 roomInFlight = (run, waking)
-            } else if let batch = try room.takeDelivery(at: .turn), installRoomCarrier(batch) != nil {
+            } else if let batch = try room.takeDelivery(at: .turn, attempt: run), installRoomCarrier(batch) != nil {
                 roomInFlight = (run, batch)
             }
         } catch { reportRoomFailure(error) }
@@ -73,7 +74,7 @@ extension ConversationManager {
         guard !results.isEmpty, activeRunId == run, admitsRoom, roomInFlight == nil,
               let room = RoomTool.current else { return }
         do {
-            guard let batch = try room.takeDelivery(at: .round) else { return }
+            guard let batch = try room.takeDelivery(at: .round, attempt: run) else { return }
             let missing = batch.missing(in: messages, rounds: activeTurnCheckpoints[run]?.retainedInteractions ?? [])
             if !missing.isEmpty {
                 results[results.count - 1].roomDelivery = RoomDelivery(recipient: room.owner, rows: missing)
@@ -92,10 +93,12 @@ extension ConversationManager {
                 batch.missing(in: committedMessages).isEmpty,
               let room = RoomTool.settlementRoom, room.owner == batch.recipient else { return }
         do {
-            try room.finishDelivery(batch)
+            try room.finishDelivery(batch, attempt: owner)
             roomInFlight = nil
             if admitsRoom { checkRoomExchange(room) }
-        } catch { reportRoomFailure(error) }
+        } catch {
+            showMaintenanceNotice("Could not save the room delivery receipt. Pending messages may wake this assistant again.")
+        }
     }
 
     func endRoomTurn(run: UUID) {
@@ -107,8 +110,10 @@ extension ConversationManager {
         // Shutdown and update leave recovery to the next owner.
         guard admitsRoom, batch.missing(in: committedMessages).isEmpty,
               let room = RoomTool.settlementRoom, room.owner == batch.recipient else { return }
-        do { try room.finishDelivery(batch) }
-        catch { reportRoomFailure(error) }
+        do { try room.finishDelivery(batch, attempt: run) }
+        catch {
+            showMaintenanceNotice("Could not save the room delivery receipt. Pending messages may wake this assistant again.")
+        }
     }
 
     func stopRoomWakes() {

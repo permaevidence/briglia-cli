@@ -67,6 +67,7 @@ class ConversationManager: ObservableObject {
     private(set) var hostActivity = HostStatus.Activity()
     var activeRunId: UUID? {
         didSet {
+            if oldValue != activeRunId { roomSendGate.changedRun(activeRunId) }
             // startActiveProcessing takes ownership before the restore gate.
             // /stop and stopPolling can release it before the run's guarded
             // defer, or leave it to that defer for a checkpoint owner.
@@ -379,6 +380,7 @@ class ConversationManager: ObservableObject {
     /// A projection owned by one main turn. Its durable copy lives in the
     /// participant inbox, independent of user and email queue recovery.
     var roomInFlight: (run: UUID, batch: RoomDelivery)?
+    let roomSendGate = RoomSendGate()
     var roomStopsInProgress = 0
 
     // MARK: Mid-turn early wake state (plan v7, release 1a)

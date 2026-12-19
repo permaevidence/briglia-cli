@@ -22,24 +22,42 @@ extension AssistantRoom {
         var preparing: [Reference]?
         var pending: RoomDelivery?
         var held: Bool?
+        var attempt: UUID?
+    }
+
+    private struct WakeHold: Codable {
+        let through: Int64
+        let projected: [Reference]
     }
 
     private var inboxURL: URL { historyRoot.appendingPathComponent("delivery.json") }
-    private var receiptURL: URL { historyRoot.appendingPathComponent("settled.json") }
+    private var holdURL: URL { historyRoot.appendingPathComponent("held-wakes.json") }
+
+    // Each run can answer several batches. A delayed writer must never
+    // replace another run's evidence, even for an identical reissued batch.
+    private func receiptURL(_ batch: RoomDelivery, attempt: UUID?) -> URL {
+        guard let attempt else { return historyRoot.appendingPathComponent("settled.json") }
+        return historyRoot.appendingPathComponent("settled-\(attempt)-\(batch.rows[0].id).json")
+    }
 
     /// Lock order is room, then private. Settlement takes only the latter.
     /// Keep the inode outside the directory erased by a recipient wipe.
-    func withInboxLock<T>(_ body: () throws -> T) throws -> T {
+    func withInboxLock<T>(opportunistic: Bool = false, _ body: () throws -> T) throws -> T {
         let url = dataRoot.appendingPathComponent("room-delivery.lock")
         _ = try Disk.exists(url)
-        guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: 10) else { throw Failure.busy }
+        let lock: ProfileFileLock
+        switch ProfileFileLock.take(url, waitSeconds: opportunistic ? 0 : 10) {
+        case .acquired(let acquired): lock = acquired
+        case .busy: throw Failure.busy
+        case .failed: throw Failure.damaged
+        }
         defer { lock.release() }
         return try body()
     }
 
     private func inbox() throws -> Inbox {
         guard try Disk.exists(historyRoot, directory: true), try Disk.exists(inboxURL) else { return Inbox() }
-        var state = try Disk.load(Inbox.self, inboxURL)
+        let state = try Disk.load(Inbox.self, inboxURL)
         guard (1...2).contains(state.version), state.heldThrough >= 0 else { throw Failure.damaged }
         if let refs = state.preparing {
             guard state.version == 2, (1...RoomDelivery.limit).contains(refs.count),
@@ -48,12 +66,23 @@ extension AssistantRoom {
         }
         if let batch = state.pending {
             guard batch.valid, batch.recipient == owner else { throw Failure.damaged }
-            if state.version == 2, try Disk.exists(receiptURL),
-               try Disk.load([Reference].self, receiptURL) == batch.rows.map(Reference.init) {
-                state.pending = nil
-            }
         }
         return state
+    }
+
+    /// A receipt is authoritative even if cleanup never ran. Remove it
+    /// only after the cleared journal has passed its directory barrier.
+    private func reconcileReceipt(_ state: inout Inbox, persist: Bool) throws {
+        guard state.version == 2, state.held != true, state.preparing == nil,
+              let batch = state.pending else { return }
+        let url = receiptURL(batch, attempt: state.attempt)
+        guard try Disk.exists(url), try Disk.load([Reference].self, url) == batch.rows.map(Reference.init) else { return }
+        state.pending = nil
+        state.attempt = nil
+        if persist {
+            try Disk.write(state, inboxURL)
+            try Disk.remove(url)
+        }
     }
 
     /// Caller holds room.lock, plus the private lock for mutations.
@@ -64,6 +93,7 @@ extension AssistantRoom {
     /// preparation too. Never infer delivery from an absent mailbox file.
     private func recoveredInbox(persist: Bool = true) throws -> Inbox {
         var state = try inbox()
+        try reconcileReceipt(&state, persist: persist)
         let legacy = state.version == 1 ? state.pending : nil
         guard let refs = state.preparing ?? legacy?.rows.map(Reference.init) else { return state }
         let stored = try deliveryHistory(sequences: Set(refs.map(\.seq)))
@@ -99,7 +129,7 @@ extension AssistantRoom {
         }
     }
 
-    func takeDelivery(at point: DeliveryPoint) throws -> RoomDelivery? {
+    func takeDelivery(at point: DeliveryPoint, attempt: UUID? = nil) throws -> RoomDelivery? {
         try access(asAssistant: true, waitSeconds: point == .idle ? 0 : 0.1) { _, _, _ in
             var firstPage: [Message]?
             if try !Disk.exists(historyRoot, directory: true) {
@@ -110,6 +140,7 @@ extension AssistantRoom {
             }
             return try withInboxLock {
                 var state = try recoveredInbox()
+                try applyWakeHold(to: &state)
                 var rows = state.pending?.rows ?? []
                 var fresh: [Message] = []
                 if rows.isEmpty {
@@ -140,6 +171,7 @@ extension AssistantRoom {
                 state.preparing = nil
                 state.pending = batch
                 state.held = nil
+                state.attempt = attempt
                 try Disk.write(state, inboxURL)
                 try disk.ack(owner, rows: batch.rows, sent: false)
                 return batch
@@ -147,47 +179,86 @@ extension AssistantRoom {
         }
     }
 
-    /// No dependency on room.lock, shared recovery or the presence of peers.
-    /// A late answer cannot recreate wiped state or clear another batch.
-    func finishDelivery(_ batch: RoomDelivery) throws {
+    /// Publish evidence BEFORE trying either lock. Never create a directory
+    /// here or write a journal from an unlocked snapshot. An interrupted
+    /// cleanup is replayed by the next take or memory replacement.
+    func finishDelivery(_ batch: RoomDelivery, attempt: UUID? = nil) throws {
         guard hasAssistantLease else { throw Failure.unavailable }
-        guard batch.recipient == owner, try Disk.exists(historyRoot, directory: true) else { return }
-        try withInboxLock {
-            var state = try inbox()
-            guard state.version == 2, state.preparing == nil, state.held != true, state.pending == batch else { return }
-            state.pending = nil
-            do { try Disk.write(state, inboxURL) }
-            catch {
-                // A failed journal replacement need not repeat paid work.
-                // This bounded fallback is inert for every other batch.
-                try Disk.write(batch.rows.map(Reference.init), receiptURL)
+        func matches(_ state: Inbox) throws -> Bool {
+            guard state.version == 2, state.preparing == nil, state.held != true,
+                  state.attempt == attempt, state.pending == batch else { return false }
+            return try !Disk.exists(holdURL)
+        }
+        guard batch.recipient == owner, try matches(inbox()) else { return }
+        let url = receiptURL(batch, attempt: attempt)
+        do {
+            try Disk.write(batch.rows.map(Reference.init), url)
+        } catch {
+            // If only the receipt path failed, the journal can still settle.
+            try withInboxLock {
+                var state = try inbox()
+                guard try matches(state) else { return }
+                state.pending = nil
+                state.attempt = nil
+                try Disk.write(state, inboxURL)
             }
+            return
+        }
+        do {
+            try withInboxLock(opportunistic: true) {
+                var state = try inbox()
+                guard try matches(state) else { return }
+                try reconcileReceipt(&state, persist: true)
+            }
+        } catch Failure.busy {
+            // The receipt alone is sufficient.
+        } catch {
+            print("[Room] Delivery settled. Journal cleanup will retry.")
         }
     }
 
-    /// A stop holds the addressed backlog through an exact sequence cut.
-    /// Rows stay available for the next natural turn. Later requests may wake.
+    /// The atomic head rename commits a sequence, including an unfinished
+    /// append redo. On contention sample just that publication, never the
+    /// partly updated mail directory. No wall clock or later drain sets the cut.
     func holdRoomWakes(projected: Set<UUID>) throws {
-        try access(asAssistant: true, waitSeconds: 0.2) { head, _, _ in
+        func record(_ through: Int64) throws {
+            guard through > 0 else { return }
             try Disk.ensure(historyRoot)
-            try withInboxLock {
-                var state = try recoveredInbox()
-                state.heldThrough = head.last
-                // A stopped carrier already durable in chat needs no more work.
-                // Leave an uncommitted round for the next turn.
-                if let pending = state.pending {
-                    if pending.rows.allSatisfy({ projected.contains($0.id) }) {
-                        try disk.ack(owner, rows: pending.rows, sent: false)
-                        state.pending = nil
-                        state.held = nil
-                    } else {
-                        // A late completion of the stopped run must not
-                        // settle this batch before it is taken again.
-                        state.held = true
-                    }
-                }
-                try Disk.write(state, inboxURL)
-            }
+            let pending = try inbox().pending?.rows ?? []
+            let saved = pending.filter { projected.contains($0.id) }.map(Reference.init)
+            try Disk.write(WakeHold(through: through, projected: saved), holdURL)
         }
+        do {
+            try access(asAssistant: true, waitSeconds: 0.2) { head, _, _ in try record(head.last) }
+        } catch Failure.busy {
+            guard hasAssistantLease, let doc = try AssistantRegistry.read(disk.registry),
+                  let me = doc.record(owner.profile), me.state == "active", ID(me) == owner else {
+                throw Failure.unavailable
+            }
+            guard try Disk.exists(disk.headFile) else { return }
+            try record(disk.readHead().last)
+        }
+    }
+
+    /// Under both locks, before any selection. Retrying after a crash can
+    /// repeat an ack, but cannot move the cut forward or hold a newer wake.
+    private func applyWakeHold(to state: inout Inbox) throws {
+        guard try Disk.exists(holdURL) else { return }
+        let hold = try Disk.load(WakeHold.self, holdURL)
+        guard hold.through > 0, hold.through < Int64.max else { throw Failure.damaged }
+        state.heldThrough = max(state.heldThrough, hold.through)
+        if let pending = state.pending, pending.rows.allSatisfy({ $0.seq <= hold.through }) {
+            if pending.rows.map(Reference.init) == hold.projected {
+                try disk.ack(owner, rows: pending.rows, sent: false)
+                state.pending = nil
+                state.held = nil
+            } else {
+                state.held = true
+            }
+            state.attempt = nil
+        }
+        try Disk.write(state, inboxURL)
+        try Disk.remove(holdURL)
+        try PrivateStorage.fsyncDirectory(historyRoot.path)
     }
 }

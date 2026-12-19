@@ -760,7 +760,7 @@ extension ConversationManager {
     /// the record is committed here (the shipped order: Telegram, the
     /// terminal, ambient turns, the resume, a recovered job's wake).
     func startActiveProcessing(for userMessage: Message, record committed: TurnRecordCommit? = nil,
-                               roomBatch: RoomDelivery? = nil) {
+                               roomBatch: (run: UUID, batch: RoomDelivery)? = nil) {
         guard activeRunId == nil, activeProcessingTask == nil else {
             print("[ConversationManager] Ignoring startActiveProcessing because a run is already active")
             return
@@ -788,7 +788,7 @@ extension ConversationManager {
             phoneLink?.noteMarkerFailure()
             return
         }
-        let runId = UUID()
+        let runId = roomBatch?.run ?? UUID()
         activeRunId = runId
         activeTurnTriggerMessage = userMessage
         adoptTurnRecord(record, for: runId)
@@ -814,7 +814,7 @@ extension ConversationManager {
         let historyGeneration = archiveGeneration
         activeProcessingTask = Task { [weak self] in
             // Setup recovery switches to full mode before the task runs.
-            self?.beginRoomTurn(run: runId, waking: roomBatch)
+            self?.beginRoomTurn(run: runId, waking: roomBatch?.batch)
             await self?.runActiveProcessing(for: userMessage, runId: runId, historyGeneration: historyGeneration)
         }
     }

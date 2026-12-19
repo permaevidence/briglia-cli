@@ -16,6 +16,9 @@ import Crypto
 extension ConversationManager {
 
     func stopActiveExecution(notify address: ChannelAddress? = nil) async {
+        // Revoke room publication before the first actor hop. The processing
+        // task and its siblings keep running until the stop intent is saved.
+        roomSendGate.beginStop()
         roomStopsInProgress += 1
         defer { roomStopsInProgress -= 1 }
         // 1. Cut off and persist FIRST (mid-turn early wake §3.9.1): the
@@ -157,6 +160,7 @@ extension ConversationManager {
         activeProcessingTask?.cancel()
         let hasCheckpointOwner = activeRunId.flatMap { activeTurnCheckpoints[$0]?.isEnvelope } == true
         if !hasCheckpointOwner { activeProcessingTask = nil; activeRunId = nil }
+        roomSendGate.finishCutoff()
         currentTurnLogIsActive = false
         turnActivity = nil
         await TurnWakeCenter.shared.disarm()

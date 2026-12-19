@@ -96,6 +96,32 @@ extension AssistantRoomSelftest {
         try partialInboxAck(Fixture(root.appendingPathComponent("partial")))
         try legacyInbox(Fixture(root.appendingPathComponent("legacy")))
         try heldInbox(Fixture(root.appendingPathComponent("held")))
+        try reissuedInbox(Fixture(root.appendingPathComponent("reissued")))
+    }
+
+    private func reissuedInbox(_ f: Fixture) throws {
+        let a = try f.open(0), b = try f.open(1)
+        let first = UUID(), second = UUID(), third = UUID()
+        _ = try a.send(to: ["Birch"], text: "same rows", wake: true, key: "reissue")
+        guard let batch = try b.takeDelivery(at: .round, attempt: first) else { throw Failure("missing round") }
+        try b.holdRoomWakes(projected: [])
+        try b.finishDelivery(batch, attempt: first)
+        try check("a stopped attempt cannot settle before the hold is folded into the journal",
+                  try b.takeDelivery(at: .idle) == nil && b.takeDelivery(at: .turn, attempt: second) == batch)
+        try b.finishDelivery(batch, attempt: first)
+        let reopened = try f.open(1)
+        try check("late settlement cannot consume identical rows taken by a new run",
+                  try reopened.takeDelivery(at: .turn, attempt: third) == batch)
+        let url = b.dataRoot.appendingPathComponent("room-delivery.lock")
+        guard case .acquired(let lock) = ProfileFileLock.take(url) else { throw Failure("private lock missing") }
+        defer { lock.release() }
+        try reopened.finishDelivery(batch, attempt: third)
+        try b.finishDelivery(batch, attempt: second)
+        lock.release()
+        try check("old completion cannot overwrite a newer durable receipt", try b.takeDelivery(at: .turn) == nil)
+        try b.wipe()
+        try reopened.finishDelivery(batch, attempt: third)
+        try check("late run receipt cannot recreate the wiped directory", try !Room.Disk.exists(b.historyRoot, directory: true))
     }
 
     private func interruptedInbox(_ f: Fixture, survivorWakes: Bool) throws {

@@ -104,6 +104,8 @@ extension AssistantRoom {
     }
 
     struct Disk {
+        nonisolated(unsafe) static var sendContentionForTesting: (@Sendable (UUID) -> Void)?
+
         let registry: AssistantRegistry.Paths
         var byteLimit = AssistantRoom.logByteLimit
         var recordLimit = AssistantRoom.logRecordLimit
@@ -196,7 +198,16 @@ extension AssistantRoom {
             try Self.ensure(root)
             let url = root.appendingPathComponent("room.lock")
             _ = try Self.exists(url)
-            guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: waitSeconds) else { throw Failure.busy }
+            // Observe an actual failed acquisition without substituting a
+            // test lock or shortening the normal bounded wait below.
+            if let observe = Self.sendContentionForTesting, let sender = RoomTool.batch?.sender,
+               case .busy = ProfileFileLock.take(url) { observe(sender.run) }
+            let lock: ProfileFileLock
+            switch ProfileFileLock.take(url, waitSeconds: waitSeconds) {
+            case .acquired(let acquired): lock = acquired
+            case .busy: throw Failure.busy
+            case .failed: throw Failure.damaged
+            }
             defer { lock.release() }
 
             try Self.cleanTemps(root)
@@ -293,8 +304,14 @@ extension AssistantRoom {
             head.change = .append(retry, text: text, previousFirst: previous)
             // Still under room.lock. Everything above is local to this
             // attempt. Once the redo record publishes, finish even on stop.
-            try checkCancellation()
-            try store(head)
+            _ = try Self.exists(headFile)
+            let data = try MultiAssistant.encoder.encode(head)
+            if let sender = RoomTool.batch?.sender {
+                try checkCancellation()
+                try sender.gate.publish(run: sender.run, data: data, to: headFile)
+            } else {
+                try PrivateStorage.writeAtomicallyPhased(data, to: headFile, mode: 0o600, validate: checkCancellation)
+            }
             try finish(&head)
         }
 

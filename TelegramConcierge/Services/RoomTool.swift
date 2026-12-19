@@ -46,6 +46,43 @@ extension AvailableTools {
         ], required: ["action"])))
 }
 
+/// The executor cannot hop to the main actor while holding room.lock.
+/// Serialize only the redo rename with ownership changes and /stop. No
+/// actor, file lock acquisition, encoding or durability wait inside this lock.
+final class RoomSendGate: @unchecked Sendable {
+    private let mutex = NSLock()
+    private var allowed: UUID?
+    private var cutoffs = 0
+
+    func changedRun(_ run: UUID?) {
+        mutex.lock()
+        defer { mutex.unlock() }
+        allowed = cutoffs == 0 ? run : nil
+    }
+
+    func beginStop() {
+        mutex.lock()
+        defer { mutex.unlock() }
+        cutoffs += 1
+        allowed = nil
+    }
+
+    func finishCutoff() {
+        mutex.lock()
+        defer { mutex.unlock() }
+        cutoffs -= 1
+    }
+
+    struct Revoked: Error {}
+
+    func publish(run: UUID, data: Data, to file: URL) throws {
+        try PrivateStorage.writeAtomicallyPhased(data, to: file, mode: 0o600, publicationLock: mutex) {
+            guard allowed == run else { throw Revoked() }
+            try Task.checkCancellation()
+        }
+    }
+}
+
 struct RoomTool {
     typealias Room = AssistantRoom
 
@@ -54,6 +91,7 @@ struct RoomTool {
     struct Batch: Sendable {
         let trigger: UUID
         let round: Int
+        var sender: (gate: RoomSendGate, run: UUID)? = nil
 
         func key(callID: String, names: [String], text: String, wake: Bool) throws -> String {
             let fields = [trigger.uuidString, String(round), callID, wake ? "1" : "0", text] + names.map {
@@ -214,6 +252,10 @@ struct RoomTool {
             }
         } catch is CancellationError {
             throw CancellationError()
+        } catch is RoomSendGate.Revoked {
+            // Throwing from the task group would cancel unrelated tools
+            // before the manager finished saving the stop marker.
+            return Self.unavailable
         } catch Room.Failure.unknownNames(_, let valid) {
             return #"{"error":"Unknown or ambiguous assistant. Valid names follow.","names":["# +
                 valid.map { RoomHistoryText.quoted(name($0)) }.joined(separator: ",") + "]}"
