@@ -269,7 +269,9 @@ extension ConversationManager {
         guard let liveBytes = try? encoder.encode(live) else { return .deferred }
         let owner = activeRunId
         let result: ArchiveReconcileResult
+        let roomTransfer: RoomTransfer?
         do {
+            roomTransfer = try beginRoomTransfer()
             result = try await archiveService.reconcileCommittedBatch(live: live, baseline: baseline, jobReceipt: receipt)
         } catch {
             print("[ConversationManager] Archive commit refused: \(error.localizedDescription)")
@@ -293,14 +295,12 @@ extension ConversationManager {
         }
         let candidate = messages.filter { !wanted.contains($0.id) }
         do {
-            try writeHistoryFile(try encoder.encode(candidate))
+            try writeRoomBoundary(candidate, using: encoder, transfer: roomTransfer, prune: false)
         } catch {
             await MaintenanceAlertCenter.shared.reportFailure(.archiveCommit,
                 error: "could not save the conversation without the archived messages: \(error.localizedDescription)", deterministic: false)
             return .failed
         }
-        messages = candidate
-        committedMessages = candidate
         lastPromptTokens = nil
         lastCompletionTokens = nil
         cleanupOrphanedToolAttachmentSnapshots()
@@ -414,7 +414,8 @@ extension ConversationManager {
         // It is appended after the source segment in archive prompts, so it can
         // clarify dangling references without becoming part of the reusable
         // prefix or dumping unrelated future conversation into summarization.
-        let recentMessages = currentMessages.prefix(2)
+        let omitted = RoomConversation.omitted(currentMessages)
+        let recentMessages = currentMessages.lazy.filter { !omitted.contains($0.id) }.prefix(2)
         let currentContext: String?
         if !recentMessages.isEmpty {
             currentContext = recentMessages.map { msg in

@@ -108,11 +108,11 @@ extension ConversationManager {
             images: imagesDirectory, documents: documentsDirectory, tools: inputs.tools,
             calendar: inputs.calendarContext, email: inputs.emailContext, summaries: inputs.chunkSummaries,
             totalChunks: inputs.totalChunkCount, date: inputs.turnStartDate, deferred: inputs.deferredMCPSummaries,
-            persona: inputs.persona, editing: inputs.editingRun?.config ?? .standard)
+            persona: inputs.persona?.withRoom(publishedRoom(inputs.persona?.room)), editing: inputs.editingRun?.config ?? .standard)
         let providerIsLMStudio = currentProviderIsLMStudio()
         var totalTokens: Int
         let decisionView = PruneSummaryRetention.compose(messages, limit: KeepSummariesSetting.current())
-        if let real = promptMeasurement(for: decisionView.includingRoom(inputs.persona?.room)) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(publishedRoom(inputs.persona?.room))) {
             totalTokens = real + estimatedTokensAddedSinceLastPrompt(currentUserMessageId: inputs.currentUserMessageId, isLMStudio: providerIsLMStudio, in: decisionView.messages)
         } else {
             totalTokens = mandatoryEstimate.tokens
@@ -131,11 +131,11 @@ extension ConversationManager {
             images: imagesDirectory, documents: documentsDirectory, tools: inputs.tools,
             calendar: inputs.calendarContext, email: inputs.emailContext, summaries: inputs.chunkSummaries,
             totalChunks: inputs.totalChunkCount, date: inputs.turnStartDate, deferred: inputs.deferredMCPSummaries,
-            persona: inputs.persona, editing: inputs.editingRun?.config ?? .standard)
+            persona: inputs.persona?.withRoom(publishedRoom(inputs.persona?.room)), editing: inputs.editingRun?.config ?? .standard)
         let providerIsLMStudio = currentProviderIsLMStudio()
         var totalTokens: Int
         let decisionView = PruneSummaryRetention.compose(history, limit: KeepSummariesSetting.current())
-        if let real = promptMeasurement(for: decisionView.includingRoom(inputs.persona?.room)) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(publishedRoom(inputs.persona?.room))) {
             totalTokens = real + (rounds.last.map { currentTurnInteractionTokens($0, isLMStudio: providerIsLMStudio) } ?? 0)
         } else {
             totalTokens = mandatoryEstimate.tokens
@@ -211,7 +211,7 @@ extension ConversationManager {
         let limits = bgPruneLimits(identity: identity.identity, model: identity.model)
         // Step 3: today's plan on the same source.
         let providerIsLMStudio = currentProviderIsLMStudio()
-        let targetTokens = configuredTargetContextTokens(maximum: limits.maximum, room: inputs.persona?.room)
+        let targetTokens = configuredTargetContextTokens(maximum: limits.maximum, room: publishedRoom(inputs.persona?.room))
         let plan = buildPrunePlan(for: source, totalTokens: totalTokens, targetTokens: targetTokens,
                                   protectedIndex: nil, providerIsLMStudio: providerIsLMStudio)
         let safeBoundary = min(plan.pruningBoundary, max(messages.count - 1, 0))
@@ -226,7 +226,9 @@ extension ConversationManager {
         guard totalTokens < limits.ceiling else { return ineligible("at-ceiling") }
         guard BackgroundPruneCeiling.backgroundAllowed(maximum: limits.maximum, ceiling: limits.ceiling) else { return ineligible("headroom") }
         let projected = BackgroundPruneCeiling.saturatingAdd(
-            BackgroundPruneCeiling.saturatingSubtract(totalTokens, plan.savedTokens), BackgroundPruneCeiling.metadataAllowance)
+            BackgroundPruneCeiling.saturatingSubtract(totalTokens,
+                BackgroundPruneCeiling.saturatingAdd(plan.savedTokens, roomWakeSavings(compressedIndices, in: source))),
+            BackgroundPruneCeiling.metadataAllowance)
         guard projected <= limits.maximum else { return ineligible("insufficient") }
         let manifestIDs = manifestIndices.map { source[$0].id }
         if let trigger = inputs.currentUserMessageId, manifestIDs.contains(trigger) { return ineligible("trigger") }
@@ -252,6 +254,11 @@ extension ConversationManager {
             safeBoundary: safeBoundary, anchor: anchor, manifestIDs: manifestIDs, triggerMessageID: inputs.currentUserMessageId,
             snapshotRef: reference, totalTokens: totalTokens, targetTokens: targetTokens,
             deadline: ContinuousClock.now.advanced(by: .milliseconds(Int(seconds * 1000))))
+        do { job.roomTransfer = try beginRoomTransfer() }
+        catch {
+            PruneArchiveStore.release(reference)
+            return ineligible("room")
+        }
         job.activityId = beginMaintenance(.pruning)
         backgroundPruneJob = job
         var frozenInputs = inputs
@@ -284,7 +291,21 @@ extension ConversationManager {
         job.worker = worker
         job.monitor = Task { @MainActor [weak self] in
             let result = await worker.value
-            self?.bgPruneWorkerTerminated(jobId: jobId, generation: generation, result: result)
+            guard let self else { return }
+            self.bgPruneWorkerTerminated(jobId: jobId, generation: generation, result: result)
+            // This same job owns the deferred archive requests. Wait for
+            // the actual checked apply, never speculate from the freeze.
+            guard let active = self.backgroundPruneJob, active.id == jobId, active.isReady,
+                  let transfer = active.roomTransfer else { return }
+            let charge: RoomTurnSpend? = await withCheckedContinuation { active.roomDecision = $0 }
+            guard let charge else { return }
+            defer {
+                if let activity = active.activityId { self.endMaintenance(activity); active.activityId = nil }
+                active.workerTerminated = true
+                self.bgPruneReleaseSlot(active)
+            }
+            do { try await transfer.finish(inline: false, manager: self, charge: charge) }
+            catch { self.bgPruneLog("bgprune.room.deferred") }
         }
         let deadline = job.deadline
         job.watchdog = Task { @MainActor [weak self] in
@@ -332,6 +353,8 @@ extension ConversationManager {
     private func bgPruneReleaseSlot(_ job: BackgroundPruneJob) {
         guard !job.released, backgroundPruneJob === job, job.workerTerminated, !job.isApplying else { return }
         job.released = true
+        job.roomDecision?.resume(returning: nil)
+        job.roomDecision = nil
         PruneArchiveStore.release(job.snapshotRef)
         backgroundPruneJob = nil
         scheduleSummaryRetentionIdlePass()
@@ -494,7 +517,7 @@ extension ConversationManager {
         defer { PruneArchiveStore.release(stubReference) }
         var candidateView = source
         applyPrunePlan(plan, to: &candidateView)
-        _ = pruneCompressibleUserMessages(upToIndex: job.safeBoundary, in: &candidateView)
+        _ = pruneCompressibleUserMessages(upToIndex: job.safeBoundary, in: &candidateView, selected: Set(job.compressedIndices))
         if plan.toolActionCount > 0 { pruneOldCompactToolLogs(in: &candidateView) }
         let hadSummary = PruneSummaryRetention.isFullAnchor(candidateView[anchor])
         let summaryParts = [candidateView[anchor].prunedContextSummary, text].compactMap { $0 }.filter { !$0.isEmpty }
@@ -530,7 +553,8 @@ extension ConversationManager {
         }
         // 7. Checked write; failure keeps live memory, runs no cleanup.
         do {
-            try writeHistoryFile(try encoder.encode(candidateLive))
+            try writeRoomBoundary(candidateLive, using: encoder, transfer: job.roomTransfer,
+                                  rounds: liveRounds, prune: true)
         } catch {
             backgroundPruneFallbackDue = true
             let failure = "Could not commit pruned conversation: \(error.localizedDescription). Live details and the snapshot remain; the disk file may contain the complete old or new state. No cleanup ran."
@@ -540,8 +564,6 @@ extension ConversationManager {
             return (outcome, [:])
         }
         // 8. Tail, synchronous.
-        messages = candidateLive
-        committedMessages = candidateLive
         var trackerPreimage = source
         applyPrunePlan(plan, to: &trackerPreimage, clearTrackers: true)
         cleanupOrphanedToolAttachmentSnapshots(additionalLiveInteractions: liveRounds)
@@ -577,7 +599,16 @@ extension ConversationManager {
         case .writeFailed: break
         }
         job.phase = .retiring(.abandon)
-        bgPruneReleaseSlot(job)
+        if job.committed, !job.revoked, backgroundPruneSwitchOn,
+           let decision = job.roomDecision, let transfer = job.roomTransfer, transfer.enabled,
+           (try? transfer.history.needsWork(in: transfer.session)) == true {
+            job.workerTerminated = false
+            job.activityId = beginMaintenance(.pruning)
+            job.roomDecision = nil
+            decision.resume(returning: transfer.history.spend(for: activeRunId))
+        } else {
+            bgPruneReleaseSlot(job)
+        }
     }
 
     // MARK: Reduction step R (§7.7)
@@ -962,7 +993,7 @@ extension ConversationManager {
             try await compactActiveTurn(runID: runID, history: messagesForLLM,
                 tools: tools, calendar: calendarContext, email: emailContext,
                 summaries: chunkSummaries, totalChunks: totalChunkCount, date: systemPromptDate,
-                deferred: deferredSummaries, execution: execution, persona: persona)
+                deferred: deferredSummaries, execution: execution, persona: persona.withRoom(publishedRoom(persona.room)))
             CacheDiagnostics.noteTransition("compaction", lane: .main)
             let maintenanceSpend = max(0, (activeTurnCheckpoints[runID]?.maintenanceSpendUSD ?? 0) - priorMaintenanceSpend)
             cumulativeToolSpendUSD += maintenanceSpend; todaySpentUSD += maintenanceSpend; monthSpentUSD += maintenanceSpend
@@ -997,6 +1028,7 @@ extension ConversationManager {
     /// projection, then summary composition. Its estimate and its send use
     /// this same value; nothing ever writes it back.
     func requestView(_ history: [Message], runId: UUID?, limit: KeepSummariesLimit) throws -> ComposedHistory {
+        try roomHistory?.flushCommit()
         let projected = try activeTurnCheckpoints[runId ?? UUID()]?.projectedHistory(history, canonical: messages) ?? history
         let view = PruneSummaryRetention.compose(projected, limit: limit)
         Self.requestViewObserverForTesting?(view)
@@ -1034,7 +1066,10 @@ extension ConversationManager {
                                 inputs: BackgroundPruneSummaryInputs) async -> BackgroundPruneSummaryOutcome {
         guard !plan.isEmpty || !compressedIndices.isEmpty else { return .text(nil) }
         guard let selected = inputs.execution else { return .cancelled }
-        let currentTurnInteractions = inputs.currentTurnInteractions
+        let ordinary = RoomConversation.pruneInput(sourceMessages, affected: plan.affectedIndices + compressedIndices)
+        if ordinary.roomOnly { return .text(ordinary.note) }
+        let sourceMessages = ordinary.source
+        let currentTurnInteractions = inputs.currentTurnInteractions.map(RoomConversation.ordinary)
         let tools = inputs.tools
         let calendarContext = inputs.calendarContext
         let emailContext = inputs.emailContext
@@ -1046,7 +1081,7 @@ extension ConversationManager {
         let persona = inputs.persona
         // /keepsummaries: one composition (read once here) for every attempt;
         // the canonical source still drives the manifest and the fallback.
-        let requestMessages = PruneSummaryRetention.compose(sourceMessages, limit: KeepSummariesSetting.current()).messages
+        let requestMessages = RoomConversation.visible(PruneSummaryRetention.compose(sourceMessages, limit: KeepSummariesSetting.current()).messages)
 
         let manifest = pruneSummaryManifest(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages)
         guard !manifest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .text(nil) }
@@ -1069,7 +1104,7 @@ extension ConversationManager {
         This is internal memory, not a user-facing reply.
 
         PRUNE MANIFEST:
-        \(manifest)
+        \(manifest)\(ordinary.guidance)
         [END PRUNE SUMMARY REQUEST]
         """
 
@@ -1367,6 +1402,7 @@ extension ConversationManager {
             try? await sendText("Background pruning: OFF.")
             return
         }
+        if job.committed { job.monitor?.cancel() }
         let phaseAtOff = job.phase.name
         if job.isReady {
             job.phase = .retiring(.off)
@@ -1406,6 +1442,7 @@ extension ConversationManager {
     func backgroundPruneStatusLine(now: Date = Date()) -> String {
         var line = "✂️ Background pruning: " + (backgroundPruneSwitchOn ? "on" : "off")
         guard let job = backgroundPruneJob else { return line }
+        if job.committed && job.isRetiring { return line + " (summarizing colleague history)" }
         switch job.phase {
         case .running:
             if !job.phaseWaiters.isEmpty {
@@ -1427,6 +1464,7 @@ extension ConversationManager {
     func backgroundPruneStopPass() -> BackgroundPruneStopNote? {
         guard let job = backgroundPruneJob else { return nil }
         let phase = job.phase.name
+        if job.committed { job.monitor?.cancel() }
         if job.isRunning {
             job.phase = .retiring(.stop)
             job.worker?.cancel()
@@ -1466,6 +1504,7 @@ extension ConversationManager {
         backgroundPruneFallbackDue = false
         backgroundPruneT0AppliedRun = nil
         guard let job = backgroundPruneJob else { return }
+        if job.committed { job.monitor?.cancel() }
         if job.isReady {
             job.phase = .retiring(.generation)
             bgPruneReleaseSlot(job)

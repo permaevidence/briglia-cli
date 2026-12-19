@@ -304,7 +304,10 @@ extension ConversationManager {
                 }
                 // Generate the compact log now — before clearing interactions —
                 // so the agent retains a lightweight summary of what tools ran.
-                if targetMessages[index].compactToolLog == nil, !targetMessages[index].toolInteractions.isEmpty {
+                if targetMessages[index].toolInteractions.contains(where: RoomConversation.hasPeerRound) {
+                    targetMessages[index].compactToolLog = buildCompactToolExecutionLog(
+                        from: RoomConversation.ordinary(targetMessages[index].toolInteractions))
+                } else if targetMessages[index].compactToolLog == nil, !targetMessages[index].toolInteractions.isEmpty {
                     targetMessages[index].compactToolLog = buildCompactToolExecutionLog(
                         from: targetMessages[index].toolInteractions
                     )
@@ -342,9 +345,11 @@ extension ConversationManager {
         timeFormatter.timeStyle = .short
 
         var sections: [String] = []
+        let hidden = RoomConversation.omitted(sourceMessages)
         for index in (plan.affectedIndices + compressedIndices).sorted() {
             guard sourceMessages.indices.contains(index) else { continue }
             let message = sourceMessages[index]
+            if hidden.contains(message.id) { continue }
             var lines: [String] = []
             let role = message.role == .user ? "user" : "assistant"
             lines.append("Turn \(index + 1) (\(role), \(timeFormatter.string(from: message.timestamp)))")
@@ -413,10 +418,14 @@ extension ConversationManager {
         summaryLimit: KeepSummariesLimit
     ) async -> String? {
         guard !plan.isEmpty || !compressedIndices.isEmpty else { return nil }
+        let ordinary = RoomConversation.pruneInput(sourceMessages, affected: plan.affectedIndices + compressedIndices)
+        if ordinary.roomOnly { return ordinary.note }
+        let sourceMessages = ordinary.source
+        let currentTurnInteractions = currentTurnInteractions.map(RoomConversation.ordinary)
         // /keepsummaries: the decision's composition, for every attempt
         // (retries and tool-refusal replies included). The canonical source
         // still drives the manifest and the fallback.
-        let requestMessages = PruneSummaryRetention.compose(sourceMessages, limit: summaryLimit).messages
+        let requestMessages = RoomConversation.visible(PruneSummaryRetention.compose(sourceMessages, limit: summaryLimit).messages)
 
         // Only the newly unprotected oversized newest tool turn takes the
         // bounded path. Ordinary historical-prune request bytes stay unchanged.
@@ -457,7 +466,7 @@ extension ConversationManager {
         This is internal memory, not a user-facing reply.
 
         PRUNE MANIFEST:
-        \(manifest)
+        \(manifest)\(ordinary.guidance)
         [END PRUNE SUMMARY REQUEST]
         """
 
@@ -700,6 +709,7 @@ extension ConversationManager {
         }
         for index in compressedIndices {
             guard sourceMessages.indices.contains(index) else { continue }
+            guard !RoomConversation.carrier(sourceMessages[index]) else { continue }
             lines.append("Turn \(index + 1): compressed synthetic \(sourceMessages[index].kind.rawValue) message.")
         }
         guard !lines.isEmpty else { return nil }
@@ -935,6 +945,8 @@ extension ConversationManager {
         )
             }
         totalTokens -= plan.savedTokens
+        totalTokens -= roomWakeSavings(compressedIndices, in: plannedSource)
+        totalTokens += roomSectionDelta(from: persona?.room)
         totalTokens += PruneSummaryRetention.compose(messagesForLLM, limit: summaryLimit).messages.reduce(0) { $0 + prunedContextSummaryTokens(for: $1) + $1.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 } } - oldMetadataTokens
         let anyPruned = !plan.actions.isEmpty || !compressedIndices.isEmpty
         // If we pruned but context is STILL over budget, report exhausted so the

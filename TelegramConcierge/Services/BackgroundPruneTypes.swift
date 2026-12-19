@@ -159,6 +159,8 @@ final class BackgroundPruneJob {
     var activityId: UUID?
     var worker: Task<BackgroundPruneWorkerResult, Never>?
     var monitor: Task<Void, Never>?
+    var roomTransfer: RoomTransfer?
+    var roomDecision: CheckedContinuation<RoomTurnSpend?, Never>?
     var watchdog: Task<Void, Never>?
     var phase: BackgroundPrunePhase = .running
     var workerTerminated = false

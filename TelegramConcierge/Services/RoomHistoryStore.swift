@@ -22,7 +22,7 @@ struct RoomHistoryStore {
         var summary: String?
     }
 
-    struct Snapshot: Codable {
+    struct Snapshot: Codable, Equatable {
         var colleagues = ""
         var groups: [Group] = []
         var recent: [Group] = []
@@ -183,5 +183,42 @@ struct RoomHistoryStore {
 
     func wipe() throws {
         if try present() { try FileManager.default.removeItem(at: folder) }
+    }
+}
+
+extension RoomHistoryStore {
+    /// Exactly one outstanding primary write. A history rename is witnessed
+    /// by its exact bytes. A checkpoint keeps the compaction snapshot ID
+    /// across later round appends and the final outcome save.
+    struct Intent: Codable {
+        enum Witness: Codable {
+            case history(String)
+            case checkpoint(UUID)
+        }
+        let witness: Witness
+        let breakID: UUID
+        let prune: Bool
+        let lines: [RoomHistoryText.Line]
+    }
+
+    var transferURL: URL { folder.appendingPathComponent("pending-transfer") }
+
+    func pending() throws -> Intent? {
+        guard try present(), try exists(transferURL, directory: false) else { return nil }
+        return try JSONDecoder().decode(Intent.self, from: Data(contentsOf: transferURL))
+    }
+
+    func stage(_ intent: Intent) throws {
+        if try !present() { try PrivateStorage.ensureDirectory(folder) }
+        guard try present(), try !exists(transferURL, directory: false) else {
+            throw RoomHistoryError.damagedArchive
+        }
+        try PrivateStorage.writeAtomically(try JSONEncoder().encode(intent), to: transferURL, mode: 0o600)
+    }
+
+    func acknowledge() throws {
+        guard try present(), try exists(transferURL, directory: false) else { return }
+        try FileManager.default.removeItem(at: transferURL)
+        try PrivateStorage.fsyncDirectory(folder.path)
     }
 }

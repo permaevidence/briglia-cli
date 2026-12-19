@@ -3,7 +3,8 @@ import Foundation
 /// One owner per profile, under the same lifecycle gate as the conversation.
 /// The caller chooses when pruning occurs and owns the job. No timer, wake,
 /// independent background work or prompt invalidation originates here.
-actor RoomHistory {
+@MainActor
+final class RoomHistory {
     struct Session: Equatable, Sendable {
         fileprivate let id = UUID()
     }
@@ -24,24 +25,40 @@ actor RoomHistory {
     }
 
     private typealias Index = RoomHistoryStore.Index
-    private let store: RoomHistoryStore
-    private let summarize: RoomHistorySummarizer
-    private let makeText: @Sendable () -> RoomHistoryText
+    let store: RoomHistoryStore
+    private let summarize: RoomHistorySummarizer?
+    private let archive: ConversationArchiveService?
+    private var modelRun: RoomModelRun?
+    private var turnSpend: RoomTurnSpend?
+
+    func spend(for owner: UUID?) -> RoomTurnSpend {
+        if owner != nil, let turnSpend, turnSpend.owner == owner { return turnSpend }
+        let cost = RoomTurnSpend(owner: owner)
+        turnSpend = cost
+        return cost
+    }
+
+    let makeText: @Sendable () -> RoomHistoryText
     private var state: Index?
     private var generation: Session? = Session()
     private var worker: UUID?
     private var inlinePublication: UUID?
     private var rendered: RoomPrompt?
+    // The primary write succeeded but the private index still needs a retry.
+    var pendingCommit: RoomHistoryStore.Intent?
+    var unconfirmedWrite: RoomHistoryStore.Intent.Witness?
 
-    init(archive: ConversationArchiveService) {
+    nonisolated init(archive: ConversationArchiveService) {
         store = RoomHistoryStore(root: StoragePaths.dataRoot)
         makeText = { RoomHistoryText(redactor: BashTools.SecretRedactor()) }
-        summarize = { try await archive.roomHistoryReply($0) }
+        self.archive = archive
+        summarize = nil
     }
 
-    init(testRoot: URL, environment: [String: String] = [:], summarize: @escaping RoomHistorySummarizer) {
+    nonisolated init(testRoot: URL, environment: [String: String] = [:], summarize: @escaping RoomHistorySummarizer) {
         store = RoomHistoryStore(root: testRoot)
         makeText = { RoomHistoryText(redactor: BashTools.SecretRedactor(environment: environment)) }
+        archive = nil
         self.summarize = summarize
     }
 
@@ -63,9 +80,13 @@ actor RoomHistory {
     /// replacing archive/. Resume after the final apply or rollback.
     func suspendForReplacement() {
         generation = nil
+        pendingCommit = nil
+        unconfirmedWrite = nil
         state = nil
         rendered = nil
         worker = nil
+        modelRun = nil
+        turnSpend = nil
         inlinePublication = nil
     }
 
@@ -103,16 +124,21 @@ actor RoomHistory {
         inlinePublication = nil
         guard !index.tail.isEmpty || !index.chunks.isEmpty else { return nil }
         if let rendered { return rendered.section }
+        let view = render(index)
+        rendered = view
+        return view.section
+    }
+
+    private func render(_ index: Index) -> RoomPrompt {
         let text = makeText()
         let value = index.published.render(using: text) + "\n" + text.render(index.tail)
-        let section = MarkerNeutralizer.escape(value)
-        rendered = RoomPrompt(section: section)
-        return section
+        return RoomPrompt(section: MarkerNeutralizer.escape(value))
     }
 
     /// Seal only the published text. Pending work, raw chunk files and
     /// the seen set are not additional prompt content.
     func capturePrompt() throws -> RoomPrompt {
+        try flushCommit()
         guard try prompt(enabled: true, in: session()) != nil, let rendered else {
             return RoomPrompt(section: nil)
         }
@@ -133,6 +159,20 @@ actor RoomHistory {
         return MarkerNeutralizer.escape(RoomHistoryText.heading + "\nPeer chunk \(number)\n" + makeText().render(lines))
     }
 
+    func needsPrune(in session: Session) throws -> Bool {
+        var index = try current(session)
+        if index.hasWork { return true }
+        let prior = index.published
+        index.publish()
+        if prior != index.published { return true }
+        // An ordinary archive can leave an overfull verbatim tail.
+        return !index.tail.isEmpty && makeText().render(index.tail).utf8.count >= 2 * RoomHistoryText.keep
+    }
+
+    func needsWork(in session: Session) throws -> Bool {
+        try current(session).hasWork
+    }
+
     /// The sole non-prune exception. Append only departed top-level wakes,
     /// without cutting a chunk or publishing completed background work.
     @discardableResult
@@ -149,14 +189,32 @@ actor RoomHistory {
 
     /// nil means no break to publish. A replay after a lost acknowledgement
     /// must not expose work that completed since the original break.
-    private func transfer(_ change: RoomHistoryChange, prune: Bool, in session: Session) throws -> Int? {
+    func transfer(_ change: RoomHistoryChange, prune: Bool, in session: Session, archivedBatch: Bool = false) throws -> Int? {
+        guard let next = try plan(change, prune: prune, in: session, archivedBatch: archivedBatch) else { return nil }
+        try save(next.index, adding: next.files)
+        inlinePublication = nil
+        rendered = nil
+        return next.accepted
+    }
+
+    /// The compaction guard must size the projected pending section instead
+    /// of counting neither the removed rounds nor their new history.
+    func preview(_ intent: RoomHistoryStore.Intent, in session: Session) throws -> RoomPrompt {
+        guard let next = try plan(intent.change, prune: intent.prune, in: session, archivedBatch: true) else {
+            return try capturePrompt()
+        }
+        return render(next.index)
+    }
+
+    private func plan(_ change: RoomHistoryChange, prune: Bool, in session: Session, archivedBatch: Bool)
+        throws -> (index: Index, files: [(UUID, [RoomHistoryText.Line])], accepted: Int)? {
         var index = try current(session)
         if prune && change.breakID == index.lastPruneID { return nil }
         var needed = change.before.subtracting(change.after).subtracting(index.seen)
         let text = makeText()
         var accepted = 0
         for record in change.records where needed.remove(record.id) != nil {
-            guard prune || record.source == .topLevel else { continue }
+            guard prune || archivedBatch || record.source == .topLevel else { continue }
             index.tail.append(try text.line(record))
             index.seen.insert(record.id)
             accepted += 1
@@ -164,6 +222,9 @@ actor RoomHistory {
         guard needed.isEmpty else { throw RoomHistoryError.missingRecord }
         guard accepted > 0 || (prune && !index.seen.isEmpty) else { return nil }
 
+        // Late receipts can predate a send already in the verbatim tail.
+        // Never reopen a sealed chunk or use a sequence high-water mark.
+        if accepted > 0 { index.tail.sort { $0.id.seq < $1.id.seq } }
         var files: [(UUID, [RoomHistoryText.Line])] = []
         if prune {
             index.lastPruneID = change.breakID
@@ -179,10 +240,7 @@ actor RoomHistory {
             index.updateGroups()
             index.publish()
         }
-        try save(index, adding: files)
-        inlinePublication = nil
-        rendered = nil
-        return accepted
+        return (index, files, accepted)
     }
 
     /// Inline mode may publish within this same break, provided no request
@@ -191,10 +249,15 @@ actor RoomHistory {
         guard try transfer(change, prune: true, in: session) != nil else {
             return try await finishPending(in: session)
         }
+        return try await finishInline(in: session)
+    }
+
+    func finishInline(in session: Session, run: RoomModelRun? = nil) async throws -> Report {
         let ticket = UUID()
         inlinePublication = ticket
         defer { if inlinePublication == ticket { inlinePublication = nil } }
-        let report = try await finishPending(in: session)
+        let report = try await finishPending(in: session, run: run)
+        try run?.validate()
         if inlinePublication == ticket, report.requests > 0 {
             var index = try current(session)
             index.publish()
@@ -211,16 +274,23 @@ actor RoomHistory {
         report.requests += 1
         let reply: RoomHistoryReply
         do {
-            reply = try await summarize(request)
+            if let summarize {
+                reply = try await summarize(request)
+            } else if let archive, let modelRun {
+                reply = try await modelRun.reply(request, archive: archive)
+            } else { throw RoomHistoryError.deferred }
         } catch {
             guard generation == session else { throw RoomHistoryError.staleSession }
             try Task.checkCancellation()
+            try modelRun?.validate()
             if error is CancellationError { throw CancellationError() }
             report.failed += 1
             return nil
         }
         guard generation == session else { throw RoomHistoryError.staleSession }
         try Task.checkCancellation()
+        try modelRun?.validate()
+        try flushCommit()
         report.promptTokens += min(1_000_000_000, max(0, reply.promptTokens ?? 0))
         report.completionTokens += min(1_000_000_000, max(0, reply.completionTokens ?? 0))
         let limit = request.kind == .colleagues ? RoomHistoryText.colleagues : RoomHistoryText.summary
@@ -235,17 +305,20 @@ actor RoomHistory {
     /// Retry after restart or at a prune. Each missing artifact gets at most
     /// one attempt per pass. A failed notes update blocks later notes only.
     /// No provider error text escapes into the prompt, diagnostics or store.
-    func finishPending(in session: Session) async throws -> Report {
+    func finishPending(in session: Session, run: RoomModelRun? = nil) async throws -> Report {
+        try flushCommit()
         let start = try current(session)
         guard start.hasWork else { return Report() }
         guard worker == nil else { return Report(pending: true, busy: true) }
         let ticket = UUID()
         worker = ticket
-        defer { if worker == ticket { worker = nil } }
+        modelRun = run ?? RoomModelRun(limit: nil) { [weak self] in self?.generation == session }
+        defer { if worker == ticket { worker = nil; modelRun = nil } }
         let text = makeText()
         var report = Report()
 
         for i in start.chunks.indices {
+            if modelRun?.sends.remaining == 0 { break }
             var index = try current(session)
             let chunk = index.chunks[i]
             guard chunk.summary == nil || index.contextThrough == i else { continue }
@@ -269,6 +342,7 @@ actor RoomHistory {
         }
 
         for group in start.groups where group.summary == nil && group.first < group.last {
+            if modelRun?.sends.remaining == 0 { break }
             var index = try current(session)
             guard index.groups.contains(group) else { continue }
             var children: [String] = []

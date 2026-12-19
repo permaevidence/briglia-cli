@@ -165,6 +165,7 @@ extension ConversationManager {
                 )
             } else {
                 let archiveStartTime = Date()
+                let roomTransfer = try beginRoomTransfer()
                 let messagesToArchive = contextResult.messagesToArchive
                 let summarizationContext = buildSummarizationContext(
                     chunkSummaries: chunkSummaries,
@@ -208,9 +209,7 @@ extension ConversationManager {
                         throw PruneArchiveStore.Failure("Archived batch changed before removal; live messages retained")
                     }
                     let candidate = messages.filter { !archivedIDs.contains($0.id) }
-                    try writeHistoryFile(try encoder.encode(candidate))
-                    messages = candidate
-                    committedMessages = candidate
+                    try writeRoomBoundary(candidate, using: encoder, transfer: roomTransfer, prune: false)
                     CacheDiagnostics.noteTransition("archive-commit", lane: .main)
                     lastPromptTokens = nil
                     lastCompletionTokens = nil
@@ -266,10 +265,12 @@ extension ConversationManager {
             editing: editingRun.config
         )
         let initialToolsForRound = initialNativeTools + initialMainMcpTools
-        // Capture only the published room after archive adoption. Every
-        // attempt, including a background summary, keeps this same view.
-        let room = await captureRoomPrompt(nativeTools: initialNativeTools)
-        let turnPersona = persona.withRoom(room)
+        // Freeze room eligibility with the native inventory. Only an
+        // actual prune or compaction can republish within this turn.
+        try roomHistory?.flushCommit()
+        let initialRoom = await captureRoomPrompt(nativeTools: initialNativeTools)
+        var room: RoomPrompt? { publishedRoom(initialRoom) }
+        var turnPersona: PromptPersona { persona.withRoom(room) }
         let prePruneSystemPromptDate = currentSystemPromptTimestamp()
 
         // Prune stored tool interactions if full context exceeds budget
@@ -341,7 +342,11 @@ extension ConversationManager {
         let spendLimitStatus = currentSpendLimitStatus(referenceDate: Date())
         let toolSpendLimitDailyUSD = spendLimitStatus.effectiveDailyLimitUSD
         let toolSpendLimitMonthlyUSD = spendLimitStatus.effectiveMonthlyLimitUSD
-        var cumulativeToolSpendUSD: Double = 0
+        let roomSpend = initialRoom == nil ? nil : roomHistory?.spend(for: salvageRunId)
+        var cumulativeToolSpendUSD: Double = 0 {
+            didSet { roomSpend?.ordinary = cumulativeToolSpendUSD }
+        }
+        var chargedThisTurn: Double { cumulativeToolSpendUSD + (roomSpend?.maintenance ?? 0) }
         var localToolInteractions: [ToolInteraction] = []
         // Fresh bash-wait window and repeat-timeout guards for this run
         // (BASH_V2_PLAN §9.2/§9.4 — the ledger is turn-scoped).
@@ -450,7 +455,7 @@ extension ConversationManager {
             // /keepsummaries: read once per round; this round's estimate and
             // send (and every resend inside it) compose with this value.
             let roundLimit = KeepSummariesSetting.current()
-            print("[ConversationManager] Tool round \(round) (turn spend: $\(formatUSD(cumulativeToolSpendUSD)) / \(toolSpendLimitPerTurnUSD.map { "$" + formatUSD($0) } ?? "no cap"), today: $\(formatUSD(todaySpentUSD)), month: $\(formatUSD(monthSpentUSD)))")
+            print("[ConversationManager] Tool round \(round) (turn spend: $\(formatUSD(chargedThisTurn)) / \(toolSpendLimitPerTurnUSD.map { "$" + formatUSD($0) } ?? "no cap"), today: $\(formatUSD(todaySpentUSD)), month: $\(formatUSD(monthSpentUSD)))")
             
             // Call LLM (with tools available for chaining)
             let llmStartTime = Date()
@@ -744,7 +749,7 @@ extension ConversationManager {
                 todaySpentUSD += roundSpendUSD
                 monthSpentUSD += roundSpendUSD
                 KeychainHelper.recordOpenRouterSpend(roundSpendUSD)
-                print("[ConversationManager] Round \(round) spend: +$\(formatUSD(roundSpendUSD)) (total $\(formatUSD(cumulativeToolSpendUSD)))")
+                print("[ConversationManager] Round \(round) spend: +$\(formatUSD(roundSpendUSD)) (total $\(formatUSD(chargedThisTurn)))")
             } else {
                 print("[ConversationManager] Round \(round) spend unavailable or zero")
             }
@@ -821,10 +826,10 @@ extension ConversationManager {
                     prevRoundPromptKey = sentRenderKey
                 }
                 
-                if let perTurnCap = toolSpendLimitPerTurnUSD, cumulativeToolSpendUSD >= perTurnCap {
+                if let perTurnCap = toolSpendLimitPerTurnUSD, chargedThisTurn >= perTurnCap {
                     didHitToolSpendLimit = true
                     statusMessage = "Spend limit reached, preparing response..."
-                    print("[ConversationManager] Tool spend limit reached ($\(formatUSD(cumulativeToolSpendUSD)) >= $\(formatUSD(perTurnCap))); forcing final response")
+                    print("[ConversationManager] Tool spend limit reached ($\(formatUSD(chargedThisTurn)) >= $\(formatUSD(perTurnCap))); forcing final response")
                     break toolLoop
                 }
 
@@ -1019,7 +1024,7 @@ extension ConversationManager {
                     todaySpentUSD += toolInternalSpendUSD
                     monthSpentUSD += toolInternalSpendUSD
                     KeychainHelper.recordOpenRouterSpend(toolInternalSpendUSD)
-                    print("[ConversationManager] Round \(round) research tool spend: +$\(formatUSD(toolInternalSpendUSD)) (total $\(formatUSD(cumulativeToolSpendUSD)))")
+                    print("[ConversationManager] Round \(round) research tool spend: +$\(formatUSD(toolInternalSpendUSD)) (total $\(formatUSD(chargedThisTurn)))")
                 }
                 
                 print("[ConversationManager] Round \(round) tool execution complete")
@@ -1052,7 +1057,7 @@ extension ConversationManager {
                 // compacted, and before the user drain (a mid-turn user block
                 // still renders last). Only when a normal request follows.
                 if let runID = salvageRunId, !suppressBatch {
-                    let capReached = toolSpendLimitPerTurnUSD.map { cumulativeToolSpendUSD >= $0 } ?? false
+                    let capReached = toolSpendLimitPerTurnUSD.map { chargedThisTurn >= $0 } ?? false
                     let nextRequestFollows = !capReached && round < maxToolRoundsSafetyLimit
                         && freshSpendPauseMessage() == nil
                     await deliverBackgroundResultsIntoRound(runId: runID, into: &orderedToolResults,
@@ -1174,10 +1179,10 @@ extension ConversationManager {
                 }
                 // }BGPRUNE
 
-                if let perTurnCap = toolSpendLimitPerTurnUSD, cumulativeToolSpendUSD >= perTurnCap {
+                if let perTurnCap = toolSpendLimitPerTurnUSD, chargedThisTurn >= perTurnCap {
                     didHitToolSpendLimit = true
                     statusMessage = "Spend limit reached, preparing response..."
-                    print("[ConversationManager] Tool spend limit reached after tool execution ($\(formatUSD(cumulativeToolSpendUSD)) >= $\(formatUSD(perTurnCap))); forcing final response")
+                    print("[ConversationManager] Tool spend limit reached after tool execution ($\(formatUSD(chargedThisTurn)) >= $\(formatUSD(perTurnCap))); forcing final response")
                     break toolLoop
                 }
 
@@ -1227,7 +1232,7 @@ extension ConversationManager {
         } else if didHitToolSpendLimit {
             forceFinishTail = """
             [SPEND LIMIT] The tool spend limit for this turn has been reached \
-            (spent approximately $\(formatUSD(cumulativeToolSpendUSD)), limit $\(formatUSD(toolSpendLimitPerTurnUSD ?? cumulativeToolSpendUSD))). \
+            (spent approximately $\(formatUSD(chargedThisTurn)), limit $\(formatUSD(toolSpendLimitPerTurnUSD ?? cumulativeToolSpendUSD))). \
             Do NOT call any more tools. Provide the best possible response to the user \
             using the information you already have.
             """

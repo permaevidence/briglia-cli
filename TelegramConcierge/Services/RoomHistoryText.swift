@@ -36,7 +36,7 @@ struct RoomHistoryChange: Sendable {
 }
 
 enum RoomHistoryError: Error {
-    case missingRecord, invalidRecord, damagedArchive, staleSession, replacementInProgress
+    case missingRecord, invalidRecord, damagedArchive, staleSession, replacementInProgress, deferred
 }
 
 struct RoomHistoryText {

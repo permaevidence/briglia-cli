@@ -45,15 +45,78 @@ struct RoomHistoryReply: Sendable {
 
 typealias RoomHistorySummarizer = @Sendable (RoomHistoryRequest) async throws -> RoomHistoryReply
 
-extension ConversationArchiveService {
-    /// Reuse the configured profile's archive lane and usage reporting for
-    /// both protocols. A failed attempt remains pending for the next run.
-    func roomHistoryReply(_ request: RoomHistoryRequest) async throws -> RoomHistoryReply {
-        let reply = try await maintenanceModelCall(
-            systemPrompt: request.system, userPrompt: request.input,
-            budget: SendBudget(limit: 1), authBudget: SendBudget(limit: 1))
-        return RoomHistoryReply(text: reply.text, promptTokens: reply.promptTokens,
-                                completionTokens: reply.completionTokens,
-                                cutOff: CompactionSummaryPolicy.isCutOff(reply.finishReason))
+/// Shared with the turn that applied the prune. Late charges still go
+/// to the spend ledger but cannot be attributed to a subsequent turn.
+@MainActor
+final class RoomTurnSpend {
+    let owner: UUID?
+    var ordinary = 0.0
+    var maintenance = 0.0
+    init(owner: UUID?) { self.owner = owner }
+    var total: Double { ordinary + maintenance }
+}
+
+/// Shared by the chunk, colleague and meta requests of one prune. The
+/// provider consumes the same send/auth budgets as profile maintenance.
+/// No retry loop can outlive the owning job or replacement session.
+@MainActor
+final class RoomModelRun {
+    let policy: UserContextMaintenancePolicy
+    let sends: SendBudget
+    let auth: SendBudget
+    private let spend: RoomTurnSpend
+    private let limit: Double?
+    private let valid: @MainActor () -> Bool
+
+    init(limit: Double?, spend: RoomTurnSpend? = nil, valid: @escaping @MainActor () -> Bool) {
+        self.spend = spend ?? RoomTurnSpend(owner: nil)
+        self.limit = limit
+        self.valid = valid
+        let policy = UserContextMaintenancePolicy.standard
+        self.policy = policy
+        sends = SendBudget(limit: policy.maxModelSendsPerRun)
+        auth = SendBudget(limit: policy.maxAuthRequestsPerRun, exhausted: { AuthBudgetExhausted(limit: $0) })
+    }
+
+    func validate() throws {
+        guard valid() else { throw RoomHistoryError.staleSession }
+    }
+
+    func charge(_ usage: OpenRouterUsage) {
+        let costs = [usage.cost?.value, usage.costDetails?.upstreamInferenceCost?.value]
+        guard let value = costs.compactMap({ $0 }).filter({ $0.isFinite && $0 > 0 }).max() else { return }
+        spend.maintenance += value
+        KeychainHelper.recordOpenRouterSpend(value)
+    }
+
+    func reply(_ request: RoomHistoryRequest, archive: ConversationArchiveService) async throws -> RoomHistoryReply {
+        for attempt in 1...policy.attemptsPerPass {
+            try sends.requireCapacity()
+            if attempt > 1 {
+                let delay = policy.attemptDelays[attempt - 2]
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            try Task.checkCancellation()
+            try validate()
+            guard limit.map({ spend.total < $0 }) ?? true, SpendGate.pauseReason() == nil else {
+                throw RoomHistoryError.deferred
+            }
+            do {
+                let answer = try await archive.maintenanceModelCall(
+                    systemPrompt: request.system, userPrompt: request.input,
+                    budget: sends, authBudget: auth, roomRun: self)
+                guard !CompactionSummaryPolicy.isCutOff(answer.finishReason),
+                      !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ArchiveError.apiError
+                }
+                return RoomHistoryReply(text: answer.text, promptTokens: answer.promptTokens,
+                                        completionTokens: answer.completionTokens)
+            } catch {
+                if error is CancellationError || error is SendBudgetExhausted || error is AuthBudgetExhausted
+                    || UserContextMaintenance.classify(error) == .deterministic
+                    || SIWCPlanState.isPause(error) || attempt == policy.attemptsPerPass { throw error }
+            }
+        }
+        throw RoomHistoryError.deferred
     }
 }

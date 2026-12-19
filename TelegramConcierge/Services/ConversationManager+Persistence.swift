@@ -37,6 +37,7 @@ extension ConversationManager {
         do {
             let data = try Data(contentsOf: conversationFileURL)
             messages = try JSONDecoder().decode([Message].self, from: data)
+            try recoverRoomTransfer(historyBytes: data)
             // What is on disk, before any load-time cleanup below (a failed
             // cleanup save leaves the disk content as the committed view).
             committedMessages = messages
@@ -105,11 +106,16 @@ extension ConversationManager {
 
     /// The only way history bytes reach disk: refused while the existing
     /// file could not be loaded, so an unreadable history is never replaced.
-    func writeHistoryFile(_ data: Data) throws {
+    func writeHistoryFile(_ data: Data, stagingRoomTransfer: Bool = false) throws {
         if let historyLoadFailure { throw HistoryUnreadable(reason: historyLoadFailure) }
+        try roomHistory?.flushCommit()
         try Self.historyWriteFaultForTesting?()
         try PrivateStorage.writeAtomically(data, to: conversationFileURL)
         try Self.historyPostWriteFaultForTesting?()
+        if !stagingRoomTransfer, let history = roomHistory, case .history? = history.unconfirmedWrite {
+            try history.store.acknowledge()
+            history.unconfirmedWrite = nil
+        }
     }
 
     /// Requalify pre-v0.1.28 reasoning provenance (bare model ids) for

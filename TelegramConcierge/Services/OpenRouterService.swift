@@ -1210,7 +1210,7 @@ actor OpenRouterService {
     /// we count the *post-compaction stub* size (~50 tokens) instead of the full
     /// body, because the pruner will compact them before they'd enter a chunk.
     func estimateTokens(for message: Message) -> Int {
-        if message.roomDelivery != nil { return 0 }
+        if RoomConversation.carrier(message) { return 0 }
         var tokens: Int
         if Self.compressibleKinds.contains(message.kind),
            !message.content.hasPrefix("[Email archived]"),
@@ -1240,10 +1240,11 @@ actor OpenRouterService {
     /// Process messages with dynamic context window (25k-50k)
     /// When total exceeds 50k, returns oldest 25k for archival and keeps recent 25k
     func processContextWindow(_ messages: [Message]) -> ContextWindowResult {
-        var totalTokens = 0
-        for msg in messages {
-            totalTokens += estimateTokens(for: msg)
+        let omitted = RoomConversation.omitted(messages)
+        func weight(_ message: Message) -> Int {
+            omitted.contains(message.id) ? 0 : estimateTokens(for: message)
         }
+        let totalTokens = messages.reduce(0) { $0 + weight($1) }
         
         // If under threshold, send all
         if totalTokens <= maxContextTokens {
@@ -1264,7 +1265,7 @@ actor OpenRouterService {
         var splitIndex = 0
         
         for (index, msg) in messages.enumerated() {
-            let msgTokens = estimateTokens(for: msg)
+            let msgTokens = weight(msg)
             if archiveTokens + msgTokens > minContextTokens {
                 splitIndex = index
                 break
@@ -1273,14 +1274,16 @@ actor OpenRouterService {
         }
         
         // Ensure we archive at least something
-        if splitIndex == 0 && !messages.isEmpty {
-            splitIndex = 1
+        if archiveTokens == 0 && splitIndex < messages.count {
+            // Include the first real message even behind a zero-weight
+            // prefix. Never create a room-only conversation chunk.
+            splitIndex += 1
         }
         
         let toArchive = Array(messages.prefix(splitIndex))
         let toKeep = Array(messages.suffix(from: splitIndex))
         
-        let keepTokens = toKeep.reduce(0) { $0 + estimateTokens(for: $1) }
+        let keepTokens = toKeep.reduce(0) { $0 + weight($1) }
         
         print("[OpenRouterService] Archiving \(toArchive.count) messages (~\(archiveTokens) tokens), keeping \(toKeep.count) messages (~\(keepTokens) tokens)")
         

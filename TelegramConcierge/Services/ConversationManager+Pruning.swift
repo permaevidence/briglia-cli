@@ -510,11 +510,17 @@ extension ConversationManager {
         var totalTokens = initialTotalTokens
         var actions: [PruneAction] = []
         var pruningBoundary = 0
+        let roomOwner = sourceMessages.contains(where: { $0.roomDelivery != nil }) ? RoomTool.current?.owner : nil
 
         for i in 0..<sourceMessages.count {
             guard totalTokens > targetTokens else { break }
             pruningBoundary = i + 1
             guard i != protectedIndex else { continue }
+            if i < sourceMessages.count - 1, let batch = sourceMessages[i].roomDelivery,
+               batch.recipient == roomOwner, batch != roomInFlight?.batch {
+                totalTokens -= batch.wireText(topLevel: true).count / 4
+                continue
+            }
 
             if sourceMessages[i].role == .assistant
                 && (!sourceMessages[i].toolInteractions.isEmpty || sourceMessages[i].hasFinalReasoningPayload || sourceMessages[i].activeTurnCompaction != nil) {
@@ -541,10 +547,14 @@ extension ConversationManager {
         let stableEnd = min(boundary, sourceMessages.count)
         guard stableEnd > 0 else { return [] }
 
+        let owner = sourceMessages.prefix(stableEnd).contains(where: { $0.roomDelivery != nil }) ? RoomTool.current?.owner : nil
         return (0..<stableEnd).filter { i in
             let msg = sourceMessages[i]
             guard msg.role == .user else { return false }
-            guard msg.roomDelivery == nil else { return false }
+            if let batch = msg.roomDelivery {
+                return batch.recipient == owner && batch != roomInFlight?.batch
+            }
+            guard !RoomConversation.carrier(msg) else { return false }
             guard Self.compressibleSyntheticKinds.contains(msg.kind) else { return false }
             return !msg.content.hasPrefix("[Email archived]")
                 && !msg.content.hasPrefix("[Subagent archived]")
@@ -564,6 +574,7 @@ extension ConversationManager {
         guard let anchor = pruneSummaryAnchorIndex(plan: plan, compressedIndices: compressedIndices, messageCount: source.count) else {
             return source
         }
+        let roomTransfer = try beginRoomTransfer()
         let livePreimage = messages
         let sourceIDs = Set(source.map(\.id))
         guard sourceIDs.isSubset(of: Set(livePreimage.map(\.id))) else {
@@ -611,7 +622,7 @@ extension ConversationManager {
         }
         var candidateView = source
         applyPrunePlan(plan, to: &candidateView)
-        _ = pruneCompressibleUserMessages(upToIndex: safeBoundary, in: &candidateView)
+        _ = pruneCompressibleUserMessages(upToIndex: safeBoundary, in: &candidateView, selected: Set(compressedIndices))
         if plan.toolActionCount > 0 { pruneOldCompactToolLogs(in: &candidateView) }
         let hadSummary = PruneSummaryRetention.isFullAnchor(candidateView[anchor])
         var summaryParts = [candidateView[anchor].prunedContextSummary, text].compactMap { $0 }.filter { !$0.isEmpty }
@@ -642,16 +653,17 @@ extension ConversationManager {
         }
         // Failure (including post-rename fsync) leaves a complete old-or-new file.
         // Keep the full live preimage and the snapshot; do not run cleanup.
-        do { try writeHistoryFile(try encoder.encode(candidateLive)) }
+        do {
+            try writeRoomBoundary(candidateLive, using: encoder, transfer: roomTransfer, rounds: currentRounds, prune: true)
+        }
         catch { throw PruneArchiveStore.Failure("Could not commit pruned conversation: \(error.localizedDescription). Live details and the snapshot remain; the disk file may contain the complete old or new state. No cleanup ran.") }
-        messages = candidateLive
-        committedMessages = candidateLive
         var trackerPreimage = source
         applyPrunePlan(plan, to: &trackerPreimage, clearTrackers: true)
         cleanupOrphanedToolAttachmentSnapshots(additionalLiveInteractions: currentRounds)
         TruncationService.cleanupOldFiles()
         do { try PruneArchiveStore.retainLatest(protecting: Set([reference?.id, stubReference?.id].compactMap { $0 })) }
         catch { showMaintenanceNotice("Snapshot retention: \(error.localizedDescription)") }
+        try await roomTransfer?.finish(inline: true, manager: self)
         return candidateView
     }
 
@@ -719,7 +731,7 @@ extension ConversationManager {
     ///
     /// Returns the number of messages actually rewritten.
     @discardableResult
-    func pruneCompressibleUserMessages(upToIndex: Int, in messages: inout [Message]) -> Int {
+    func pruneCompressibleUserMessages(upToIndex: Int, in messages: inout [Message], selected: Set<Int>) -> Int {
         let stableEnd = min(upToIndex, messages.count)
         guard stableEnd > 0 else { return 0 }
 
@@ -727,7 +739,14 @@ extension ConversationManager {
         for i in 0..<stableEnd {
             let msg = messages[i]
             guard msg.role == .user else { continue }
-            guard msg.roomDelivery == nil else { continue }
+            if let batch = msg.roomDelivery {
+                guard selected.contains(i), batch != roomInFlight?.batch else { continue }
+                messages[i].roomDelivery = nil
+                messages[i].measuredTokens = nil
+                count += 1
+                continue
+            }
+            guard !RoomConversation.carrier(msg) else { continue }
             guard let stub = Self.archivedStub(kind: msg.kind, content: msg.content) else { continue }
 
             messages[i].content = stub
@@ -1019,6 +1038,7 @@ extension ConversationManager {
         guard let original = activeTurnCheckpoints[runID], activeRunId == runID else {
             throw PruneArchiveStore.Failure("Compaction owner unavailable")
         }
+        let roomTransfer = try beginRoomTransfer(rounds: original.retainedInteractions)
         let knownUsers = Set(history.map(\.id))
             .union(original.deliveredUserMessageIDs)
             .union(pendingMidTurnMessages.map(\.id))
@@ -1094,8 +1114,16 @@ extension ConversationManager {
         candidate.maintenanceSpendUSD = activeTurnCheckpoints[runID]?.maintenanceSpendUSD ?? original.maintenanceSpendUSD
         candidate.generation += 1; candidate.pendingRecovery = false
         candidate.overflowReference = nil; candidate.overflowLog = nil
+        let intent = try roomTransfer?.prepare(self, before: messages, after: messages,
+            rounds: original.retainedInteractions, retained: candidate.retainedInteractions,
+            prune: true, witness: .checkpoint(reference.id))
+        let liveBeforeEstimate = messages
+        var nextPersona = persona
+        if let intent, let roomTransfer, roomTransfer.enabled, let persona, persona.room != nil {
+            nextPersona = persona.withRoom(try roomTransfer.history.preview(intent, in: roomTransfer.session))
+        }
         let after = try await activeEstimate(candidate, history: history, tools: tools, calendar: calendar,
-            email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred, persona: persona)
+            email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred, persona: nextPersona)
         // Same yardstick as the trigger: the configured budget. The 90% input
         // ceiling steers selection only. Refusing a shrunken context that the
         // pessimistic estimator still placed above the ceiling ended real turns
@@ -1105,8 +1133,28 @@ extension ConversationManager {
         }
         try Task.checkCancellation()
         guard activeRunId == runID else { throw CancellationError() }
-        try writeTurnCheckpoint(candidate)
+        guard activeTurnCheckpoints[runID]?.generation == original.generation,
+              activeTurnCheckpoints[runID]?.nextRoundSequence == original.nextRoundSequence else {
+            throw PruneArchiveStore.Failure("Active-turn source changed before compaction commit")
+        }
+        try roomTransfer?.validate(self)
+        guard RoomProjection.unchanged(liveBeforeEstimate, messages, owner: roomTransfer?.room.owner) else {
+            throw PruneArchiveStore.Failure("Colleague deliveries changed before compaction commit")
+        }
+        if let intent { try roomTransfer?.history.stage(intent) }
+        do { try writeTurnCheckpoint(candidate) }
+        catch {
+            // The error path may keep an unpublished candidate in memory.
+            // Only the durable checkpoint can witness a successful rename.
+            if let intent, let bytes = try? TurnCheckpointStore.read(turnSalvageFileURL),
+               let disk = try? JSONDecoder().decode(TurnCheckpoint.self, from: bytes),
+               disk.runID == runID, disk.activeTurnCompaction?.latestSnapshotReference.id == reference.id {
+                roomTransfer?.history.confirm(intent)
+            }
+            throw error
+        }
         activeTurnCheckpoints[runID] = candidate
+        if let intent { roomTransfer?.history.confirm(intent) }
         pendingCompactionCalibration = (latestEstimateScope, after, candidate.generation)
         lastPromptTokens = nil; lastCompletionTokens = nil
         for round in prefix {
@@ -1126,6 +1174,10 @@ extension ConversationManager {
         cleanupOrphanedToolAttachmentSnapshots(additionalLiveInteractions: candidate.retainedInteractions)
         do { try PruneArchiveStore.retainLatest(protecting: [reference.id]) }
         catch { showMaintenanceNotice("Snapshot retention: \(error.localizedDescription)") }
+        // The loop adds this maintenance delta to its ordinary turn total
+        // on return. Account for it here while that addition is still pending.
+        let unposted = max(0, candidate.maintenanceSpendUSD - original.maintenanceSpendUSD)
+        try await roomTransfer?.finish(inline: true, manager: self, unposted: unposted)
         print("[ActiveCompaction] generation=\(candidate.generation) removed=\(count) retained=\(candidate.retainedInteractions.count) before=\(before) after=\(after) configuredMax=\(budget.maximum) outputReserve=\(budget.reserve) margin=10%")
     }
 
@@ -1142,6 +1194,17 @@ extension ConversationManager {
         // fragments. Keep the published room on the main before/after
         // estimates, outside this separate 64k input budget.
         let persona = persona?.withRoom(nil)
+        let human = contextMessages.contains { $0.role == .user && $0.kind == .userText }
+        let exchange = human ? RoomConversation.exchange(rounds) : nil
+        let ordinary = RoomConversation.ordinary(rounds)
+        if !rounds.isEmpty && ordinary.isEmpty {
+            let note = exchange ?? "Earlier colleague traffic moved to private history."
+            guard let previous else { return note }
+            let combined = previous + "\n" + note
+            return exchange != nil && combined.utf8.count <= CompactionSummaryPolicy.maxBytes ? combined : previous
+        }
+        let rounds = ordinary
+        let contextMessages = contextMessages.filter { !RoomConversation.carrier($0) }
         let selected: ProviderExecutionContext
         if let execution { selected = execution }
         else { selected = await openRouterService.executionContext(modelOverride: nil, providerOverride: nil,
@@ -1238,6 +1301,7 @@ extension ConversationManager {
                 buffer += piece; rest = rest.dropFirst(scalars.count)
             }
         }
+        if let exchange { try await add("\n" + exchange) }
         for message in contextMessages {
             try await add("\nCANONICAL TASK CONTEXT (historical \(message.role.rawValue))\n" + message.content)
             if let summary = message.activeTurnCompaction { try await add(summary.summaryText) }
@@ -1262,7 +1326,12 @@ extension ConversationManager {
             for call in round.assistantMessage.toolCalls { try await add("\nTool \(call.function.name), call \(call.id)\n" + call.function.arguments) }
             for result in round.results {
                 try await add(Self.activeCompactionResultHeader(result))
-                try await add(result.content)
+                // The transcript already carries its own clock header and
+                // canonical humans. Render only ordinary historical output.
+                var historical = result
+                historical.completedAt = nil
+                historical.harnessAnnotations = []
+                try await add(ProviderToolResultRenderer.wireText(for: historical))
                 for ref in result.fileAttachmentReferences { try await add("\nAttachment reference: " + ref.filename) }
             }
         }
@@ -1321,7 +1390,9 @@ extension ConversationManager {
         guard let original = activeTurnCheckpoints.removeValue(forKey: runID) else { return nil }
         do {
             let bounded = try boundInterruptedCheckpoint(original)
-            if bounded.isEnvelope { try writeTurnCheckpoint(bounded) }
+            if bounded.isEnvelope {
+                try writeInterruptedCheckpoint(bounded, replacing: original)
+            }
             return bounded
         } catch {
             var pending = original; pending.pendingRecovery = true
@@ -1344,6 +1415,9 @@ extension ConversationManager {
                 return
             }
             let checkpoint = try boundInterruptedCheckpoint(original)
+            if checkpoint.retainedInteractions.isEmpty, original.retainedInteractions.contains(where: RoomConversation.hasPeerRound) {
+                try writeInterruptedCheckpoint(checkpoint, replacing: original)
+            }
             var outcome = checkpoint.outcome(text: "⛔ Work interrupted by shutdown. Completed work and its snapshot have been preserved; tools were not restarted.")
             outcome.toolInteractions = RoomDelivery.recovering(outcome.toolInteractions, over: messages)
             if !messages.contains(where: { $0.id == outcome.id }) { messages.append(outcome) }

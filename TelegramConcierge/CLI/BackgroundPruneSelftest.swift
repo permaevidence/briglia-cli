@@ -273,6 +273,7 @@ final class BackgroundPruneSelftestHarness {
         if section("release3") { await BackgroundPruneSelftestRelease3.run(self) }
         if section("crash") { await BackgroundPruneSelftestCrash.run(self) }
         if section("keepsummaries") { await BackgroundPruneSelftestKeepSummaries.run(self) }
+        if section("room-transfer") { await RoomTransferSelftest.run(self) }
     }
 
     func configureProvider() throws {

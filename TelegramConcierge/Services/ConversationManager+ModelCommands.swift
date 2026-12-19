@@ -1613,6 +1613,8 @@ extension ConversationManager {
             return
         }
         totalTokens -= plan.savedTokens
+        totalTokens -= roomWakeSavings(compressedIndices, in: plannedSource)
+        totalTokens += roomSectionDelta(from: room)
         let prunedToolCount = plan.toolActionCount
         let prunedMediaCount = plan.mediaActionCount
         refreshSystemPromptTimestamp()
