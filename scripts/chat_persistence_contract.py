@@ -21,6 +21,8 @@ CHRONOLOGY_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/chronology-persist
 WEB_SUBAGENT_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/web-subagent-persistence-contract.json'
 ORPROVIDER_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/orprovider-persistence-contract.json'
 GPT_PATCH_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/gpt-patch-persistence-contract.json'
+_TOOL_MODELS_0284 = '270183317f9b37326d91d1260e43bb4ceb6b3423aa013d59c30b30cd3f4167d4'
+_TOOL_MODELS_DISCOVERY = '4ef41485a0cd50c1e05f0ae60a5cf08114812b99a2da04f5d3663e9f9221fd2e'
 FILES = ['TelegramConcierge/Models/Message.swift', 'TelegramConcierge/Models/ToolModels.swift',
          'TelegramConcierge/Services/HarnessAnnotations.swift']
 REGIONS = {
@@ -109,18 +111,35 @@ def verify(root=ROOT):
     frozen = json.loads(MANIFEST.read_text())
     if frozen['source'] != SOURCE:
         raise RuntimeError('Persistence contract SOURCE changed: independent rebaseline required')
-    current = digest(lambda path: (root / path).read_bytes())
+    baseline = frozen['sha256']
+    # Hash and, for the reviewed discovery change only, reverse the same bytes.
+    tool_models = (root / FILES[1]).read_bytes()
+    current = digest(lambda path: tool_models if path == FILES[1] else (root / path).read_bytes())
     # P0 remains immutable. P2's additive optional fields have a separate exact
     # candidate manifest, reviewed with the P2 implementation, never a rewritten
     # baseline. Raw no-Responses fixture bytes must still match the old binary.
-    for manifest in (P2_MANIFEST, SNAPSHOT_MANIFEST, ACTIVE_MANIFEST, IMAGE_MANIFEST, CHRONOLOGY_MANIFEST, WEB_SUBAGENT_MANIFEST, ORPROVIDER_MANIFEST, GPT_PATCH_MANIFEST):
-        if current != frozen['sha256'] and manifest.exists():
+    if current[FILES[1]] == _TOOL_MODELS_DISCOVERY:
+        from grep_description_migration import AFTER, BEFORE
+        if tool_models.count(AFTER) != 1 or BEFORE in tool_models:
+            raise RuntimeError('Invalid grep description migration in ' + FILES[1])
+        original = hashlib.sha256(tool_models.replace(AFTER, BEFORE, 1)).hexdigest()
+        if original != _TOOL_MODELS_0284:
+            raise RuntimeError('Grep description migration did not restore v0.2.84 ' + FILES[1])
+        comparison = {**current, FILES[1]: original}
+        manifests = (GPT_PATCH_MANIFEST,)
+    else:
+        if current == baseline:
+            return
+        comparison = current
+        manifests = (P2_MANIFEST, SNAPSHOT_MANIFEST, ACTIVE_MANIFEST, IMAGE_MANIFEST,
+                     CHRONOLOGY_MANIFEST, WEB_SUBAGENT_MANIFEST, ORPROVIDER_MANIFEST, GPT_PATCH_MANIFEST)
+    for manifest in manifests:
+        if manifest.exists():
             additive = json.loads(manifest.read_text())
-            if additive.get('source') == SOURCE and current == additive.get('sha256'):
+            if additive.get('source') == SOURCE and comparison == additive.get('sha256'):
                 return
-    if current != frozen['sha256']:
-        changed = [k for k in current if current[k] != frozen['sha256'].get(k)]
-        raise RuntimeError('Persisted model contract changed (nil fields count): ' + ', '.join(changed))
+    changed = [k for k in current if current[k] != baseline.get(k)]
+    raise RuntimeError('Persisted model contract changed (nil fields count): ' + ', '.join(changed))
 
 if __name__ == '__main__':
     verify()

@@ -170,4 +170,100 @@ class SplitSpellingTests(unittest.TestCase):
             # anchor not at a line start
             self.assertRefused({cmp.MAIN: text.replace(START_P, '//' + START_P, 1)}, 'commented anchor')
 
+
+class DiscoveryWordingTests(unittest.TestCase):
+    def setUp(self):
+        import grep_description_migration as migration
+        self.before, self.after = migration.BEFORE, migration.AFTER
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tree = Path(folder.name)
+        for name in FILES + list(REGIONS):
+            dest = self.tree / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes((ROOT / name).read_bytes())
+        self.path = self.tree / FILES[1]
+        self.candidate = self.path.read_bytes()
+        self.assertEqual(self.candidate.count(self.after), 1)
+        self.assertNotIn(self.before, self.candidate)
+
+    def test_raw_digest_and_intact_original(self):
+        def raw():
+            return digest(lambda name: (self.tree / name).read_bytes())
+
+        self.assertEqual(raw()[FILES[1]], '4ef41485a0cd50c1e05f0ae60a5cf08114812b99a2da04f5d3663e9f9221fd2e')
+        verify(self.tree)
+        self.assertEqual(self.path.read_bytes(), self.candidate)
+        self.path.write_bytes(self.candidate.replace(self.after, self.before, 1))
+        self.assertEqual(raw(), json.loads(contract.GPT_PATCH_MANIFEST.read_text())['sha256'])
+        with patch.dict('sys.modules', {'grep_description_migration': None}):
+            verify(self.tree)
+
+    def test_only_the_reviewed_sentence_in_place(self):
+        left, right = self.candidate.split(self.after)
+        for name, content in (
+            ('missing', left + right),
+            ('altered', left + self.after[:-1] + right),
+            ('duplicated', self.candidate + self.after),
+            ('moved', left + right + self.after),
+            ('both spellings', self.candidate + self.before),
+            ('extra byte', self.candidate + b' '),
+        ):
+            with self.subTest(name=name):
+                self.path.write_bytes(content)
+                with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                    verify(self.tree)
+
+    def test_migration_does_not_cover_an_extra_persisted_field(self):
+        name = 'TelegramConcierge/Services/SubagentSessionRegistry.swift'
+        path = self.tree / name
+        start = REGIONS[name][0].encode()
+        data = path.read_bytes()
+        self.assertEqual(data.count(start), 1)
+        path.write_bytes(data.replace(start, start + b'\n        var silentOptional: String? = nil', 1))
+        with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+            verify(self.tree)
+
+    def test_candidate_pin_precedes_reversal(self):
+        # A widened rule could otherwise erase an extra byte and restore the exact original.
+        widened = self.after + b' '
+        self.path.write_bytes(self.candidate.replace(self.after, widened, 1))
+        with patch('grep_description_migration.AFTER', widened):
+            with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                verify(self.tree)
+
+    def test_missing_or_malformed_migration(self):
+        with patch.dict('sys.modules', {'grep_description_migration': None}):
+            with self.assertRaises(ImportError):
+                verify(self.tree)
+        for field, value in (('AFTER', b''), ('AFTER', self.before), ('BEFORE', self.after)):
+            with self.subTest(field=field, value=value), patch('grep_description_migration.' + field, value):
+                with self.assertRaisesRegex(RuntimeError, 'Invalid grep description migration'):
+                    verify(self.tree)
+
+    def test_original_pin_is_independent_of_reference(self):
+        import hashlib
+        wrong = self.before + b' '
+        restored = self.candidate.replace(self.after, wrong, 1)
+        reference = json.loads(contract.GPT_PATCH_MANIFEST.read_text())
+        reference['sha256'][FILES[1]] = hashlib.sha256(restored).hexdigest()
+        with patch('grep_description_migration.BEFORE', wrong), patch.object(contract, 'GPT_PATCH_MANIFEST') as manifest:
+            manifest.read_text.return_value = json.dumps(reference)
+            with self.assertRaisesRegex(RuntimeError, 'did not restore'):
+                verify(self.tree)
+
+    def test_only_exact_gpt_patch_reference(self):
+        # Even another historical slot holding the correct map cannot authorize the migration.
+        original = contract.GPT_PATCH_MANIFEST
+        with patch.object(contract, 'P2_MANIFEST', original), patch.object(contract, 'GPT_PATCH_MANIFEST') as manifest:
+            for key, value in ((FILES[1], contract._TOOL_MODELS_DISCOVERY),
+                               (FILES[1], '0' * 64), ('unexpected', '0' * 64)):
+                with self.subTest(key=key, value=value):
+                    reference = json.loads(original.read_text())
+                    reference['sha256'][key] = value
+                    manifest.read_text.return_value = json.dumps(reference)
+                    with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
+                        verify(self.tree)
+
+
 if __name__ == '__main__': unittest.main()
