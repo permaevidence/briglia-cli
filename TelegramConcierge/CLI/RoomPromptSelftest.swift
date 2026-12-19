@@ -321,10 +321,14 @@ enum RoomPromptSelftest {
         do { try await staleBoard(h) }
         catch { h.check("Stale board fixture", false, String(describing: error)) }
         let prior = MultiAssistant.contextOverrideForTesting
+        let priorRoom = RoomTool.currentForTesting
         defer {
+            RoomTool.currentForTesting = priorRoom
             MultiAssistant.contextOverrideForTesting = prior
             BackgroundPruneSelftestRelease.useChat(h)
         }
+        let participants = try AssistantRoomSelftest.Fixture(h.filesRoot)
+        let receiver = try participants.open(0)
         let multi = MultiAssistant.Context(
             paths: .init(shared: h.filesRoot.appendingPathComponent("shared")),
             me: .init(profile: "default", displayName: "Green", lease: "fixture", incarnation: "test"),
@@ -342,6 +346,7 @@ enum RoomPromptSelftest {
             let room = try await fill(archive, session: session, number: 1, existing: "")
             let section = room.section ?? ""
             MultiAssistant.contextOverrideForTesting = multi
+            RoomTool.currentForTesting = receiver
             let view = PruneSummaryRetention.compose(history, limit: .defaultValue)
             manager._testSetPromptMeasurement(327_000, key: view.includingRoom(room).renderKey)
             h.router.summaryReply = { n, responses in
@@ -385,6 +390,7 @@ enum RoomPromptSelftest {
                     "idle=\(idle) noError=\(noError) sectionChars=\(section.count) requests=\(requests.count) "
                     + "summaries=\(summaries) mains=\(mains) " + checks.map { $0.detail }.joined(separator: " "))
             MultiAssistant.contextOverrideForTesting = nil
+            RoomTool.currentForTesting = nil
             h.server.clear()
             let soloReply = background ? Harness.rText("solo") : Harness.chat("solo", prompt: 100)
             h.startTurn(manager, "solo again", replies: [soloReply])
