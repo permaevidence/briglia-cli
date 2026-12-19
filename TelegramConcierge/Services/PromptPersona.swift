@@ -22,6 +22,17 @@ struct PromptPersona: Equatable, Sendable {
     /// time (callers that build a value without capturing it).
     var retiredFactsPresent: Bool? = nil
 
+    /// Main turn only. Travel with the existing frozen inputs through
+    /// estimates, prune workers, retries and the forced final. Never load
+    /// room data in live() or merge it into the user's profile.
+    var room: RoomPrompt? = nil
+
+    func withRoom(_ view: RoomPrompt?) -> Self {
+        var copy = self
+        copy.room = view
+        return copy
+    }
+
     /// Exactly the sources the prompt read per request before snapshots.
     static func live() -> PromptPersona {
         PromptPersona(

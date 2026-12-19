@@ -26,6 +26,9 @@ class ConversationManager: ObservableObject {
     let openRouterService = OpenRouterService()
     let toolExecutor = ToolExecutor()
     let archiveService = ConversationArchiveService()
+    // Created on the first multi-assistant request. The replacement gate
+    // drops this read cache before a wipe, restore or rollback.
+    var roomHistory: RoomHistory?
     
     var pollingTask: Task<Void, Never>?
     /// Claimed synchronously at the top of startPolling, before its first
@@ -699,12 +702,8 @@ class ConversationManager: ObservableObject {
     let shouldResumePollingDefaultsKey = "should_resume_polling_on_launch"
     let privacyModeDefaultsKey = "telegram_privacy_mode_enabled"
     let systemPromptTimestampKey = "system_prompt_cache_epoch"
-    let defaultMaxContextTokens = 300_000
-    var defaultTargetContextTokens: Int {
-        // Keep the previous fallback when the new target would reach the configured maximum.
-        let target = 90_000
-        return configuredMaxContextTokens() <= target ? 70_000 : target
-    }
+    let defaultMaxContextTokens = 280_000
+    let defaultTargetContextTokens = 70_000
 
     // Frozen calendar/email context — populated on first turn of a session, refreshed
     // only on Watermark prune events or local-day rollover. Between refreshes, the

@@ -723,7 +723,7 @@ extension ConversationManager {
         persona: PromptPersona? = nil
     ) async throws -> Bool {
         let maxTokens = configuredMaxContextTokens()
-        let targetTokens = configuredTargetContextTokens()
+        let targetTokens = configuredTargetContextTokens(maximum: maxTokens, room: persona?.room)
         let mandatoryEstimate = try await openRouterService.activeTurnRequestEstimate(messages: [], rounds: [],
             images: imagesDirectory, documents: documentsDirectory, tools: tools,
             calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
@@ -736,7 +736,7 @@ extension ConversationManager {
         let summaryLimit = KeepSummariesSetting.current()
         let decisionView = PruneSummaryRetention.compose(messages, limit: summaryLimit)
         var totalTokens: Int
-        if let real = promptMeasurement(for: decisionView) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(persona?.room)) {
             let addedSinceLastPrompt = estimatedTokensAddedSinceLastPrompt(currentUserMessageId: currentUserMessageId, isLMStudio: providerIsLMStudio, in: decisionView.messages)
             totalTokens = real + addedSinceLastPrompt
             print("[ConversationManager] Using real prompt_tokens: \(real) + ~\(addedSinceLastPrompt) new tokens")
@@ -843,7 +843,7 @@ extension ConversationManager {
         persona: PromptPersona? = nil
     ) async throws -> MidLoopPruneResult {
         let maxTokens = configuredMaxContextTokens()
-        let targetTokens = configuredTargetContextTokens()
+        let targetTokens = configuredTargetContextTokens(maximum: maxTokens, room: persona?.room)
         let mandatoryEstimate = try await openRouterService.activeTurnRequestEstimate(messages: [], rounds: [],
             images: imagesDirectory, documents: documentsDirectory, tools: tools,
             calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
@@ -856,7 +856,7 @@ extension ConversationManager {
         let summaryLimit = KeepSummariesSetting.current()
         let decisionView = PruneSummaryRetention.compose(messagesForLLM, limit: summaryLimit)
         var totalTokens: Int
-        if let real = promptMeasurement(for: decisionView) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(persona?.room)) {
             let unsentInteractionTokens = currentTurnInteractions.last.map { currentTurnInteractionTokens($0, isLMStudio: providerIsLMStudio) } ?? 0
             totalTokens = real + unsentInteractionTokens
         } else {

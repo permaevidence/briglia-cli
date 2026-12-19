@@ -39,6 +39,7 @@ extension OpenRouterService {
         // Persona: the caller's per-turn / per-run snapshot, or (nil) the
         // live stores exactly as before snapshots existed.
         let persona = persona ?? .live()
+        let roomSection = lane == .main ? persona.room?.section : nil
 
         // Build persona intro (shared helper — explicit /setname name wins
         // over a stale name embedded in structured context).
@@ -98,6 +99,8 @@ extension OpenRouterService {
                 prompt += formatChunkSummaries(chunks, totalChunkCount: totalChunkCount,
                                                retiredFactsPresent: persona.retiredFactsPresent)
             }
+
+            if let roomSection { prompt += "\n\n" + MarkerNeutralizer.escape(roomSection) + "\n\n" }
 
             // Background bash/subagent live status is NOT injected here — durations
             // like "running 12s" drift every request. It is the last request item
@@ -262,6 +265,8 @@ extension OpenRouterService {
                 prompt += formatChunkSummaries(chunks, totalChunkCount: totalChunkCount,
                                                retiredFactsPresent: persona.retiredFactsPresent)
             }
+
+            if let roomSection { prompt += "\n\n" + MarkerNeutralizer.escape(roomSection) }
 
             prompt += "\n\n🕐 **Today is \(currentDate). Check conversation timestamps for the current time.**"
 

@@ -130,7 +130,7 @@ struct AdaCLI: AsyncParsableCommand {
                       RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, MacAppInstallCommand.self, HTMLPDFCommand.self, HTMLPDFMatrixCommand.self, HTMLPDFSelftest.self, SkillsRequiresSelftest.self, WebKitMatrixCommand.self,
                       OfficeConvertCommand.self,
                       ProfilesCommand.self, WorktreeCommand.self, BoardProbeCommand.self, Stage3ManagerCheckCommand.self, ProfileInitCommand.self, ProfileInfoCommand.self, ProfileIsolationSelftest.self,
-                      ReleaseIdentityCommand.self, MultiAssistantSelftest.self, AssistantRoomSelftest.self, MindExportOfflineCommand.self, MemberProbeCommand.self, ManagedBotCommand.self, ManagedBotProbeCommand.self, Stage4Selftest.self, UpgradeReadinessCheckCommand.self, SharedLoginProbeCommand.self],
+                      ReleaseIdentityCommand.self, MultiAssistantSelftest.self, AssistantRoomSelftest.self, RoomHistorySelftest.self, MindExportOfflineCommand.self, MemberProbeCommand.self, ManagedBotCommand.self, ManagedBotProbeCommand.self, Stage4Selftest.self, UpgradeReadinessCheckCommand.self, SharedLoginProbeCommand.self],
         defaultSubcommand: Chat.self
     )
 }

@@ -1474,7 +1474,6 @@ extension ConversationManager {
         // }BGPRUNE
         let pruneActivityId = beginMaintenance(.pruning)
         defer { endMaintenance(pruneActivityId) }
-        let targetTokens = configuredTargetContextTokens()
         let providerIsLMStudio = currentProviderIsLMStudio()
         let searchService = KeylessSearchSwitch.current()
         let frozenContext = await getFrozenSystemContext()
@@ -1504,11 +1503,14 @@ extension ConversationManager {
             editing: idleEditing
         )
         let toolsForSummary = nativeTools + mainMcpTools
+        let room = await captureRoomPrompt(nativeTools: nativeTools)
+        let persona = room?.section == nil ? nil : PromptPersona.live().withRoom(room)
+        let targetTokens = configuredTargetContextTokens(room: room)
         let mandatoryEstimate = try? await openRouterService.activeTurnRequestEstimate(messages: [], rounds: [],
             images: imagesDirectory, documents: documentsDirectory, tools: toolsForSummary,
             calendar: frozenContext.calendar, email: frozenContext.email, summaries: chunkSummaries,
             totalChunks: totalChunkCount, date: currentSystemPromptTimestamp(), deferred: deferredSummaries,
-            editing: idleEditing)
+            persona: persona, editing: idleEditing)
 
         // Use real prompt_tokens from API when available, fall back to estimation.
         // /keepsummaries §4.4: decide on the composed view; a measurement
@@ -1516,13 +1518,14 @@ extension ConversationManager {
         let summaryLimit = KeepSummariesSetting.current()
         let decisionView = PruneSummaryRetention.compose(messages, limit: summaryLimit)
         var totalTokens: Int
-        if let real = promptMeasurement(for: decisionView) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(room)) {
             let addedSinceLastPrompt = estimatedTokensAddedSinceLastPrompt(currentUserMessageId: nil, isLMStudio: providerIsLMStudio, in: decisionView.messages)
             totalTokens = real + addedSinceLastPrompt
             print("[ConversationManager] Manual prune using real prompt_tokens: \(real) + ~\(addedSinceLastPrompt) new tokens")
         } else {
             totalTokens = mandatoryEstimate?.tokens ?? estimateSystemPromptTokens(
-                calendarContext: frozenContext.calendar, emailContext: frozenContext.email, chunkSummaries: chunkSummaries)
+                calendarContext: frozenContext.calendar, emailContext: frozenContext.email, chunkSummaries: chunkSummaries,
+                room: room)
             for message in decisionView.messages {
                 totalTokens += estimatedPromptTokens(for: message, isLMStudio: providerIsLMStudio)
                 totalTokens += toolInteractionTokens(message.toolInteractions, isLMStudio: providerIsLMStudio)
@@ -1593,7 +1596,7 @@ extension ConversationManager {
             currentUserMessageId: nil,
             turnStartDate: currentSystemPromptTimestamp(),
             deferredMCPSummaries: deferredSummaries,
-            summaryLimit: summaryLimit
+            persona: persona, summaryLimit: summaryLimit
         )
             }
             // Count only the summary/reference delta, so existing notes are

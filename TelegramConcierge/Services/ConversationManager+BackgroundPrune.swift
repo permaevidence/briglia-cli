@@ -112,7 +112,7 @@ extension ConversationManager {
         let providerIsLMStudio = currentProviderIsLMStudio()
         var totalTokens: Int
         let decisionView = PruneSummaryRetention.compose(messages, limit: KeepSummariesSetting.current())
-        if let real = promptMeasurement(for: decisionView) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(inputs.persona?.room)) {
             totalTokens = real + estimatedTokensAddedSinceLastPrompt(currentUserMessageId: inputs.currentUserMessageId, isLMStudio: providerIsLMStudio, in: decisionView.messages)
         } else {
             totalTokens = mandatoryEstimate.tokens
@@ -135,7 +135,7 @@ extension ConversationManager {
         let providerIsLMStudio = currentProviderIsLMStudio()
         var totalTokens: Int
         let decisionView = PruneSummaryRetention.compose(history, limit: KeepSummariesSetting.current())
-        if let real = promptMeasurement(for: decisionView) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(inputs.persona?.room)) {
             totalTokens = real + (rounds.last.map { currentTurnInteractionTokens($0, isLMStudio: providerIsLMStudio) } ?? 0)
         } else {
             totalTokens = mandatoryEstimate.tokens
@@ -211,7 +211,7 @@ extension ConversationManager {
         let limits = bgPruneLimits(identity: identity.identity, model: identity.model)
         // Step 3: today's plan on the same source.
         let providerIsLMStudio = currentProviderIsLMStudio()
-        let targetTokens = configuredTargetContextTokens()
+        let targetTokens = configuredTargetContextTokens(maximum: limits.maximum, room: inputs.persona?.room)
         let plan = buildPrunePlan(for: source, totalTokens: totalTokens, targetTokens: targetTokens,
                                   protectedIndex: nil, providerIsLMStudio: providerIsLMStudio)
         let safeBoundary = min(plan.pruningBoundary, max(messages.count - 1, 0))

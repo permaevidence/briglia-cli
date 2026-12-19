@@ -85,6 +85,10 @@ enum MemberEntry {
             // Stage S2: BrigliaLink against its vector files. It reads those
             // files and computes; no state, no assistant, no lease.
             return nil
+        case "__room-selftest", "__room-history-selftest":
+            // Both hidden commands use only scratch roots and synthetic
+            // identities, including when invoked outside a dev build.
+            return nil
         case "__phone-transport-selftest", "__phone-sim", "__phone-relay":
             // Stage S4: the relay transport's selftest, the phone simulator
             // and the fake relay. They use loopback sockets, memory and (the

@@ -1590,6 +1590,7 @@ extension ConversationManager {
               maintenanceActivities.isEmpty,
               archiveRecoveryTask == nil else { return false }
         isRestoringMind = true
+        roomHistory = nil
         UpgradeWork.shared.changed()
         upgradeExecution?.cancel()
         upgradeDelivery?.cancel()

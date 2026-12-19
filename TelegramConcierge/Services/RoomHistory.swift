@@ -31,7 +31,7 @@ actor RoomHistory {
     private var generation: Session? = Session()
     private var worker: UUID?
     private var inlinePublication: UUID?
-    private var rendered: String?
+    private var rendered: RoomPrompt?
 
     init(archive: ConversationArchiveService) {
         store = RoomHistoryStore(root: StoragePaths.dataRoot)
@@ -102,10 +102,20 @@ actor RoomHistory {
         let index = try current(session)
         inlinePublication = nil
         guard !index.tail.isEmpty || !index.chunks.isEmpty else { return nil }
-        if let rendered { return rendered }
+        if let rendered { return rendered.section }
         let text = makeText()
         let value = index.published.render(using: text) + "\n" + text.render(index.tail)
-        rendered = MarkerNeutralizer.escape(value)
+        let section = MarkerNeutralizer.escape(value)
+        rendered = RoomPrompt(section: section)
+        return section
+    }
+
+    /// Seal only the published text. Pending work, raw chunk files and
+    /// the seen set are not additional prompt content.
+    func capturePrompt() throws -> RoomPrompt {
+        guard try prompt(enabled: true, in: session()) != nil, let rendered else {
+            return RoomPrompt(section: nil)
+        }
         return rendered
     }
 

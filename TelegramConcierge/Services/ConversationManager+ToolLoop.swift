@@ -243,7 +243,7 @@ extension ConversationManager {
         // written mid-turn by background archive work changes neither the
         // system prompt nor the active-turn scope until the next turn.
         // Memory-only; a restarted turn captures a fresh one.
-        let turnPersona = PromptPersona.live()
+        let persona = PromptPersona.live()
 
         // Build the same tool schema that the next agent request would use so
         // the prune-summary request can reuse the intact pre-prune prompt prefix.
@@ -266,6 +266,10 @@ extension ConversationManager {
             editing: editingRun.config
         )
         let initialToolsForRound = initialNativeTools + initialMainMcpTools
+        // Capture only the published room after archive adoption. Every
+        // attempt, including a background summary, keeps this same view.
+        let room = await captureRoomPrompt(nativeTools: initialNativeTools)
+        let turnPersona = persona.withRoom(room)
         let prePruneSystemPromptDate = currentSystemPromptTimestamp()
 
         // Prune stored tool interactions if full context exceeds budget
@@ -549,7 +553,8 @@ extension ConversationManager {
             }
             previousPromptScope = scope
             expectedPromptEstimate = estimate.tokens
-            if lastPromptTokens == nil, toolInteractions.isEmpty,
+            let measured = room?.section == nil ? lastPromptTokens : promptMeasurement(for: projectedView.includingRoom(room))
+            if measured == nil, toolInteractions.isEmpty,
                estimate.fixedTextTokens > configuredMaxContextTokens() {
                 throw PruneArchiveStore.Failure("The configured context budget cannot fit the remaining instructions and message text (estimated \(estimate.fixedTextTokens) tokens). Reduce fixed context or increase the configured budget; no tools ran.")
             }
@@ -569,7 +574,7 @@ extension ConversationManager {
                     var requestRounds = toolInteractions
                     let recovered = try await ImageRejectionRecovery.run(
                         send: { log in
-                            sentRenderKey = requestComposition.renderKey; sentStubIDs = requestComposition.stubIDs
+                            sentRenderKey = requestComposition.includingRoom(room).renderKey; sentStubIDs = requestComposition.stubIDs
                             return try await openRouterService.generateResponse(
                                 messages: requestHistory,
                                 imagesDirectory: imagesDirectory,
@@ -672,7 +677,7 @@ extension ConversationManager {
                 var requestRounds = toolInteractions
                 let recovered = try await ImageRejectionRecovery.run(
                     send: { log in
-                        sentRenderKey = requestComposition.renderKey; sentStubIDs = requestComposition.stubIDs
+                        sentRenderKey = requestComposition.includingRoom(room).renderKey; sentStubIDs = requestComposition.stubIDs
                         return try await openRouterService.generateResponse(
                             messages: requestHistory,
                             imagesDirectory: imagesDirectory,
@@ -1314,7 +1319,7 @@ extension ConversationManager {
                         send: { log in
                             // The attempt's projection, read at send time (same value as today's).
                             let bgPruneFinalHistory = finalHistory
-                            sentRenderKey = finalComposition.renderKey; sentStubIDs = finalComposition.stubIDs
+                            sentRenderKey = finalComposition.includingRoom(room).renderKey; sentStubIDs = finalComposition.stubIDs
                             return try await openRouterService.generateResponse(
                                 messages: bgPruneFinalHistory,
                                 imagesDirectory: imagesDirectory,
@@ -1414,7 +1419,7 @@ extension ConversationManager {
                 // Same image-rejection recovery as the tool loop (plan v2 §2.4).
                 let recovered = try await ImageRejectionRecovery.run(
                     send: { log in
-                        sentRenderKey = finalComposition.renderKey; sentStubIDs = finalComposition.stubIDs
+                        sentRenderKey = finalComposition.includingRoom(room).renderKey; sentStubIDs = finalComposition.stubIDs
                         return try await openRouterService.generateResponse(
                             messages: finalHistory,
                             imagesDirectory: imagesDirectory,

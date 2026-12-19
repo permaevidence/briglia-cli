@@ -28,12 +28,23 @@ extension ConversationManager {
         return defaultMaxContextTokens
     }
 
-    func configuredTargetContextTokens() -> Int {
+    /// Use the same frozen system section as the request. Live messages
+    /// and tool rounds contribute only to the total checked against the trigger.
+    func configuredTargetContextTokens(maximum: Int? = nil, room: RoomPrompt? = nil) -> Int {
         if let raw = KeychainHelper.load(key: KeychainHelper.targetContextTokensKey),
            let value = Int(raw), value >= 5000 {
             return value
         }
-        return defaultTargetContextTokens
+        // Only the increment may be clipped. Leave a useful gap below the
+        // trigger even if a large batch of wakes has yet to be chunked.
+        let base = defaultTargetContextTokens
+        guard let room else { return base }
+        let allowance = room.tokens()
+        guard allowance > 0 else { return base }
+        let limit = maximum ?? configuredMaxContextTokens()
+        let minimum = base + BackgroundPruneCeiling.minimumHeadroom
+        guard limit > minimum else { return base }
+        return base + min(limit - minimum, allowance)
     }
 
     func normalizedMimeType(_ mimeType: String) -> String {
@@ -448,7 +459,8 @@ extension ConversationManager {
     func estimateSystemPromptTokens(
         calendarContext: String?,
         emailContext: String?,
-        chunkSummaries: [ArchivedSummaryItem]
+        chunkSummaries: [ArchivedSummaryItem],
+        room: RoomPrompt? = nil
     ) -> Int {
         var chars = 3000 // Fixed instruction overhead
         let persona = KeychainHelper.load(key: KeychainHelper.structuredUserContextKey) ?? ""
@@ -458,7 +470,7 @@ extension ConversationManager {
         for summary in chunkSummaries {
             chars += summary.summary.count + 100
         }
-        return chars / 4
+        return chars / 4 + (room?.tokens() ?? 0)
     }
 
     /// Former protection rule for the newest tool-bearing turn. Production pruning
@@ -1012,13 +1024,14 @@ extension ConversationManager {
         let activity = beginMaintenance(.pruning)
         defer { endMaintenance(activity) }
         let budget = ActiveTurnBudget(maximum: configuredMaxContextTokens())
+        let target = configuredTargetContextTokens(maximum: budget.maximum, room: persona?.room)
         let before = try await activeEstimate(original, history: history, tools: tools, calendar: calendar,
             email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred, persona: persona)
         try Task.checkCancellation()
         guard activeRunId == runID else { throw CancellationError() }
         let fixed = before - original.retainedInteractions.reduce(0) { $0 + ActiveTurnBudget.round($1) } + ActiveTurnBudget.summaryAllowance
         let count = budget.prefixCount(rounds: original.retainedInteractions, fixed: fixed,
-            target: configuredTargetContextTokens(), pendingNonce: inFlightMidTurnBatch?.nonce)
+            target: target, pendingNonce: inFlightMidTurnBatch?.nonce)
         guard count > 0 else { throw PruneArchiveStore.Failure("Context is full and no completed prefix can be compacted safely; work retained") }
         let prefix = Array(original.retainedInteractions.prefix(count))
         let callIDs = prefix.flatMap { $0.assistantMessage.toolCalls.map(\.id) }
@@ -1118,6 +1131,10 @@ extension ConversationManager {
     func summarizeActivePrefix(_ rounds: [ToolInteraction], previous: String?,
         execution: ProviderExecutionContext?, date: Date, contextMessages: [Message] = [],
         persona: PromptPersona? = nil) async throws -> String {
+        // This bounded maintenance request summarizes only its source
+        // fragments. Keep the published room on the main before/after
+        // estimates, outside this separate 64k input budget.
+        let persona = persona?.withRoom(nil)
         let selected: ProviderExecutionContext
         if let execution { selected = execution }
         else { selected = await openRouterService.executionContext(modelOverride: nil, providerOverride: nil,

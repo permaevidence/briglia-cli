@@ -1,0 +1,55 @@
+import Foundation
+
+/// One assistant's published section, frozen after conversation archiving.
+/// A nil RoomPrompt means disabled. An enabled room can have an empty
+/// archive and still have live messages.
+struct RoomPrompt: Equatable, Sendable {
+    let section: String?
+    private let characters: Int
+    private let digest: String?
+
+    init(section: String?) {
+        self.section = section
+        characters = section?.count ?? 0
+        digest = section.map { ResponsesReplayEnvelope.hash(Data($0.utf8)) }
+    }
+
+    /// Only the published system section earns a post-prune allowance.
+    func tokens() -> Int {
+        characters / 4 + (characters % 4 == 0 ? 0 : 1)
+    }
+
+    /// A measured prompt includes the section already. Only reuse it with
+    /// the same published bytes, including after a restart or mode change.
+    func measurementKey(_ historyKey: String) -> String {
+        guard let digest else { return historyKey }
+        return ResponsesReplayEnvelope.hash(Data("room:\(digest):\(historyKey)".utf8))
+    }
+}
+
+extension ComposedHistory {
+    func includingRoom(_ room: RoomPrompt?) -> Self {
+        guard let room, room.section != nil else { return self }
+        return Self(messages: messages, limit: limit,
+                    renderKey: room.measurementKey(renderKey), stubIDs: stubIDs)
+    }
+}
+
+extension ConversationManager {
+    /// Use the native inventory's existing MultiAssistant.context() decision.
+    /// Never consult MCP tool names or probe the registry again in solo mode.
+    func captureRoomPrompt(nativeTools: [ToolDefinition]) async -> RoomPrompt? {
+        guard nativeTools.contains(where: { $0.function.name == "board" }), !isRestoringMind else { return nil }
+        let history = roomHistory ?? RoomHistory(archive: archiveService)
+        roomHistory = history
+        do {
+            let view = try await history.capturePrompt()
+            return roomHistory === history ? view : nil
+        } catch {
+            // A damaged archive must neither wedge the conversation nor
+            // supply an allowance from a previous request.
+            print("[RoomHistory] Published history unavailable for this request")
+            return nil
+        }
+    }
+}
