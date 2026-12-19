@@ -316,10 +316,14 @@ extension MidturnHarness {
     private func roomSoloProjection(_ manager: ConversationManager, _ batch: RoomDelivery, responses: Bool) async throws {
         let tag = responses ? "responses" : "chat"
         let service = manager.openRouterService
-        var context = ASFixtures.context(.openAICompatible,
+        let model = responses ? "fixture-model" : "deepseek-v4"
+        let context = ProviderExecutionContext(provider: .openAICompatible, model: model,
             endpoint: responses ? "https://fixture.invalid/v1" : "https://fixture.invalid/v1/chat/completions",
-            model: responses ? "fixture-model" : "deepseek-v4", wire: responses ? .responses : .chatCompletions, profile: "custom")
-        context.useReasoningContent = !responses
+            authorization: "Bearer synthetic-ambient", affinityKey: "synthetic-ambient", lane: .main,
+            provenance: model + (responses ? "#responses" : ""), providerPreferences: nil, reasoning: nil,
+            reasoningEffort: nil, thinkingType: nil, useReasoningContent: !responses, textOnly: false,
+            anthropicCacheControl: false, renderPDFAsImages: true,
+            wireProtocol: responses ? .responses : .chatCompletions, profileIdentity: "custom")
         let marker = MarkerNeutralizer.reservedPrefix
         let human = Message(role: .user, content: "VISIBLE_QUESTION", timestamp: ASFixtures.now)
         let direct = user("DIRECT_ONLY " + marker + "hostile")
