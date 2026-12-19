@@ -206,7 +206,151 @@ struct ArchiveFullChunkSelftest: AsyncParsableCommand {
               chunks.filter { $0.type == .consolidated }.count == 1 && chunks.filter { $0.type == .temporary }.count == 2,
               chunks.map { $0.type.rawValue }.joined(separator: ","))
 
+        try await peerContextRows(archive, server: server, check: check)
         print("Archive full-chunk selftest: \(total - failures)/\(total) passed")
         return failures
+    }
+
+    private static func peerContextRows(_ archive: ConversationArchiveService, server: WebFixtureServer,
+                                        check: (String, Bool, String) -> Void) async throws {
+        typealias Context = ConversationArchiveService.SummarizationContext
+        let prior = MultiAssistant.contextOverrideForTesting
+        let environment = AmbientStatus.redactionEnvironmentForTesting
+        let route = server.route
+        defer {
+            MultiAssistant.contextOverrideForTesting = prior
+            AmbientStatus.redactionEnvironmentForTesting = environment
+            server.route = route
+        }
+        AmbientStatus.redactionEnvironmentForTesting = [:]
+        let start = Date(timeIntervalSince1970: 1_790_000_000)
+        let raw = "INCOMING_OBSERVATION"
+        // Identical model output for ordinary and peer-assisted summaries.
+        // The text alone cannot tell the two cases apart.
+        let report = "Birch reported PARAPHRASED_RESULT. " + String(repeating: "detail ", count: 110)
+        let profile = UCMHarness.profile(size: 45_000)
+        let cleanup = UCMHarness.dropOps(for: profile, toBelow: 29_000)
+        let maintenance = "You maintain the user profile"
+        server.route = { [weak server] request in
+            let system = systemContent(request.body)
+            if system.contains(extractionMarker) {
+                if let code = server?.popStatus() { return .init(status: code, body: "{}") }
+                return .init(body: WebFixtureServer.chatBody("NO_CHANGES"))
+            }
+            return .init(body: WebFixtureServer.chatBody(system.contains(maintenance) ? cleanup : report))
+        }
+        func requests(_ marker: String) -> [Data] {
+            server.requests.map(\.body).filter { systemContent($0).contains(marker) }
+        }
+        func excludesReports(_ body: Data) -> Bool {
+            let text = systemContent(body) + userContent(body)
+            return text.contains("Fixture Assistant") && !text.contains("PREVIOUS CONVERSATION SUMMARIES")
+                && !text.contains("PARAPHRASED_RESULT") && !text.contains(raw)
+        }
+        func context(_ service: ConversationArchiveService) async -> Context {
+            let items = await service.getPromptSummaryItems()
+            return Context(personaContext: "PROFILE_SENTINEL", assistantName: "Fixture Assistant",
+                           userName: "Fixture User", previousSummaries: items.map(\.summary),
+                           currentConversationContext: nil)
+        }
+
+        await archive.clearAllArchives()
+        let ordinary = chunk("ordinary", start: start, count: 2, messageSize: 200, sentinel: "visible")
+        let later = chunk("later", start: start.addingTimeInterval(3600), count: 2,
+                          messageSize: 200, sentinel: "LATER_SOURCE")
+        _ = try await archive.archiveMessages(ordinary)
+        let solo = await context(ConversationArchiveService())
+        server.clear()
+        _ = try await archive.archiveMessages(later, context: solo)
+        let summary = requests(summaryMarker).first.map(UserContextMaintenanceSelftest.contentList) ?? []
+        let facts = requests(extractionMarker).first.map(UserContextMaintenanceSelftest.contentList) ?? []
+        check("FC10 never-multi extraction retains the ordinary shared block byte for byte",
+              summary.count == 4 && facts.count == 4 && summary[1].contains("PARAPHRASED_RESULT")
+                && summary[1].utf8.elementsEqual(facts[1].utf8), "")
+
+        await archive.clearAllArchives()
+        MultiAssistant.contextOverrideForTesting = .init(paths: .init(shared: StoragePaths.dataRoot),
+            me: .init(profile: "default", displayName: "Aster", lease: "fixture", incarnation: "test"),
+            peers: [.init(profile: "b", displayName: "Birch", leaseDirectory: nil, stateRoots: [])])
+        let author = AssistantRoom.Member(AssistantRoomSelftest.Fixture.member("b", "Birch", 2))
+        let target = AssistantRoom.Member(AssistantRoomSelftest.Fixture.member("default", "Aster", 1))
+        let row = AssistantRoom.Message(seq: 1, id: UUID(), at: start, from: author, to: [target],
+                                        wake: false, text: raw + MarkerNeutralizer.reservedPrefix)
+        let carrier = RoomDelivery(recipient: target.id, rows: [row]).carrier
+        let mixed = [ordinary[0], carrier, ordinary[1]]
+        let flag = archive.archiveFolderURLForTesting.appendingPathComponent("peer-summary-context")
+        do {
+            let saved = PrivateStorage.failRenameForTesting
+            defer { PrivateStorage.failRenameForTesting = saved }
+            var hit = false
+            PrivateStorage.failRenameForTesting = { path in
+                guard path == flag.standardizedFileURL.path else { return false }
+                hit = true
+                return true
+            }
+            var refused = false
+            do { _ = try await archive.archiveMessages(mixed) } catch { refused = true }
+            let published = await archive.getAllChunks()
+            check("FC11a a failed provenance write cannot publish an unmarked summary",
+                  hit && refused && published.isEmpty, "")
+        }
+        server.clear()
+        _ = try await archive.archiveMessages(mixed, context: solo)
+        let source = requests(summaryMarker).first.map(userContent) ?? ""
+        check("FC11b only the ordinary summary receives the attributed, escaped peer note",
+              source.contains(raw) && !source.contains(MarkerNeutralizer.reservedPrefix)
+                && requests(extractionMarker).count == 1 && requests(extractionMarker).allSatisfy(excludesReports), "")
+
+        MultiAssistant.contextOverrideForTesting = nil
+        let previous = await context(archive)
+        server.clear()
+        // Fail both the fresh extraction and its immediate retry without backoff.
+        server.scriptStatuses([400, 400])
+        _ = try await archive.archiveMessages(later, context: previous)
+        let attempts = requests(extractionMarker)
+        check("FC12 after the last peer leaves only ordinary summarization sees prior summaries",
+              MultiAssistant.context() == nil && previous.previousSummaries == solo.previousSummaries
+                && requests(summaryMarker).first.map(systemContent)?.contains("PARAPHRASED_RESULT") == true
+                && attempts.count == 2 && attempts.allSatisfy(excludesReports)
+                && attempts.allSatisfy { userContent($0).contains("LATER_SOURCE") }
+                && systemContent(attempts[0]).contains("PROFILE_SENTINEL"), "")
+
+        let restarted = ConversationArchiveService()
+        let recovery = await context(restarted)
+        try KeychainHelper.save(key: KeychainHelper.structuredUserContextKey, value: profile)
+        var state = UserContextMaintenanceState()
+        state.failure = .init(kind: .transient, count: 1, nextEligibleAt: Date(timeIntervalSince1970: 1))
+        try PrivateStorage.writeAtomically(try state.encoded(), to: UserContextMaintenance.stateURL)
+        server.clear()
+        await restarted.recoverPendingChunks(defaultContext: recovery)
+        let retried = requests(extractionMarker)
+        let maintained = requests(maintenance)
+        check("FC13 restart filters rebuilt retry context and startup profile maintenance",
+              recovery.previousSummaries.count == 2 && retried.count == 1 && retried.allSatisfy(excludesReports)
+                && userContent(retried[0]).contains("LATER_SOURCE") && maintained.count == 1
+                && maintained.allSatisfy(excludesReports) && systemContent(maintained[0]).contains("PROFILE_SENTINEL"), "")
+
+        let backup = FileManager.default.temporaryDirectory.appendingPathComponent("peer-context-\(UUID()).mind")
+        defer { try? FileManager.default.removeItem(at: backup) }
+        try await MindExportService.shared.exportMind(to: backup, scope: .lite)
+        await restarted.clearAllArchives()
+        let clean = ConversationArchiveService()
+        let unfiltered = await clean.maintenanceSharedContextPrompt(for: solo)
+        check("FC14 wipe clears archive provenance across restart", unfiltered?.contains("PARAPHRASED_RESULT") == true, "")
+        let staged = try await MindExportService.shared.stageMind(from: backup)
+        _ = try await MindExportService.shared.applyStagedMind(staged)
+        await clean.reloadFromDisk()
+        let restored = await context(clean)
+        let filtered = await clean.maintenanceSharedContextPrompt(for: restored)
+        check("FC15 Mind restores summary continuity and the profile exclusion together",
+              restored.previousSummaries == recovery.previousSummaries && filtered?.contains("PROFILE_SENTINEL") == true
+                && filtered?.contains("PARAPHRASED_RESULT") == false, "")
+
+        // Simulate an archive from before the flag existed, with only the
+        // private room index available as evidence.
+        try FileManager.default.removeItem(at: flag)
+        try RoomHistoryStore(root: StoragePaths.dataRoot).save(.init())
+        let legacy = await ConversationArchiveService().maintenanceSharedContextPrompt(for: restored)
+        check("FC16 existing private room history protects older archives", legacy == filtered, "")
     }
 }

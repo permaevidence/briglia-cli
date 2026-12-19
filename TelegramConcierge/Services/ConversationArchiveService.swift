@@ -611,6 +611,21 @@ actor ConversationArchiveService {
     private var indexFileURL: URL {
         archiveFolder.appendingPathComponent("chunk_index.json")
     }
+
+    // Summaries can feed later chunks, consolidations and meta-summaries.
+    // Keep one bit for the archive's lifetime, alongside the index so both
+    // Mind export modes carry it. Never save the peer notes themselves here.
+    private var peerSummaryFlag: URL { archiveFolder.appendingPathComponent("peer-summary-context") }
+    private var summariesMayIncludePeerReports = false
+
+    private func loadPeerSummaryProvenance() -> Bool {
+        // Earlier archives can have private room history but no flag. Check
+        // only for its index. An unreadable path cannot establish absence.
+        do {
+            return try AssistantRoom.Disk.exists(peerSummaryFlag)
+                || AssistantRoom.Disk.exists(RoomHistoryStore(root: appFolder).indexURL)
+        } catch { return true }
+    }
     
     private var pendingIndexFileURL: URL {
         archiveFolder.appendingPathComponent("pending_chunks.json")
@@ -1031,6 +1046,8 @@ actor ConversationArchiveService {
         leases.removeAll()
         retainedForViews.removeAll()
         mainTurnVisibleChunkIds = nil
+        // A Mind without an index must not inherit attributed summaries.
+        if summariesMayIncludePeerReports { chunkIndex = .empty() }
         loadIndex()
         loadPendingIndex()
         loadPendingMetaIndex()
@@ -1089,7 +1106,7 @@ actor ConversationArchiveService {
         cachedLiveContext = nil
 
         // Save empty indices
-        saveIndex()
+        let clearedIndex = saveIndex()
         savePendingIndex()
         savePendingMetaIndex()
         savePendingExtractions()
@@ -1099,6 +1116,11 @@ actor ConversationArchiveService {
         var failures: [String] = []
         let archiveDir = archiveFolder
         var maintenanceFiles = [UserContextMaintenance.stateFileName, RetiredUserFacts.fileName]
+        // If the old index survived a failed wipe, keep its provenance too.
+        if clearedIndex {
+            maintenanceFiles.append(peerSummaryFlag.lastPathComponent)
+            summariesMayIncludePeerReports = false
+        }
         if let names = try? FileManager.default.contentsOfDirectory(atPath: archiveDir.path) {
             maintenanceFiles += names.filter { $0.hasPrefix("retired_user_facts.") && $0.hasSuffix(".jsonl") && $0 != RetiredUserFacts.fileName }
         }
@@ -1196,6 +1218,14 @@ actor ConversationArchiveService {
             let notes = RoomConversation.notes(messages)
             summary = try await generateSummary(for: archivedMessages, startDate: startDate, endDate: endDate,
                                                 context: context, peerNotes: notes)
+            // Persist before the summary can reach the index, even if the
+            // last peer left while the request was in flight.
+            if !notes.isEmpty {
+                if try !AssistantRoom.Disk.exists(peerSummaryFlag) {
+                    try PrivateStorage.writeAtomically(Data(), to: peerSummaryFlag)
+                }
+                summariesMayIncludePeerReports = true
+            }
         } catch {
             // Clean up this attempt's pending record + raw file: the messages are
             // still in the live conversation (removal happens only after this
@@ -2804,7 +2834,8 @@ actor ConversationArchiveService {
     func maintenanceSharedContextPrompt(for context: SummarizationContext) -> String? {
         // Past ordinary summaries may contain an attributed colleague report.
         // Keep only profile and identity for fact extraction and its retries.
-        guard !context.previousSummaries.isEmpty, MultiAssistant.context() != nil else {
+        guard !context.previousSummaries.isEmpty,
+              summariesMayIncludePeerReports || MultiAssistant.context() != nil else {
             return archiveSharedContextPrompt(for: context)
         }
         return archiveSharedContextPrompt(for: .init(personaContext: context.personaContext,
@@ -3513,6 +3544,7 @@ actor ConversationArchiveService {
     private func loadIndex() {
         indexLoadFailed = false
         indexPresentAtLoad = false
+        summariesMayIncludePeerReports = loadPeerSummaryProvenance()
         guard let type = Self.metadataFileType(at: indexFileURL) else { return }
         do {
             let data = try Data(contentsOf: indexFileURL)
@@ -3525,12 +3557,15 @@ actor ConversationArchiveService {
         }
     }
     
-    private func saveIndex() {
+    @discardableResult
+    private func saveIndex() -> Bool {
         do {
             let data = try JSONEncoder().encode(chunkIndex)
             try PrivateStorage.writeAtomically(data, to: indexFileURL)
+            return true
         } catch {
             print("[ArchiveService] Failed to save index: \(error)")
+            return false
         }
     }
     
