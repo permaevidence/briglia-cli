@@ -57,11 +57,27 @@ extension ComposedHistory {
     }
 }
 
+extension RoomDelivery {
+    /// Native inventory and recipient lookup only. Transfers still require
+    /// a real participant, even in the isolated prompt selftest.
+    static var nativeOwner: AssistantRoom.ID? {
+        MultiAssistant.contextOverrideForTesting?.roomInventoryOwnerForTesting ?? RoomTool.current?.owner
+    }
+
+    static func promptOwner(for nativeTools: [ToolDefinition]) -> AssistantRoom.ID? {
+        if let owner = MultiAssistant.contextOverrideForTesting?.roomInventoryOwnerForTesting,
+           nativeTools.contains(where: { $0.function.name == "room" }) {
+            return owner
+        }
+        return RoomDelivery.owner(for: nativeTools)
+    }
+}
+
 extension ConversationManager {
     /// The board can outlive the last peer in the context cache. Resolve
     /// the recipient from native tools only, before opening private history.
     func captureEligibleRoomPrompt(nativeTools: [ToolDefinition]) async -> RoomPrompt? {
-        guard RoomDelivery.owner(for: nativeTools) != nil else { return nil }
+        guard RoomDelivery.promptOwner(for: nativeTools) != nil else { return nil }
         return await captureRoomPrompt(nativeTools: nativeTools)
     }
 

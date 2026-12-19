@@ -491,7 +491,7 @@ extension ConversationManager {
                 editing: editingRun.config
             )
             let toolsForRound = nativeTools + mainMcpTools
-            let roomOwner = RoomDelivery.owner(for: nativeTools)
+            let roomOwner = RoomDelivery.promptOwner(for: nativeTools)
             roomEnabled = roomOwner != nil
             lastRoomOwner = roomOwner
             lastToolsForRound = toolsForRound
