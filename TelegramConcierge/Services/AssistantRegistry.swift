@@ -180,7 +180,13 @@ enum AssistantRegistry {
             var doc = try read(paths)
             let before = doc
             let result = try body(&doc)
-            if let doc, doc != before { try write(doc, paths) }
+            // A rename can shorten the stored spelling across the room byte
+            // limit while remaining canonically equal under Swift String ==.
+            if let doc, doc != before || !doc.records.elementsEqual(before?.records ?? [], by: {
+                $0.displayName.utf8.elementsEqual($1.displayName.utf8)
+            }) {
+                try write(doc, paths)
+            }
             return result
         }
     }

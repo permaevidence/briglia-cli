@@ -167,7 +167,9 @@ extension MenuWorkflow {
         case "assistant_add":
             guard assistantsBusy == nil else { return (false, L("Another assistant is being set up \u{2014} one moment.", "Un altro assistente è in preparazione: un momento.")) }
             let name = s("name")
-            guard case .valid(let display) = AssistantName.validate(name) else {
+            let validation = AssistantName.validate(name)
+            guard case .valid(let display) = validation else {
+                if validation == .tooManyBytes { return (false, AssistantName.invalidMessage(validation)) }
                 return (false, L("Give the assistant a name (up to 40 characters).", "Dai un nome all\u{2019}assistente (fino a 40 caratteri)."))
             }
             let taken = env.assistants.existingProfiles()

@@ -197,7 +197,10 @@ enum ProfileProvisioning {
     }
 
     static func validateDisplayName(_ name: String) throws {
-        guard !name.isEmpty, name.count <= 40,
+        guard name.utf8.count <= AssistantName.maxUTF8Bytes else {
+            throw ProvisioningError(AssistantName.invalidMessage(.tooManyBytes))
+        }
+        guard !name.isEmpty, name.count <= AssistantName.maxLength,
               !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw ProvisioningError("the assistant's name must be 1–40 characters without control characters")
         }

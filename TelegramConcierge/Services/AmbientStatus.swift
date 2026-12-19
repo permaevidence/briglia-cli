@@ -82,12 +82,12 @@ enum AmbientStatus {
         }
         var lines = boardLinesOverrideForTesting?() ?? AssistantBoard.ambientLines(markShown: markShown) ?? []
         var recipients: [String] = []
-        if includeRoom, let current = RoomTool.currentWithPeers {
-            if let count = RoomTool.status(current.room) { lines.append(count) }
+        if includeRoom, let room = RoomTool.current {
+            if let count = RoomTool.status(room) { lines.append(count) }
             // Maintenance requests can share the main lane and tool list.
             // Only a conversational round carries the native room owner.
-            if roomOwner == current.room.owner {
-                recipients = RoomTool.recipients(current.peers.map(\.displayName))
+            if roomOwner == room.owner {
+                recipients = RoomTool.recipients(in: room)
             }
         }
         return render(bash: rows.bash, subagents: rows.subagents, board: lines, roomRecipients: recipients)

@@ -144,7 +144,7 @@ struct RoomTool {
         case read(Query)
         case chunk(Int?, Int)
 
-        static let nameBytes = 1024
+        static let nameBytes = AssistantName.maxUTF8Bytes
 
         // StrictJSON rejects duplicate keys, including escaped duplicates.
         // Validate the entire shape before touching a lease, log or cursor.
@@ -162,14 +162,19 @@ struct RoomTool {
                 guard case .int(let n) = value, n >= min, n <= max else { throw invalid }
                 return n
             }
-            func recipients() throws -> [String] {
+            func recipients(forSend: Bool = false) throws -> [String] {
                 guard case .array(let array)? = fields.removeValue(forKey: "to"),
                       !array.isEmpty, array.count < AssistantProfile.maxProfiles else { throw invalid }
-                return try array.map { try string($0) }
+                return try array.map { value in
+                    if forSend, case .string(let name) = value, name.utf8.count > Request.nameBytes {
+                        throw Room.NameError.suppliedAddress
+                    }
+                    return try string(value)
+                }
             }
             switch try string(fields.removeValue(forKey: "action")) {
             case "send":
-                let names = try recipients()
+                let names = try recipients(forSend: true)
                 guard !names.contains(where: { Request.address($0) == "everyone" }),
                       case .bool(let wake)? = fields.removeValue(forKey: "wake") else { throw invalid }
                 self = .send(names, try string(fields.removeValue(forKey: "text"), max: Room.maxTextBytes), wake)
@@ -213,12 +218,9 @@ struct RoomTool {
 
     nonisolated(unsafe) static var currentForTesting: Room?
 
-    static var current: Room? { currentWithPeers?.room }
-
-    static var currentWithPeers: (room: Room, peers: [MultiAssistant.Peer])? {
-        guard let context = MultiAssistant.context(),
-              let room = currentForTesting ?? (try? Room.current()) else { return nil }
-        return (room, context.peers)
+    static var current: Room? {
+        guard MultiAssistant.context() != nil else { return nil }
+        return currentForTesting ?? (try? Room.current())
     }
 
     // The last peer may have left after the request was sent. Only use
@@ -232,8 +234,15 @@ struct RoomTool {
         return "Room: \(count) new message\(count == 1 ? "" : "s") for other assistants"
     }
 
-    /// Registry peers already exclude this profile and provisional/removing
-    /// records. Match send's lookup rules, independent of board activity.
+    /// Only conversational status needs fresh addresses. A peer can rename
+    /// while the board context is cached, even when the log is unavailable.
+    static func recipients(in room: Room) -> [String] {
+        guard let doc = try? AssistantRegistry.read(room.disk.registry),
+              let me = doc.record(room.owner.profile), me.state == "active",
+              Room.ID(me) == room.owner else { return [] }
+        return recipients(doc.records.filter { $0.state == "active" && $0.name != me.name }.map(\.displayName))
+    }
+
     static func recipients(_ displayNames: [String]) -> [String] {
         let names = Dictionary(grouping: displayNames, by: Request.address)
         return names.compactMap { key, matches -> String? in
@@ -254,6 +263,16 @@ struct RoomTool {
 
     static let unavailable = #"{"error":"Room unavailable in this session."}"#
     static let invalid = #"{"error":"Invalid room arguments. Send needs named peers in to, text and boolean wake. Use only fields for the chosen action."}"#
+
+    static func nameError(_ error: Room.NameError) -> String {
+        let reason: String
+        switch error {
+        case .sender: reason = "The registered sender name must be 1–\(Request.nameBytes) UTF-8 bytes."
+        case .recipient: reason = "A registered recipient name must be 1–\(Request.nameBytes) UTF-8 bytes."
+        case .suppliedAddress: reason = "A supplied recipient name exceeds \(Request.nameBytes) UTF-8 bytes. Use the exact name if listed in room status."
+        }
+        return #"{"error":"\#(reason) Ask the user to replace an empty or oversized name with a short name using /assistantname <name> then /assistantname confirm in that assistant's chat."}"#
+    }
 
     func run(_ request: Request, callID: String, batch: Batch,
              checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> String {
@@ -284,6 +303,8 @@ struct RoomTool {
             // Throwing from the task group would cancel unrelated tools
             // before the manager finished saving the stop marker.
             return Self.unavailable
+        } catch let error as Room.NameError {
+            return Self.nameError(error)
         } catch Room.Failure.unknownNames(_, let valid) {
             let names: [String]
             if case .send = request {

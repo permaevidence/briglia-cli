@@ -18,15 +18,24 @@ import Foundation
 ///   same registry critical section (§5.6 "who may change").
 enum AssistantName {
     static let maxLength = 40
+    // Both room delivery and Mind validate the exact stored UTF-8 bytes.
+    static let maxUTF8Bytes = 1024
     static let defaultName = "Bree"
     static let confirmToken = "confirm"
 
     enum Validation: Equatable {
         case valid(String)
-        case empty, tooLong, control, reserved
+        case empty, tooLong, tooManyBytes, control, reserved
     }
 
     static func validate(_ raw: String) -> Validation {
+        let result = validateStored(raw)
+        if case .valid(let name) = result, name.utf8.count > maxUTF8Bytes { return .tooManyBytes }
+        return result
+    }
+
+    // Reconciliation must still recognize names chosen before the byte limit.
+    private static func validateStored(_ raw: String) -> Validation {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { return .empty }
         if name.count > maxLength { return .tooLong }
@@ -51,6 +60,7 @@ enum AssistantName {
         switch v {
         case .empty: return "The name can't be empty. / Il nome non può essere vuoto."
         case .tooLong: return "The name is longer than \(maxLength) characters. / Il nome supera \(maxLength) caratteri."
+        case .tooManyBytes: return "Shorten the name to at most \(maxUTF8Bytes) UTF-8 bytes. Try fewer accents or simpler emoji. / Accorcia il nome a un massimo di \(maxUTF8Bytes) byte UTF-8. Prova con meno accenti o emoji più semplici."
         case .control: return "The name contains invisible control characters. / Il nome contiene caratteri di controllo."
         case .reserved: return "\"confirm\" is the command's confirmation word and can't be a name. / \"confirm\" è la parola di conferma del comando e non può essere un nome."
         case .valid: return ""
@@ -128,7 +138,7 @@ enum AssistantName {
             guard let r = doc?.record(profile), r.generation == generation, r.state == "active" else {
                 throw Refusal("This assistant's registration changed. Check its current name.")
             }
-            guard r.displayName == name else { return }
+            guard r.displayName.utf8.elementsEqual(name.utf8) else { return }
             try save(name)
             if profile != AssistantProfile.defaultName { updateMetadata(profile: profile, name: r.displayName) }
         }
@@ -138,7 +148,7 @@ enum AssistantName {
     /// An extra's `profile.json` mirrors the name (best effort: the registry
     /// and the secret are authoritative).
     static func updateMetadata(profile: String, name: String) {
-        guard var meta = AssistantProfile.readMetadata(profile), meta.displayName != name,
+        guard var meta = AssistantProfile.readMetadata(profile), !meta.displayName.utf8.elementsEqual(name.utf8),
               let data = try? AssistantProfile.encodeMetadata({ meta.displayName = name; return meta }()) else { return }
         try? PrivateStorage.writeAtomically(data, to: AssistantProfile.metadataURL(profile), mode: 0o600)
     }
@@ -156,9 +166,9 @@ enum AssistantName {
         var result = ReconcileResult.unchanged
         do {
             try AssistantRegistry.withLock(paths) { doc in
-                guard let d = doc, let r = d.record(profile), case .valid(let name) = validate(r.displayName) else { return }
+                guard let d = doc, let r = d.record(profile), case .valid(let name) = validateStored(r.displayName) else { return }
                 let stored = (load(KeychainHelper.assistantNameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if stored != name {
+                if !stored.utf8.elementsEqual(name.utf8) {
                     try save(name)
                     result = .adopted(name)
                 }

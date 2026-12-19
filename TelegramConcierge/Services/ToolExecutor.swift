@@ -471,7 +471,12 @@ actor ToolExecutor {
                   let room = RoomTool.current else {
                 return ToolResultMessage(toolCallId: call.id, content: RoomTool.unavailable)
             }
-            guard let request = try? RoomTool.Request(call.function.arguments) else {
+            let request: RoomTool.Request
+            do {
+                request = try RoomTool.Request(call.function.arguments)
+            } catch let error as AssistantRoom.NameError {
+                return ToolResultMessage(toolCallId: call.id, content: RoomTool.nameError(error))
+            } catch {
                 return ToolResultMessage(toolCallId: call.id, content: RoomTool.invalid)
             }
             // Room arguments can contain private text and search strings.

@@ -6,6 +6,10 @@ import Darwin
 #endif
 
 extension AssistantRoom {
+    enum NameError: Error, Equatable {
+        case sender, recipient, suppliedAddress
+    }
+
     struct Counter: Codable {
         var total: Int64 = 0
         var seen: Int64 = 0
@@ -276,6 +280,13 @@ extension AssistantRoom {
         // published record is a wipe. Retention never touches mailboxes.
         func append(_ retry: Retry, text: String, members: [Member], head: inout Head,
                     checkCancellation: () throws -> Void) throws {
+            // Under room.lock, after committed retries have returned. Check
+            // the exact registry snapshots before any new append work. An
+            // equivalent spelling in "to" can be shorter than the stored one.
+            let validBytes = 1...AssistantName.maxUTF8Bytes
+            guard validBytes.contains(retry.receipt.from.displayName.utf8.count) else { throw NameError.sender }
+            guard retry.receipt.deliveries.allSatisfy({ validBytes.contains($0.recipient.displayName.utf8.count) })
+            else { throw NameError.recipient }
             let row = retry.row(text)
             let size = try MultiAssistant.encoder.encode(row).count
             guard size <= byteLimit else { throw Failure.invalidRequest }
