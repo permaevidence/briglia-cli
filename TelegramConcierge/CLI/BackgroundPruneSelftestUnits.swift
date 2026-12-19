@@ -73,5 +73,66 @@ enum BackgroundPruneSelftestUnits {
         h.server.script(["{\"error\":{\"message\":\"nope\"}}"], statuses: [401])
         let unauthorized = await manager.bgPruneTestRawSendError()
         h.check("E real chat transport: HTTP 401 → not eligible", unauthorized.map(BackgroundPruneErrors.isEligibleInBand) == false)
+
+        // Resolve the production defaults without the harness's saved overrides.
+        let maximum = SettingsCapture.evaluate(store: [:]) {
+            h.check("Default conversation maximum 300k and post-prune target 90k",
+                    manager.maxContextTokens == 300_000 && manager.configuredTargetContextTokens() == 90_000)
+            return manager.backgroundPruneMaximum()
+        }
+        h.check("Background pruning uses the 300k default", maximum == 300_000)
+        SettingsCapture.evaluate(store: [KeychainHelper.maxContextTokensKey: "250000",
+                                         KeychainHelper.targetContextTokensKey: "55000"]) {
+            h.check("Explicit 250k maximum and 55k target take precedence",
+                    manager.maxContextTokens == 250_000 && manager.backgroundPruneMaximum() == 250_000
+                    && manager.configuredTargetContextTokens() == 55_000)
+        }
+
+        let unknown = C.ceiling(maximum: maximum, window: nil, observed: nil)
+        h.check("300k with unknown window allows 100k headroom",
+                unknown == 400_000 && C.backgroundAllowed(maximum: maximum, ceiling: unknown))
+        let capped = C.ceiling(maximum: maximum, window: 400_000, observed: nil)
+        h.check("300k with 400k window allows 67,232 headroom after reserve",
+                capped == 367_232 && C.backgroundAllowed(maximum: maximum, ceiling: capped))
+        let smaller = C.ceiling(maximum: maximum, window: 272_000, observed: nil)
+        h.check("300k with 272k window reserves 32,768 and prunes inline",
+                smaller == 239_232 && !C.backgroundAllowed(maximum: maximum, ceiling: smaller))
+        let learned = C.ceiling(maximum: maximum, window: 400_000, observed: 325_000)
+        h.check("300k with learned bound 325k allows exactly 25k headroom",
+                learned == 325_000 && C.backgroundAllowed(maximum: maximum, ceiling: learned))
+        let tight = C.ceiling(maximum: maximum, window: 400_000, observed: 324_999)
+        h.check("300k with learned bound 324,999 leaves 24,999 headroom and prunes inline",
+                tight == 324_999 && !C.backgroundAllowed(maximum: maximum, ceiling: tight))
+
+        for (limit, expected) in [(70_000, 70_000), (70_001, 70_000), (80_000, 70_000),
+                                  (90_000, 70_000), (90_001, 90_000)] {
+            SettingsCapture.evaluate(store: [KeychainHelper.maxContextTokensKey: String(limit)]) {
+                h.check("Maximum \(limit) without a saved target defaults to \(expected)",
+                        manager.maxContextTokens == limit && manager.configuredTargetContextTokens() == expected)
+            }
+        }
+        SettingsCapture.evaluate(store: [KeychainHelper.maxContextTokensKey: "80000",
+                                         KeychainHelper.targetContextTokensKey: "75000"]) {
+            h.check("Explicit 75k target takes precedence over the 70k fallback at 80k",
+                    manager.configuredTargetContextTokens() == 75_000)
+        }
+
+        // 5k of ordinary fixed input plus 18 measured tool rounds puts both cases above 300k.
+        var history = h.prunableHistory(pairs: 18, size: 100)
+        for i in history.indices where history[i].role == .assistant {
+            history[i].measuredToolTokens = 17_000
+        }
+        let total = 5_000 + history.reduce(0) { $0 + manager.toolTokensForMessage($1, isLMStudio: false) }
+        let target = SettingsCapture.evaluate(store: [:]) { manager.configuredTargetContextTokens() }
+        let ordinary = manager.buildPrunePlan(for: history, totalTokens: total, targetTokens: target,
+                                              protectedIndex: nil, providerIsLMStudio: false)
+        let fixed = 17_000
+        let withBlock = manager.buildPrunePlan(for: history, totalTokens: total + fixed, targetTokens: target,
+                                               protectedIndex: nil, providerIsLMStudio: false)
+        h.check("Ordinary pruning leaves 90k of context",
+                ordinary.toolActionCount == 13 && total - ordinary.savedTokens == 90_000)
+        h.check("A fixed 17k block leaves 73k of ordinary context within the same 90k target",
+                withBlock.toolActionCount == 14 && total - withBlock.savedTokens == 73_000
+                && total + fixed - withBlock.savedTokens == 90_000)
     }
 }
