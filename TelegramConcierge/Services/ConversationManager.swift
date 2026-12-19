@@ -104,6 +104,9 @@ class ConversationManager: ObservableObject {
     /// mid-turn message this turn) go to the turn's origin. Reset at turn
     /// start; turns are serialized so a plain var is safe.
     var lastMidTurnUserAddress: ChannelAddress?
+    /// A direct user delivery can have no origin address. Key it by run so
+    /// neither a prior question nor a late teardown affects a later turn.
+    var joinedUserRun: UUID?
 
     /// Background memory-maintenance work currently in flight, surfaced in the
     /// app chat so the user knows the app is busy (and mustn't be quit).

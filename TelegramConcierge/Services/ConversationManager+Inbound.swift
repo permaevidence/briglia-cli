@@ -722,6 +722,7 @@ extension ConversationManager {
         }
 
         statusMessage = "Generating response..."
+        noteRoomHumanInput(userMessage)
         startActiveProcessing(for: userMessage, record: committed)
         return .startedTurn(saved: saved)
     }
@@ -963,6 +964,7 @@ extension ConversationManager {
             blocks.append(HarnessAnnotationRenderer.renderBackgroundStatus(backgroundStatus))
         }
         results[results.count - 1].content += "\n\n" + blocks.joined(separator: "\n\n")
+        noteJoinedUser(drained)
         return true
     }
 }

@@ -93,6 +93,7 @@ extension ConversationManager {
         do {
             try room.finishDelivery(batch)
             roomInFlight = nil
+            if admitsRoom { checkRoomExchange(room) }
         } catch { reportRoomFailure(error) }
     }
 

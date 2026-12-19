@@ -134,6 +134,7 @@ extension ConversationManager {
     /// block every later reply. The text is in conversation history either
     /// way. Still throws on failure so callers can react.
     func sendText(_ text: String, to address: ChannelAddress? = nil) async throws {
+        guard !BackgroundReply.isMarker(text) else { return }
         // Local command window: collect command responses for the REPL/app to
         // render instead of sending them over a wire (the .app channel has
         // none). Only replies destined for the command surface are captured —
@@ -262,6 +263,8 @@ extension ConversationManager {
                 NSLocalizedDescriptionKey: "the turn is no longer active"
             ])
         }
+        guard !BackgroundReply.isMarker(text) else { throw BackgroundReply.Refusal.marker }
+        guard !peerOnlyTurn else { throw BackgroundReply.Refusal.peer }
         messages.append(Message(role: .assistant, content: text))
         saveConversation()
         // Experimental phone channel (routing): a turn nobody asked for (a
@@ -299,9 +302,10 @@ extension ConversationManager {
         sendPhoto: (Data, String?, String) async throws -> Void,
         sendDocument: (Data, String, String?, String) async throws -> Void
     ) async throws -> Bool {
-        for (documentData, filename, mimeType, caption) in ToolExecutor.getPendingDocuments() {
+        for (documentData, filename, mimeType, rawCaption) in ToolExecutor.getPendingDocuments() {
             try Task.checkCancellation()
             guard stillCurrent() else { return false }
+            let caption = rawCaption.flatMap { BackgroundReply.isMarker($0) ? nil : $0 }
             do {
                 if mimeType.hasPrefix("image/") {
                     try await sendPhoto(documentData, caption, mimeType)
@@ -573,6 +577,7 @@ extension ConversationManager {
             return .refused("could not persist your message (disk problem?) — it was NOT accepted, try again")
         }
         statusMessage = "Generating response..."
+        noteRoomHumanInput(userMessage)
         startActiveProcessing(for: userMessage)
         return .accepted
     }

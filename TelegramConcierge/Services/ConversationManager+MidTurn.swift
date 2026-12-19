@@ -22,6 +22,7 @@ extension ConversationManager {
     /// generation and fires; ambient kinds never do.
     func noteMidTurnEnqueued(_ message: Message) {
         guard message.kind == .userText, let runId = activeRunId else { return }
+        noteRoomHumanInput(message)
         nextMidTurnGeneration += 1
         let generation = nextMidTurnGeneration
         midTurnGeneration[message.id] = generation
@@ -109,6 +110,7 @@ extension ConversationManager {
     func clearInFlightMidTurnBatchIfCarried(by interactions: [ToolInteraction]?) {
         guard let batch = inFlightMidTurnBatch else { return }
         if MidTurnDrainSupport.interactionsCarryAnnotation(nonce: batch.nonce, in: interactions) {
+            noteJoinedUser(batch.messages)
             recordDeliveredUserMessages(batch.messages)
             inFlightMidTurnBatch = nil
         }
@@ -121,6 +123,7 @@ extension ConversationManager {
         case .toolCalls(let assistant, _, _, _, _): receipt = assistant.responsesReceipt
         }
         if let batch = inFlightMidTurnBatch, receipt?.deliveryNonces.contains(batch.nonce) == true {
+            noteJoinedUser(batch.messages)
             recordDeliveredUserMessages(batch.messages)
             inFlightMidTurnBatch = nil
         }
@@ -986,30 +989,9 @@ extension ConversationManager {
             
             var didMutateHistory = false
 
-            // Agent can stay silent on ambient triggers (email arrivals, subagent
-            // completions, reminders) by returning [SKIP] or empty text. We still
-            // record the turn in history for diagnostics but suppress the Telegram
-            // push so the user isn't pinged for every ad, newsletter, or
-            // inconsequential background event. User-initiated turns never silently
-            // skip — a missing reply there would be a bug.
-            let trimmedResponse = response.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isAmbientTrigger = userMessage.kind != .userText
-            let agentChoseSilence = isAmbientTrigger && (trimmedResponse.isEmpty || trimmedResponse == "[SKIP]")
-
-            // Add assistant message with tool interactions, compact log, downloaded files, and accessed projects
-            let finalResponseRaw: String
-            if agentChoseSilence {
-                finalResponseRaw = "[SKIP]"
-            } else if trimmedResponse.isEmpty {
-                finalResponseRaw = "I've completed the requested operations."
-            } else {
-                finalResponseRaw = response.finalText
-            }
-            // [SKIP] turns send nothing visible, so they must not disturb a
-            // pending /continue tail — only delivered replies supersede it.
-            let finalResponse = agentChoseSilence
-                ? finalResponseRaw
-                : capAssistantMessageForHistoryAndTelegram(finalResponseRaw)
+            let answeringUser = userMessage.kind == .userText || joinedUserRun == runId
+            let visible = BackgroundReply.visibleAnswer(response.finalText, answeringUser: answeringUser)
+            let finalResponse = visible.map(capAssistantMessageForHistoryAndTelegram) ?? BackgroundReply.marker
             let downloadedFilenames = ToolExecutor.getPendingDownloadedFilenames()
             // Store measured token count on the user message that triggered this turn
             if let measuredUser = response.measuredUserTokens,
@@ -1081,34 +1063,33 @@ extension ConversationManager {
             } else { recoveryBlocked = true }
 
             await Self.beforeFinalDeliveryForTesting?()
+            guard activeRunId == runId else { return }
             let turnReplyAddress = userMessage.originChannel ?? replyAddress
-            if let replyTo = turnReplyAddress {
-                if !agentChoseSilence {
-                    try Task.checkCancellation()
-                    guard activeRunId == runId else { return }
-                    // (Experimental phone channel, plan §29 row 30: a
-                    // reply to a phone's message that a reset of the phone
-                    // link released stays in history and is not sent to
-                    // the phones that are paired now: the message that
-                    // started the turn, or any phone's message that joined
-                    // it. False, with nothing read, for every other turn.)
-                    if replyTo.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: userMessage) {
-                        notePhoneReplyNotSent()
-                    } else {
-                        // (Stage S11) A reply to a phone's message never
-                        // falls back to Telegram; a turn nobody asked for
-                        // that answers no phone is Briglia-initiated.
-                        try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: userMessage)) {
-                            try await sendText(finalResponse, to: replyTo)
-                        }
+            if let replyTo = turnReplyAddress, visible != nil {
+                try Task.checkCancellation()
+                // (Experimental phone channel, plan §29 row 30: a
+                // reply to a phone's message that a reset of the phone
+                // link released stays in history and is not sent to
+                // the phones that are paired now: the message that
+                // started the turn, or any phone's message that joined
+                // it. False, with nothing read, for every other turn.)
+                if replyTo.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: userMessage) {
+                    notePhoneReplyNotSent()
+                } else {
+                    // (Stage S11) A reply to a phone's message never
+                    // falls back to Telegram; a turn nobody asked for
+                    // that answers no phone is Briglia-initiated.
+                    try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: userMessage)) {
+                        try await sendText(finalResponse, to: replyTo)
                     }
                 }
+            }
 
-                // Media drains even on [SKIP] turns: a send_document_to_chat
-                // call is an explicit delivery request, and leaving the queue
-                // populated would leak the files into whatever turn happens to
-                // run next. Generated images are not queued: generate_image
-                // never sends; the agent shares one with send_document_to_chat.
+            // Text delivery can suspend. Only the current run may drain the
+            // queue. Explicit sends survive an otherwise silent background
+            // turn, but a peer alone cannot request a chat attachment.
+            guard activeRunId == runId else { return }
+            if let replyTo = turnReplyAddress, !peerOnlyTurn {
                 let stillCurrent = try await Self.deliverQueuedTurnMedia(
                     stillCurrent: { [weak self] in self?.activeRunId == runId },
                     sendPhoto: { [weak self] data, caption, mimeType in
@@ -1120,11 +1101,9 @@ extension ConversationManager {
                 )
                 guard stillCurrent else { return }
             } else {
-                // No reply channel configured — nowhere to deliver; drop queued
-                // media so it can't leak into a later turn.
                 let dropped = ToolExecutor.getPendingDocuments().count
                 if dropped > 0 {
-                    print("[ConversationManager] Dropped \(dropped) queued media item(s): no reply channel")
+                    print("[ConversationManager] Dropped \(dropped) queued media item(s): no eligible chat destination")
                 }
             }
 

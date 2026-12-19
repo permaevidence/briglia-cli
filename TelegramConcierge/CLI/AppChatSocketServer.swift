@@ -536,6 +536,7 @@ final class AppChatSocketServer {
     nonisolated static func renderMessageEvent(_ message: Message, queued: Bool) -> [String: Any]? {
         switch message.role {
         case .assistant:
+            guard !BackgroundReply.isMarker(message.content) else { return nil }
             let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasAttachments = !(message.imageFileNames.isEmpty
                 && message.documentFileNames.isEmpty

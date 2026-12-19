@@ -121,7 +121,9 @@ extension ConversationManager {
         var blockedResults: [ToolResultMessage] = []
 
         for call in calls {
-            if allowedToolNames.contains(call.function.name) {
+            if peerOnlyTurn && (call.function.name == "send_document_to_chat" || call.function.name == "mid_turn_message_user") {
+                blockedResults.append(blockedToolResult(for: call, errorMessage: BackgroundReply.peerSendError))
+            } else if allowedToolNames.contains(call.function.name) {
                 executableCalls.append(call)
             } else {
                 blockedResults.append(blockedToolResult(for: call))
@@ -1139,7 +1141,8 @@ extension ConversationManager {
             // A job stopped by /stop is appended without waking (§3.9.2);
             // its harness-authored body says so.
             let stopped = stoppedJobIds.contains(item.jobUUID)
-            let body = BashCompletionNotice.body(for: completion) + (stopped ? BashCompletionNotice.stoppedNote : "")
+            let body = BashCompletionNotice.body(for: completion) +
+                (stopped ? BashCompletionNotice.stoppedNote : BackgroundReply.completionHint)
             let userMessage = Message(id: item.messageId, role: .user, content: body, kind: .bashComplete)
             messages.append(userMessage)
             pendingCompletionAcks[item.messageId] = item.jobUUID
@@ -1208,7 +1211,7 @@ extension ConversationManager {
             // A run cancelled by /stop is recorded without waking (§3.9.2).
             let stoppedByJob = completion.handle.jobId.map { stoppedJobIds.contains($0) } ?? false
             let stopped = stoppedSubagentHandles.remove(completion.handle.id) != nil || stoppedByJob
-            if stopped { body += SubagentCompletionNotice.stoppedNote }
+            body += stopped ? SubagentCompletionNotice.stoppedNote : BackgroundReply.completionHint
 
             let userMessage = Message(id: completion.messageId, role: .user, content: body, kind: .subagentComplete)
             messages.append(userMessage)
@@ -1501,7 +1504,7 @@ extension ConversationManager {
 
         return """
         [SYSTEM: NEW EMAILS ARRIVED]
-        Decide whether these are worth notifying the user about. If not, reply with exactly `[SKIP]` (and nothing else) — no Telegram notification will be sent. Otherwise, reply normally with a short summary.
+        Decide whether these are worth notifying the user about. If not, reply with exactly [SKIP] (and nothing else) — no Telegram notification will be sent. Otherwise, reply normally with a short summary. Always answer direct user messages.
         \(followUpHint)
 
         New emails:

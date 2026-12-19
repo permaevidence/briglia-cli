@@ -4469,6 +4469,10 @@ extension ToolExecutor {
         do {
             try await sender(text)
             return "{\"success\": true, \"message\": \"Delivered to the user. Do not repeat this content in your final answer.\"}"
+        } catch BackgroundReply.Refusal.marker {
+            return #"{"error":"Nothing sent. Use the silence marker only as the entire final reply to a background event."}"#
+        } catch BackgroundReply.Refusal.peer {
+            return #"{"error":"\#(BackgroundReply.peerSendError)"}"#
         } catch {
             // The message was appended to conversation history before the wire
             // send, and failed channel sends park-and-retry automatically

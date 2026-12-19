@@ -289,6 +289,16 @@ enum DetachedJobStore {
 
 // MARK: - Completion notice text
 
+extension BackgroundReply {
+    // Only at an idle wake (including recovery). Keep stored job bodies and
+    // results attached to an ongoing task free of turn-ending instructions.
+    static let completionHint = """
+
+
+    [SYSTEM: Honor requested notifications and always answer direct user messages. If there is no news the user needs and no answer or notification is owed, reply exactly [SKIP] and nothing else.]
+    """
+}
+
 enum BashCompletionNotice {
     /// The `[BACKGROUND BASH COMPLETE]` body (moved verbatim from the
     /// manager's drain so the live notice and a persisted crash-record copy

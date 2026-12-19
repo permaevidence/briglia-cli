@@ -442,6 +442,7 @@ final class TerminalSession {
         for message in messages where !printedMessageIds.contains(message.id) {
             printedMessageIds.insert(message.id)
             guard !headless else { continue }
+            if message.role == .assistant && BackgroundReply.isMarker(message.content) { continue }
 
             // Privacy mode (/hide): the on-screen conversation must stay
             // hidden — queue the message and print only a content-free notice.

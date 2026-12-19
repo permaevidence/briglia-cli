@@ -828,7 +828,7 @@ extension ConversationManager {
             if record.completionBody == nil { disposition[record.jobId] = .lost }
             var body = record.completionBody.map { $0 + "\n\n[Recovered after a restart — this job finished before Briglia stopped.]" }
                 ?? (record.isSubagent ? SubagentCompletionNotice.lostNote(for: record) : BashCompletionNotice.lostNote(for: record))
-            if stopped { body += BashCompletionNotice.stoppedNote }
+            body += stopped ? BashCompletionNotice.stoppedNote : BackgroundReply.completionHint
             let message = Message(id: record.completionMessageId, role: .user, content: body,
                                   kind: record.isSubagent ? .subagentComplete : .bashComplete)
             messages.append(message)
