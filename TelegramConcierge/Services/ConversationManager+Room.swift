@@ -86,10 +86,11 @@ extension ConversationManager {
     /// pause, a failed render or a projection that lost the round is no receipt.
     func roomRequestAnswered(_ run: UUID?, history: [Message], rounds: [ToolInteraction], recipient: AssistantRoom.ID?) {
         guard let (owner, batch) = roomInFlight, run == owner, activeRunId == owner,
-              !turnSalvageWriteFailedRuns.contains(owner), checkpointWriteFailure == nil,
               recipient == batch.recipient,
-              let room = RoomTool.current, room.owner == batch.recipient,
-              batch.missing(in: history, rounds: rounds).isEmpty else { return }
+              batch.missing(in: history, rounds: rounds).isEmpty,
+              (!turnSalvageWriteFailedRuns.contains(owner) && checkpointWriteFailure == nil) ||
+                batch.missing(in: committedMessages).isEmpty,
+              let room = RoomTool.settlementRoom, room.owner == batch.recipient else { return }
         do {
             try room.finishDelivery(batch)
             roomInFlight = nil
@@ -105,7 +106,7 @@ extension ConversationManager {
         // If a round disappeared before transmission, leave its wake intact.
         // Shutdown and update leave recovery to the next owner.
         guard admitsRoom, batch.missing(in: committedMessages).isEmpty,
-              let room = RoomTool.current, room.owner == batch.recipient else { return }
+              let room = RoomTool.settlementRoom, room.owner == batch.recipient else { return }
         do { try room.finishDelivery(batch) }
         catch { reportRoomFailure(error) }
     }

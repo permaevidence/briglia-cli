@@ -171,6 +171,12 @@ struct RoomTool {
         return try? Room.current()
     }
 
+    // The last peer may have left after the request was sent. Only use
+    // this handle for settling an existing delivery, never for admission.
+    static var settlementRoom: Room? {
+        currentForTesting ?? (try? Room.current(requirePeers: false))
+    }
+
     static func status(_ room: Room?) -> String? {
         guard let room, let count = try? room.others().unseen else { return nil }
         return "Room: \(count) new message\(count == 1 ? "" : "s") for other assistants"
@@ -189,7 +195,8 @@ struct RoomTool {
                 let key = try batch.key(callID: callID, names: names, text: body, wake: wake)
                 let safe = text.clean(body)
                 try checkCancellation()
-                let receipt = try room.send(to: names, text: safe, wake: wake, key: key)
+                let receipt = try room.send(to: names, text: safe, wake: wake, key: key,
+                                            checkCancellation: checkCancellation)
                 let sent = Sent(sent: SentID(seq: receipt.seq, id: receipt.id), deliveries: receipt.deliveries.map {
                     Sent.Delivery(peer: name($0.recipient.displayName), status: $0.status)
                 })

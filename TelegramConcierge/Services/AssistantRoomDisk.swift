@@ -175,7 +175,8 @@ extension AssistantRoom {
 
         // One immutable record per segment. The only replacement of a
         // published record is a wipe. Retention never touches mailboxes.
-        func append(_ retry: Retry, text: String, members: [Member], head: inout Head) throws {
+        func append(_ retry: Retry, text: String, members: [Member], head: inout Head,
+                    checkCancellation: () throws -> Void) throws {
             let row = retry.row(text)
             let size = try MultiAssistant.encoder.encode(row).count
             guard size <= byteLimit else { throw Failure.invalidRequest }
@@ -195,6 +196,9 @@ extension AssistantRoom {
                 if !row.involves(member.id) { head.counters[member.id.key, default: Counter()].total += 1 }
             }
             head.change = .append(retry, text: text, previousFirst: previous)
+            // Still under room.lock. Everything above is local to this
+            // attempt. Once the redo record publishes, finish even on stop.
+            try checkCancellation()
             try store(head)
             try finish(&head)
         }

@@ -35,6 +35,145 @@ extension MidturnHarness {
         try await roomFinalRace(sender)
         try await roomRestart(fixture, sender)
         try await roomCancellation(sender)
+        try await roomSettlement(fixture, sender)
+        try await roomParking(fixture, sender)
+        try await cancelRoomSend(root.appendingPathComponent("cancel-send"))
+    }
+
+    private func cancelRoomSend(_ root: URL) async throws {
+        let fixture = try AssistantRoomSelftest.Fixture(root)
+        // The last presence lookup runs under the lock after both tool
+        // prechecks. Cancel the actual task and use the production check.
+        let cancelled = try await Task { @MainActor in
+            let room = try AssistantRoom(record: fixture.doc.records[0], registry: fixture.paths,
+                                         dataRoot: root.appendingPathComponent("default"), lease: fixture.lease(0)) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .idle
+            }
+            let tool = RoomTool(room: room, text: .init(redactor: .init(environment: [:])))
+            do {
+                _ = try tool.run(.send(["Birch"], "CANCEL_LOCKED", true), callID: "cancel",
+                                 batch: .init(trigger: UUID(), round: 1))
+                return false
+            } catch is CancellationError {
+                return Task.isCancelled
+            }
+        }.value
+        let sender = try fixture.open(0)
+        try check("actual task cancellation during locked recipient resolution publishes nothing",
+                  cancelled && !AssistantRoom.Disk.exists(sender.disk.headFile) &&
+                  !AssistantRoom.Disk.exists(sender.historyRoot, directory: true) &&
+                  fixture.open(1).pending().messages.isEmpty)
+    }
+
+    private func roomSettlement(_ fixture: AssistantRoomSelftest.Fixture, _ sender: AssistantRoom) async throws {
+        // The capture server calls this synchronously before writing the
+        // response. Keep the competing descriptor through turn teardown.
+        final class Contender: @unchecked Sendable {
+            private let mutex = NSLock()
+            private var held: ProfileFileLock?
+            func acquire(_ url: URL) {
+                mutex.lock()
+                defer { mutex.unlock() }
+                if held == nil, case .acquired(let lock) = ProfileFileLock.take(url) { held = lock }
+            }
+            func release() -> Bool {
+                mutex.lock()
+                defer { mutex.unlock() }
+                guard let held else { return false }
+                held.release()
+                self.held = nil
+                return true
+            }
+        }
+        let manager = await roundFresh()
+        let sent = try sender.send(to: ["Dune"], text: "ANSWER_ONCE", wake: true, key: "answer-once")
+        let lockURL = sender.disk.root.appendingPathComponent("room.lock")
+        let contender = Contender()
+        let prior = server.requestObserver
+        let priorFinal = ConversationManager.beforeFinalDeliveryForTesting
+        defer {
+            server.requestObserver = prior
+            ConversationManager.beforeFinalDeliveryForTesting = priorFinal
+            _ = contender.release()
+            manager._testSetPolling(false)
+        }
+        var settledBeforeTeardown = false
+        ConversationManager.beforeFinalDeliveryForTesting = {
+            ConversationManager.beforeFinalDeliveryForTesting = nil
+            settledBeforeTeardown = manager.roomInFlight == nil
+        }
+        server.requestObserver = { _ in contender.acquire(lockURL) }
+        manager._testSetPolling(true)
+        server.script([Self.chatText("[SKIP]")])
+        manager._testDrainAmbient()
+        let idle = await manager._testAwaitIdle()
+        manager._testSetPolling(false)
+        server.requestObserver = prior
+        let contended = contender.release()
+        check("provider answer and turn teardown settle despite shared lock contention",
+              contended && idle && settledBeforeTeardown && requestBodies().count == 1 &&
+              manager.committedMessages.last?.content == "[SKIP]" &&
+              manager.committedMessages.compactMap(\.roomDelivery).flatMap(\.rows).map(\.id) == [sent.id])
+        RoomTool.currentForTesting = try fixture.open(3)
+        let restarted = await restart()
+        restarted._testSetPolling(true)
+        defer { restarted._testSetPolling(false) }
+        restarted._testStartupPasses()
+        restarted._testDrainAmbient()
+        let replayed = restarted._testIsActive
+        _ = await restarted._testAwaitIdle()
+        check("reopening after a contended answer never starts a second request",
+              !replayed && requestBodies().count == 1 && restarted._testMessages.last?.content == "[SKIP]")
+    }
+
+    private func roomParking(_ fixture: AssistantRoomSelftest.Fixture, _ sender: AssistantRoom) async throws {
+        let manager = await roundFresh()
+        let lease = try fixture.lease(3)
+        let receiver = try fixture.open(3, using: lease)
+        RoomTool.currentForTesting = receiver
+        let paths = UpgradeBarrier.Paths(root: fixture.root.appendingPathComponent("upgrade"))
+        var barrier = UpgradeBarrier.Record(id: "room-park", state: .open, targetVersion: "9", targetSequence: 999,
+                                            openedAt: Date(), coordinator: .init(lease: "test", pid: 1, processStartTime: "test"),
+                                            participants: [], committedBinarySHA256: nil, reason: nil)
+        try UpgradeBarrier.writeBarrier(barrier, paths)
+        guard case .acquired(let lock) = UpgradeFiles.take(paths.lock) else { throw AssistantRoom.Failure.busy }
+        defer {
+            lock.release()
+            manager._testSetPolling(false)
+            ConversationManager.beforeFinalDeliveryForTesting = nil
+        }
+        manager._testSetPolling(true)
+        server.script([Self.chatText("[SKIP]"), Self.chatText("[SKIP]")])
+        _ = try sender.send(to: ["Dune"], text: "BEFORE_PARK", wake: true, key: "before-park")
+        var busy = false
+        ConversationManager.beforeFinalDeliveryForTesting = {
+            ConversationManager.beforeFinalDeliveryForTesting = nil
+            await manager.upgradeMonitorTick(lease: lease, paths: paths)
+            busy = UpgradeBarrier.readAck(lease.uuid, paths)?.state == .busy && !manager.admissionPaused
+        }
+        manager._testDrainAmbient()
+        _ = await manager._testAwaitIdle()
+        check("real upgrade monitor refuses to park during the room turn", busy && requestBodies().count == 1)
+
+        // Simulate recovery between the private handoff and turn admission.
+        let next = try sender.send(to: ["Dune"], text: "AFTER_PARK", wake: true, key: "after-park")
+        guard let pending = try receiver.takeDelivery(at: .idle) else { throw AssistantRoom.Failure.damaged }
+        await manager.upgradeMonitorTick(lease: lease, paths: paths)
+        manager._testDrainAmbient()
+        check("real park leaves the private retry unprojected",
+              pending.rows.map(\.id) == [next.id] && manager.upgradeParkedFor == barrier.id && manager.admissionPaused &&
+              UpgradeBarrier.readAck(lease.uuid, paths)?.state == .parked && !manager._testIsActive &&
+              manager._testMessages.compactMap(\.roomDelivery).count == 1)
+        barrier.state = .cancelled
+        try UpgradeBarrier.writeBarrier(barrier, paths)
+        await manager.upgradeMonitorTick(lease: lease, paths: paths)
+        manager._testDrainAmbient()
+        _ = await manager._testAwaitIdle()
+        try check("releasing the barrier resumes the interrupted handoff once",
+                  !manager.admissionPaused && manager.upgradeParkedFor == nil && requestBodies().count == 2 &&
+                  occurrences("AFTER_PARK", in: requestBodies().last ?? "") == 1 &&
+                  receiver.takeDelivery(at: .idle) == nil)
     }
 
     private func roomProtocol(_ sender: AssistantRoom, _ receiver: AssistantRoom, responses: Bool) async throws {

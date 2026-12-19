@@ -36,7 +36,12 @@ extension AssistantRoom {
         guard head.reset.contains(owner) else { return }
         // A peer may have completed the shared half after our process died.
         // Only this generation, in its own root, finishes the private half.
-        try Disk.eraseDirectory(historyRoot)
+        if try Disk.exists(historyRoot, directory: true) {
+            try withInboxLock { try Disk.eraseDirectory(historyRoot) }
+        } else {
+            // Repeat the parent durability barrier after an interrupted erase.
+            try Disk.eraseDirectory(historyRoot)
+        }
         head.reset.remove(owner)
         try disk.store(head)
     }
@@ -94,6 +99,17 @@ extension AssistantRoom {
 
     func saveHistory(_ rows: [Message]) throws {
         try merge(rows, into: index())
+    }
+
+    /// Read the published snapshot under the caller's room lock. Recovery
+    /// and restore preflight must neither create an index nor flush sent mail.
+    func deliveryHistory(sequences: Set<Int64>) throws -> [Message] {
+        guard try Disk.exists(indexFile) else { return [] }
+        let current = try Disk.load(Index.self, indexFile)
+        guard try Disk.exists(folder(current), directory: true) else { throw Failure.damaged }
+        return try Set(sequences.map { $0 / Self.width }).sorted().flatMap {
+            try block($0, in: current).filter { sequences.contains($0.seq) }
+        }
     }
 
     func saveSent() throws {
@@ -218,7 +234,7 @@ extension AssistantRoom {
         try access { head, _, _ in
             guard (backup.messages.last?.seq ?? 0) <= head.last else { throw Failure.invalidRequest }
             try disk.checkRestore(owner, rows: backup.messages)
-            try checkInboxForRestore(backup.messages)
+            try checkInboxForRestore(backup.messages, replacing: true)
             try saveSent()
             try Disk.ensure(historyRoot)
             let replacement = Index(snapshot: UUID())

@@ -89,5 +89,133 @@ extension AssistantRoomSelftest {
                   try b.pending().messages.isEmpty && b.history().count == 3 && b.takeDelivery(at: .idle)?.rows.first?.id == urgent.id)
         try b.wipe()
         try check("recipient wipe clears private recovery", try b.takeDelivery(at: .turn) == nil)
+
+        for wake in [false, true] {
+            try interruptedInbox(Fixture(root.appendingPathComponent("interrupted-\(wake)")), survivorWakes: wake)
+        }
+        try partialInboxAck(Fixture(root.appendingPathComponent("partial")))
+        try legacyInbox(Fixture(root.appendingPathComponent("legacy")))
+        try heldInbox(Fixture(root.appendingPathComponent("held")))
+    }
+
+    private func interruptedInbox(_ f: Fixture, survivorWakes: Bool) throws {
+        let a = try f.open(0), b = try f.open(1), c = try f.open(2)
+        _ = try a.send(to: ["Birch"], text: "ERASE_BEFORE_COMMIT", wake: true, key: "erase")
+        let keep = try c.send(to: ["Birch"], text: "keep", wake: survivorWakes, key: "keep")
+        let journal = b.historyRoot.appendingPathComponent("delivery.json")
+        let prior = PrivateStorage.failRenameForTesting
+        defer { PrivateStorage.failRenameForTesting = prior }
+        var failed = false
+        PrivateStorage.failRenameForTesting = { path in
+            guard path.hasSuffix("/0.json") else { return false }
+            failed = true
+            return true
+        }
+        do { _ = try b.takeDelivery(at: .idle) } catch { if !failed { throw error } }
+        PrivateStorage.failRenameForTesting = prior
+        let prepared = try Data(contentsOf: journal)
+        try check("preparation leaves both originals in mail and no uncommitted body in the journal",
+                  try failed && !String(decoding: prepared, as: UTF8.self).contains("ERASE_BEFORE_COMMIT") &&
+                  b.history().isEmpty && b.pending().messages.count == 2)
+        try a.wipe()
+        f.doc.records[1].displayName = "Bee"
+        f.doc.records[2].displayName = "Pine"
+        try f.publish()
+        let restarted = try f.open(1)
+        let idle = try restarted.takeDelivery(at: .idle)
+        try check("only the surviving sender can wake after a failed handoff", (idle != nil) == survivorWakes)
+        guard let batch = try idle ?? restarted.takeDelivery(at: .turn) else { throw Failure("lost survivor") }
+        try check("recovery preserves send-time names and never imports the wiped body",
+                  try batch.rows.map(\.id) == [keep.id] && batch.rows.first?.from.displayName == "Cedar" &&
+                  batch.rows.first?.to.first?.displayName == "Birch" && restarted.history() == batch.rows &&
+                  restarted.pending().messages.isEmpty)
+    }
+
+    private func partialInboxAck(_ f: Fixture) throws {
+        let a = try f.open(0), b = try f.open(1), c = try f.open(2)
+        let empty = try b.backup()
+        _ = try a.send(to: ["Birch"], text: "first", wake: true, key: "first")
+        _ = try c.send(to: ["Birch"], text: "second", wake: false, key: "second")
+        let rows = try b.pending().messages
+        let prior = PrivateStorage.failPostRenameBarrierForTesting
+        defer { PrivateStorage.failPostRenameBarrierForTesting = prior }
+        var writes = 0
+        PrivateStorage.failPostRenameBarrierForTesting = { path in
+            guard path.hasSuffix("/delivery.json") else { return false }
+            writes += 1
+            return writes == 2
+        }
+        do { _ = try b.takeDelivery(at: .idle) } catch { if writes != 2 { throw error } }
+        PrivateStorage.failPostRenameBarrierForTesting = prior
+        try check("durable participant rows precede the first unlink",
+                  try writes == 2 && b.history() == rows && b.pending().messages == rows)
+        try b.access { _, _, _ in try b.disk.ack(b.owner, rows: Array(rows.prefix(1)), sent: false) }
+        try check("interrupted after one ack", try b.pending().messages == Array(rows.suffix(1)))
+        try b.restore(empty)
+        try c.wipe()
+        let reopened = try f.open(1)
+        guard let batch = try reopened.takeDelivery(at: .idle) else { throw Failure("lost partial ack") }
+        try check("durable retry survives partial ack, memory replacement and sender wipe",
+                  try batch.rows == rows && reopened.history() == rows && reopened.pending().messages.isEmpty)
+
+        let before = PrivateStorage.failRenameForTesting
+        defer { PrivateStorage.failRenameForTesting = before }
+        var refused = false
+        PrivateStorage.failRenameForTesting = { path in
+            guard path.hasSuffix("/delivery.json") else { return false }
+            refused = true
+            return true
+        }
+        try reopened.finishDelivery(batch)
+        PrivateStorage.failRenameForTesting = before
+        try check("private settlement survives a failed journal cleanup and restart",
+                  try refused && f.open(1).takeDelivery(at: .idle) == nil)
+        let next = try a.send(to: ["Birch"], text: "next", wake: true, key: "next")
+        guard let newer = try b.takeDelivery(at: .idle) else { throw Failure("newer wake missing") }
+        try reopened.finishDelivery(batch)
+        try check("stale settlement cannot consume a newer batch",
+                  try newer.rows.map(\.id) == [next.id] && f.open(1).takeDelivery(at: .idle) == newer)
+        try b.wipe()
+        try reopened.finishDelivery(newer)
+        try check("late answer never recreates a wiped private journal", try !Room.Disk.exists(b.historyRoot, directory: true))
+    }
+
+    private func legacyInbox(_ f: Fixture) throws {
+        struct Legacy: Encodable {
+            let version = 1
+            let heldThrough: Int64 = 0
+            let pending: RoomDelivery
+        }
+        let a = try f.open(0), b = try f.open(1), c = try f.open(2)
+        let committed = try a.send(to: ["Birch"], text: "participant", wake: true, key: "saved")
+        _ = try c.send(to: ["Birch"], text: "journal only", wake: true, key: "unfinished")
+        let old = RoomDelivery(recipient: b.owner, rows: try b.pending().messages)
+        try b.deliver(b.pending(limit: 1)) { _ in }
+        try Room.Disk.write(Legacy(pending: old), b.historyRoot.appendingPathComponent("delivery.json"))
+        try a.wipe()
+        try c.wipe()
+        try b.restore(MindRoomMemory.empty(for: b))
+        try check("old journal is reconciled per row before replacing the history snapshot",
+                  try f.open(1).takeDelivery(at: .idle)?.rows.map(\.id) == [committed.id] &&
+                  b.history().map(\.id) == [committed.id])
+    }
+
+    private func heldInbox(_ f: Fixture) throws {
+        let a = try f.open(0), b = try f.open(1)
+        let held = try a.send(to: ["Birch"], text: "held", wake: true, key: "held")
+        guard let batch = try b.takeDelivery(at: .round) else { throw Failure("round missing") }
+        try b.holdRoomWakes(projected: [])
+        try b.finishDelivery(batch)
+        try a.wipe()
+        let restarted = try f.open(1)
+        try check("stopped unprojected delivery cannot wake or join a running round",
+                  try restarted.takeDelivery(at: .idle) == nil && restarted.takeDelivery(at: .round) == nil)
+        let wake = try a.send(to: ["Birch"], text: "fresh", wake: true, key: "fresh")
+        guard let combined = try restarted.takeDelivery(at: .idle) else { throw Failure("fresh wake blocked") }
+        try b.finishDelivery(batch)
+        try check("a later wake carries held work once and a stale completion cannot settle both",
+                  try combined.rows.map(\.id) == [held.id, wake.id] && b.takeDelivery(at: .turn) == combined)
+        try b.holdRoomWakes(projected: [held.id, wake.id])
+        try check("a projected stop settles the durable carrier", try f.open(1).takeDelivery(at: .turn) == nil)
     }
 }

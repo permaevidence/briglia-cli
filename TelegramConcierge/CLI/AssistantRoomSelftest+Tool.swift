@@ -47,6 +47,7 @@ extension AssistantRoomSelftest {
                   PhoneCommandTable.check("/room") == .refused(PhoneCommandTable.unknownCommand) &&
                   PhoneCommandTable.check("/room before 5") == .refused(PhoneCommandTable.unknownCommand))
         try toolValidation(Fixture(root.appendingPathComponent("validation")))
+        try cancelLockedSend(Fixture(root.appendingPathComponent("locked-send"), records: 1))
         try toolSend(Fixture(root.appendingPathComponent("send")))
         try toolRead(Fixture(root.appendingPathComponent("read")))
         try toolHostile(Fixture(root.appendingPathComponent("hostile")))
@@ -87,6 +88,32 @@ extension AssistantRoomSelftest {
         try check("cancel before commit leaves log, inbox and sender history absent",
                   !FileManager.default.fileExists(atPath: room.disk.root.path) &&
                   !FileManager.default.fileExists(atPath: room.historyRoot.path))
+    }
+
+    private func cancelLockedSend(_ f: Fixture) throws {
+        let a = try f.open(0), b = try f.open(1), c = try f.open(2)
+        let old = try a.send(to: ["Birch"], text: "retain", wake: false, key: "old")
+        let lock = a.disk.root.appendingPathComponent("room.lock")
+        let head = try Data(contentsOf: a.disk.headFile)
+        let json = #"{"action":"send","to":["Birch","Cedar"],"text":"cancel at commit","wake":true}"#
+        var checkedUnderLock = false
+        do {
+            _ = try invoke(a, json) {
+                if case .live = ProfileFileLock.probe(lock) {
+                    checkedUnderLock = true
+                    throw CancellationError()
+                }
+            }
+            throw Failure("missed cancellation inside the send lock")
+        } catch is CancellationError {}
+        try check("cancel under lock leaves no redo, eviction, receipt, participant or peer write",
+                  try checkedUnderLock && Data(contentsOf: a.disk.headFile) == head &&
+                  Room.Disk.names(a.disk.keys(a.owner)).count == 1 && a.read().messages.map(\.id) == [old.id] &&
+                  a.history().map(\.id) == [old.id] && b.pending().messages.map(\.id) == [old.id] && c.pending().messages.isEmpty)
+        let retry = try JSONDecoder().decode(RoomTool.Sent.self, from: Data(invoke(a, json).utf8))
+        try check("uncancelled retry commits both destinations at the next sequence",
+                  try retry.sent.seq == old.seq + 1 && b.pending().messages.last?.id == retry.sent.id &&
+                  c.pending().messages.map(\.id) == [retry.sent.id])
     }
 
     private func toolSend(_ f: Fixture) throws {

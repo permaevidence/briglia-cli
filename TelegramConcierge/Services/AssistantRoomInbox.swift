@@ -3,80 +3,165 @@ import Foundation
 extension AssistantRoom {
     enum DeliveryPoint { case idle, turn, round }
 
-    /// The private half of the transfer from shared mail to an active
-    /// projection. One bounded batch, including bodies, until a provider
-    /// answers or a failed turn commits it. Outside the replaceable archive and
-    /// backups, inside the generation's wipe root.
+    private struct Reference: Codable, Equatable {
+        let seq: Int64
+        let id: UUID
+
+        init(_ row: Message) {
+            seq = row.seq
+            id = row.id
+        }
+    }
+
+    /// Preparation names the rows but never copies an undelivered body.
+    /// Only after participant history commits can pending carry a private
+    /// retry across a partial mailbox ack, sender wipe or memory replacement.
     private struct Inbox: Codable {
-        var version = 1
+        var version = 2
         var heldThrough: Int64 = 0
+        var preparing: [Reference]?
         var pending: RoomDelivery?
+        var held: Bool?
     }
 
     private var inboxURL: URL { historyRoot.appendingPathComponent("delivery.json") }
+    private var receiptURL: URL { historyRoot.appendingPathComponent("settled.json") }
+
+    /// Lock order is room, then private. Settlement takes only the latter.
+    /// Keep the inode outside the directory erased by a recipient wipe.
+    func withInboxLock<T>(_ body: () throws -> T) throws -> T {
+        let url = dataRoot.appendingPathComponent("room-delivery.lock")
+        _ = try Disk.exists(url)
+        guard case .acquired(let lock) = ProfileFileLock.take(url, waitSeconds: 10) else { throw Failure.busy }
+        defer { lock.release() }
+        return try body()
+    }
 
     private func inbox() throws -> Inbox {
         guard try Disk.exists(historyRoot, directory: true), try Disk.exists(inboxURL) else { return Inbox() }
-        let state = try Disk.load(Inbox.self, inboxURL)
-        guard state.version == 1, state.heldThrough >= 0 else { throw Failure.damaged }
+        var state = try Disk.load(Inbox.self, inboxURL)
+        guard (1...2).contains(state.version), state.heldThrough >= 0 else { throw Failure.damaged }
+        if let refs = state.preparing {
+            guard state.version == 2, (1...RoomDelivery.limit).contains(refs.count),
+                  Set(refs.map(\.id)).count == refs.count, refs.allSatisfy({ $0.seq > 0 && $0.seq < Int64.max }),
+                  refs.map(\.seq) == Set(refs.map(\.seq)).sorted() else { throw Failure.damaged }
+        }
         if let batch = state.pending {
             guard batch.valid, batch.recipient == owner else { throw Failure.damaged }
+            if state.version == 2, try Disk.exists(receiptURL),
+               try Disk.load([Reference].self, receiptURL) == batch.rows.map(Reference.init) {
+                state.pending = nil
+            }
         }
         return state
     }
 
-    private func writeInbox(_ state: Inbox) throws {
-        try Disk.ensure(historyRoot)
-        try Disk.write(state, inboxURL)
+    /// Caller holds room.lock, plus the private lock for mutations.
+    /// A crash can publish some history blocks before the durable retry
+    /// is written. Recover only those exact rows.
+    /// All others remain subject to ordinary mailbox selection (and wipe).
+    /// The original journal wrote bodies before history, so treat it like
+    /// preparation too. Never infer delivery from an absent mailbox file.
+    private func recoveredInbox(persist: Bool = true) throws -> Inbox {
+        var state = try inbox()
+        let legacy = state.version == 1 ? state.pending : nil
+        guard let refs = state.preparing ?? legacy?.rows.map(Reference.init) else { return state }
+        let stored = try deliveryHistory(sequences: Set(refs.map(\.seq)))
+        var rows = state.version == 2 ? state.pending?.rows ?? [] : []
+        for row in stored {
+            guard refs.contains(Reference(row)), legacy?.rows.contains(row) != false else { throw Failure.damaged }
+            rows.append(row)
+        }
+        state.version = 2
+        state.preparing = nil
+        state.pending = rows.isEmpty ? nil : RoomDelivery(recipient: owner, rows: rows.sorted { $0.seq < $1.seq })
+        guard state.pending?.valid != false else { throw Failure.damaged }
+        if persist { try Disk.write(state, inboxURL) }
+        return state
     }
 
-    /// An interrupted delivery can already be acknowledged in shared mail.
-    /// Its private retry must still merge cleanly after memory replacement.
-    func checkInboxForRestore(_ rows: [Message]) throws {
-        guard let pending = try inbox().pending else { return }
-        for item in pending.rows {
+    /// Resolve preparation against the old snapshot before swapping it.
+    /// A replacement must neither invent a receipt nor erase a durable retry.
+    func checkInboxForRestore(_ rows: [Message], replacing: Bool = false) throws {
+        guard try Disk.exists(historyRoot, directory: true), try Disk.exists(inboxURL) else { return }
+        // Preflight is read-only. Concurrent settlement can only remove
+        // rows from this snapshot. Apply checks again under both locks.
+        let state: Inbox
+        if replacing {
+            state = try withInboxLock { try recoveredInbox() }
+        } else {
+            state = try recoveredInbox(persist: false)
+        }
+        for item in state.pending?.rows ?? [] {
             if let other = rows.first(where: { $0.seq == item.seq || $0.id == item.id }), other != item {
                 throw Failure.invalidRequest
             }
         }
     }
 
-    /// The only callback under the store lock is a synchronous private file
-    /// write. Repeating the write renews an interrupted durability barrier.
-    /// Both history merge and unlink are idempotent, including a partial ack.
     func takeDelivery(at point: DeliveryPoint) throws -> RoomDelivery? {
         try access(asAssistant: true, waitSeconds: point == .idle ? 0 : 0.1) { _, _, _ in
-            var state = try inbox()
-            let batch: RoomDelivery
-            if let pending = state.pending {
-                let canWake = pending.rows.contains { $0.wake && $0.seq > state.heldThrough }
-                if point != .turn && !canWake {
-                    // A held batch alone never wakes us. Do not let it block
-                    // a later wake, even if the earlier process died mid-ack.
-                    guard point == .idle else { return nil }
-                    let fresh = try disk.deliveryRows(owner, at: .round, heldThrough: state.heldThrough)
-                    guard !fresh.isEmpty else { return nil }
-                }
-                batch = pending
-            } else {
-                let rows = try disk.deliveryRows(owner, at: point, heldThrough: state.heldThrough)
-                guard !rows.isEmpty else { return nil }
-                batch = RoomDelivery(recipient: owner, rows: rows)
-                guard batch.valid else { throw Failure.damaged }
-                state.pending = batch
+            var firstPage: [Message]?
+            if try !Disk.exists(historyRoot, directory: true) {
+                let page = try disk.deliveryRows(owner, at: point, heldThrough: 0)
+                guard !page.isEmpty else { return nil }
+                try Disk.ensure(historyRoot)
+                firstPage = page
             }
-            try commitDelivery(batch.rows) { _ in try writeInbox(state) }
-            return batch
+            return try withInboxLock {
+                var state = try recoveredInbox()
+                var rows = state.pending?.rows ?? []
+                var fresh: [Message] = []
+                if rows.isEmpty {
+                    fresh = try firstPage ?? disk.deliveryRows(owner, at: point, heldThrough: state.heldThrough)
+                    guard !fresh.isEmpty else { return nil }
+                } else if point != .turn && !rows.contains(where: { $0.wake && $0.seq > state.heldThrough }) {
+                    // A held retry alone cannot start a turn. Include the
+                    // later wake when it fits, preserving the previous retry
+                    // until the new row also has a participant copy.
+                    guard point == .idle,
+                          let wake = try disk.deliveryRows(owner, at: .round, heldThrough: state.heldThrough).first
+                    else { return nil }
+                    if rows.count < RoomDelivery.limit,
+                       rows.reduce(wake.text.utf8.count, { $0 + $1.text.utf8.count }) <= RoomDelivery.byteLimit {
+                        fresh = [wake]
+                    }
+                }
+                rows.append(contentsOf: fresh)
+                let batch = RoomDelivery(recipient: owner, rows: rows.sorted { $0.seq < $1.seq })
+                guard batch.valid else { throw Failure.damaged }
+                state.version = 2
+                if !fresh.isEmpty {
+                    state.preparing = fresh.map(Reference.init)
+                    try Disk.write(state, inboxURL)
+                }
+                // Renew both barriers even on replay before unlinking mail.
+                try saveHistory(batch.rows)
+                state.preparing = nil
+                state.pending = batch
+                state.held = nil
+                try Disk.write(state, inboxURL)
+                try disk.ack(owner, rows: batch.rows, sent: false)
+                return batch
+            }
         }
     }
 
-    /// Stale turn teardown cannot settle a newer delivery.
+    /// No dependency on room.lock, shared recovery or the presence of peers.
+    /// A late answer cannot recreate wiped state or clear another batch.
     func finishDelivery(_ batch: RoomDelivery) throws {
-        try access(asAssistant: true, waitSeconds: 0.2) { _, _, _ in
+        guard hasAssistantLease else { throw Failure.unavailable }
+        guard batch.recipient == owner, try Disk.exists(historyRoot, directory: true) else { return }
+        try withInboxLock {
             var state = try inbox()
-            guard state.pending == batch else { return }
+            guard state.version == 2, state.preparing == nil, state.held != true, state.pending == batch else { return }
             state.pending = nil
-            try writeInbox(state)
+            do { try Disk.write(state, inboxURL) }
+            catch {
+                // A failed journal replacement need not repeat paid work.
+                // This bounded fallback is inert for every other batch.
+                try Disk.write(batch.rows.map(Reference.init), receiptURL)
+            }
         }
     }
 
@@ -84,14 +169,25 @@ extension AssistantRoom {
     /// Rows stay available for the next natural turn. Later requests may wake.
     func holdRoomWakes(projected: Set<UUID>) throws {
         try access(asAssistant: true, waitSeconds: 0.2) { head, _, _ in
-            var state = try inbox()
-            state.heldThrough = head.last
-            // A stopped carrier already durable in chat needs no more work.
-            // Leave a journal-only or uncommitted round for the next turn.
-            if let pending = state.pending, pending.rows.allSatisfy({ projected.contains($0.id) }) {
-                state.pending = nil
+            try Disk.ensure(historyRoot)
+            try withInboxLock {
+                var state = try recoveredInbox()
+                state.heldThrough = head.last
+                // A stopped carrier already durable in chat needs no more work.
+                // Leave an uncommitted round for the next turn.
+                if let pending = state.pending {
+                    if pending.rows.allSatisfy({ projected.contains($0.id) }) {
+                        try disk.ack(owner, rows: pending.rows, sent: false)
+                        state.pending = nil
+                        state.held = nil
+                    } else {
+                        // A late completion of the stopped run must not
+                        // settle this batch before it is taken again.
+                        state.held = true
+                    }
+                }
+                try Disk.write(state, inboxURL)
             }
-            try writeInbox(state)
         }
     }
 }

@@ -122,11 +122,11 @@ struct AssistantRoom {
     private let presence: (Member) -> Presence
 
     /// The normal tool/polling entry point. No files are created on lookup.
-    static func current() throws -> Self? {
+    static func current(requirePeers: Bool = true) throws -> Self? {
         guard let lease = MemberEntry.current, lease.held, lease.sidecar.role == "assistant",
               lease.sidecar.profile == AssistantProfile.selectedName,
               let doc = try AssistantRegistry.read(.live),
-              doc.records.filter({ $0.state == "active" }).count > 1,
+              !requirePeers || doc.records.filter({ $0.state == "active" }).count > 1,
               let mine = doc.record(lease.sidecar.profile), mine.state == "active",
               AssistantProfile.isDefault || mine.generation == MemberEntry.generation else { return nil }
         return try Self(record: mine, registry: .live, dataRoot: StoragePaths.dataRoot, lease: lease)
@@ -173,15 +173,18 @@ struct AssistantRoom {
         return .idle
     }
 
+    var hasAssistantLease: Bool {
+        guard let lease, lease.held, lease.sidecar.role == "assistant",
+              lease.sidecar.profile == owner.profile else { return false }
+        return owner.profile == AssistantProfile.defaultName || lease.directory.lastPathComponent == owner.generation
+    }
+
     func access<T>(asAssistant: Bool = false, waitSeconds: Double = 10,
                    _ body: (inout Head, [Member], Member) throws -> T) throws -> T {
         try disk.locked(waitSeconds: waitSeconds) { head, members in
             guard let me = members.first(where: { $0.id == owner }) else { throw Failure.unavailable }
             if asAssistant {
-                guard members.count > 1, let lease, lease.held, lease.sidecar.role == "assistant",
-                      lease.sidecar.profile == me.id.profile,
-                      me.id.profile == AssistantProfile.defaultName ||
-                      lease.directory.lastPathComponent == me.id.generation else { throw Failure.unavailable }
+                guard members.count > 1, hasAssistantLease else { throw Failure.unavailable }
             }
             try finishLocalWipe(&head)
             return try body(&head, members, me)
@@ -190,7 +193,8 @@ struct AssistantRoom {
 
     /// Persist the key with the tool invocation before calling. Retry the
     /// identical request on any ambiguous error, even after a process restart.
-    func send(to names: [String], text: String, wake: Bool, key: String) throws -> Receipt {
+    func send(to names: [String], text: String, wake: Bool, key: String,
+              checkCancellation: () throws -> Void = { try Task.checkCancellation() }) throws -> Receipt {
         guard !names.isEmpty, names.count < AssistantProfile.maxProfiles,
               names.allSatisfy({ $0.utf8.count <= 1024 }),
               !key.isEmpty, key.utf8.count <= 256, text.utf8.count <= Self.maxTextBytes,
@@ -226,7 +230,7 @@ struct AssistantRoom {
             let receipt = Receipt(seq: head.last + 1, id: UUID(), at: now,
                                   from: me, deliveries: deliveries, wake: wake)
             let retry = Retry(token: token, digest: digest, receipt: receipt)
-            try disk.append(retry, text: text, members: members, head: &head)
+            try disk.append(retry, text: text, members: members, head: &head, checkCancellation: checkCancellation)
             try saveSent()
             return receipt
         }
