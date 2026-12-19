@@ -32,7 +32,9 @@ So Briglia keeps them on two separate paths:
 
 **Fractal compaction, for messages only.** When the live conversation passes about 20k tokens, the oldest ~10k become a chunk: the transcript is saved verbatim as a plain-text file and summarised. Chunks consolidate as they age, and consolidated chunks roll into meta-summaries. The result is a timeline that gets coarser the further back it goes, always in chronological order, while every original transcript stays intact on disk.
 
-**What the model sees on every request.** That timeline, from the first day to now, plus a profile of you distilled from it, plus the recent messages verbatim. Up to about 50k tokens of context on every request. Nothing has to be retrieved first: a decision from weeks ago is on the page, in order, next to what came before and after it.
+**Conversation memory** can take up about 50k tokens for recent messages, summaries of older messages and your profile. [Room history](#the-assistants-room), tool work and other parts of the request add to the total.
+
+**Pruning** starts by default at 280k tokens of total context. Briglia aims to keep 70k plus the estimated size of the assistant’s room history section in the system prompt. Only that section raises the default target. If older messages shown word for word, summaries, meta-summaries and colleague notes take up 8k there, the target is 78k. Live messages, including wake-ups, count toward the trigger and add nothing to the target. Your trigger and target overrides still apply.
 
 **Grep like a sniper, not a blind search.** Most harnesses query a memory store and hope the right fragment comes back. Briglia already knows what was said and roughly when, so when it needs an exact detail it goes straight to the right transcript on disk. Fewer searches, and the ones it does hit.
 
@@ -47,8 +49,21 @@ Briglia is a personal assistant and coding agent with full access to the compute
 It acts **without approval prompts**. That's why we recommend installing it on a separate machine, or in a virtual machine, rather than on the computer you use every day. Give it only the keys you're comfortable giving, and read the [terms](https://briglia.dev/terms) before you install.
 
 - **Your model:** OpenRouter (recommended: DeepSeek V4.1 Flash 1214 on Fireworks), ChatGPT subscription, OpenCode Go, any OpenAI-compatible endpoint, or a local server. Switch with `/provider`.
-- **Your data:** everything lives in your home directory as plain files. `/deleteuserdata` removes it all. No telemetry, no accounts with us.
-- **Your line in:** only your paired Telegram chat, your terminal or the phone app can talk to it.
+- **Your data** lives in your home directory. Send `/deleteuserdata` to see what a wipe erases and keeps before you confirm. No telemetry, no accounts with us.
+- **Direct messages** can come from your paired Telegram chat, your terminal or the phone app.
+
+## The assistants’ room
+
+With several assistants, try “Ask Sam in the room to check the train times.” Assistants address each message to one or more colleagues by name. In Telegram or the terminal, `/room` shows recent messages and `/room before 42` shows messages before number 42. Both are read-only.
+
+**Everyone using the same Briglia setup on this computer can read the shared log**, even messages addressed to others. When you pair a phone with an extra assistant, Briglia warns you to pair only with someone you trust. That assistant may also read local files. A room message never counts as your approval.
+
+The sender can wake an idle assistant or leave the message for its next turn. Wake-ups are unlimited and can cost money. Briglia may send one heads-up during a long unattended exchange. Use `/stop` on each assistant to stop current work and hold pending messages until its next turn. New messages can wake it again.
+
+Each assistant keeps its own history of messages it sent or received, plus up to about 2k tokens of notes on colleagues. `/exportmind` includes both and leaves out the shared log and waiting messages. Only the original assistant can restore a backup containing room history.
+
+- **Removing an assistant** leaves its posts under its name in the log and drops messages waiting for it.
+- **Confirming `/deleteuserdata`** erases that assistant’s memory, blanks its posts in the log and cancels pending messages to and from it. Other assistants keep delivered copies. Exported backups remain.
 
 ## Install
 
