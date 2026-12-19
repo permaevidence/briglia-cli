@@ -13,15 +13,17 @@ extension OpenRouterService {
         // assistant message the day header is a separate system item.
         var chronology = ChronologyCursor()
         let roomOwner = conversation.roomOwner
+        let projection = RoomRequestProjection(owner: roomOwner)
+        let messages = conversation.messages.compactMap(projection.message)
         // Reserve ongoing work first. Bound historical native cache entries as
         // complete rounds; their canonical text/calls/results still replay.
         // Ciphertext size is never converted into a token estimate.
-        let current = conversation.toolResultMessages ?? []
+        let current = (conversation.toolResultMessages ?? []).compactMap(projection.round)
         let currentBytes = current.reduce(0) { $0 + ($1.assistantMessage.responsesReplay?.byteCount ?? 0) }
         guard currentBytes <= ResponsesLimits.replayBytes else { throw ResponsesFailure.overflow }
         var remaining = ResponsesLimits.replayBytes - currentBytes
         var historical: [(String, Int)] = []
-        for message in conversation.messages where message.role == .assistant {
+        for message in messages where message.role == .assistant {
             for (index, round) in message.toolInteractions.enumerated() {
                 if let envelope = round.assistantMessage.responsesReplay {
                     historical.append(("\(message.id):\(index)", envelope.byteCount))
@@ -151,8 +153,7 @@ extension OpenRouterService {
             }
         }
 
-        for message in conversation.messages {
-            if let batch = message.roomDelivery, batch.recipient != roomOwner { continue }
+        for message in messages {
             if message.role == .assistant {
                 if let summary = message.activeTurnCompaction {
                     input.append(ResponsesAdapter.message(role: "assistant", text: summary.promptText))
@@ -218,7 +219,7 @@ extension OpenRouterService {
                 input.append(ResponsesAdapter.message(role: "system", text: MarkerNeutralizer.escape(metadata)))
             }
         }
-        for (index, interaction) in (conversation.toolResultMessages ?? []).enumerated() {
+        for (index, interaction) in current.enumerated() {
             try await appendRound(interaction, identity: "current:\(index)", owner: nil)
         }
         guard replayBytes <= ResponsesLimits.replayBytes else { throw ResponsesFailure.overflow }

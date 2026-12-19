@@ -1,5 +1,83 @@
 import Foundation
 
+/// A read-only view for one request. The transfer journal, recovery and
+/// settlement always see the original messages and complete call graphs.
+struct RoomRequestProjection {
+    let owner: AssistantRoom.ID?
+    // An estimate can have a frozen, enabled room but no participant
+    // handle. It can count outgoing calls, never admit an incoming batch.
+    private let includeCalls: Bool
+
+    init(owner: AssistantRoom.ID?, includeCalls: Bool = false) {
+        self.owner = owner
+        self.includeCalls = owner != nil || includeCalls
+    }
+
+    static var current: Self { Self(owner: RoomTool.current?.owner) }
+
+    // Standalone budget and recovery callers have no prepared request.
+    // Avoid registry reads altogether for ordinary conversation data.
+    static func currentRound(_ round: ToolInteraction) -> ToolInteraction? {
+        guard RoomConversation.hasPeerRound(round) else { return round }
+        return current.round(round)
+    }
+
+    static func currentMessage(_ message: Message) -> Message? {
+        guard RoomConversation.hasRoom(message) else { return message }
+        return current.message(message)
+    }
+
+    static func visible(_ message: Message) -> Bool {
+        guard RoomConversation.carrier(message) else { return true }
+        return message.roomDelivery != nil && current.admits(message)
+    }
+
+    func admits(_ message: Message) -> Bool {
+        if let batch = message.roomDelivery { return batch.recipient == owner }
+        return !RoomConversation.carrier(message)
+    }
+
+    private func removesCalls(_ round: ToolInteraction) -> Bool {
+        !includeCalls && round.assistantMessage.toolCalls.contains { $0.function.name == "room" }
+    }
+
+    private func changes(_ round: ToolInteraction) -> Bool {
+        if removesCalls(round) { return true }
+        return round.results.contains { result in
+            guard let batch = result.roomDelivery else { return false }
+            return batch.recipient != owner
+        }
+    }
+
+    func round(_ original: ToolInteraction) -> ToolInteraction? {
+        guard changes(original) else { return original }
+        if removesCalls(original) {
+            return RoomConversation.redactedRound(original, deliveryOnly: true)
+        }
+        // Only the result changed. Preserve the assistant's native replay,
+        // model provenance, issue time and media. Old deltas include the batch.
+        var copy = original
+        for i in copy.results.indices where copy.results[i].roomDelivery?.recipient != owner {
+            copy.results[i].roomDelivery = nil
+        }
+        copy.measuredTokenCost = nil
+        copy.measuredReplayTokenCost = nil
+        return copy
+    }
+
+    func message(_ original: Message) -> Message? {
+        guard admits(original) else { return nil }
+        guard original.toolInteractions.contains(where: changes) else { return original }
+        var copy = original
+        copy.toolInteractions = original.toolInteractions.compactMap(round)
+        // Removing the final call must not uncover the original compact log.
+        copy.compactToolLog = nil
+        copy.measuredToolTokens = nil
+        copy.measuredTokens = nil
+        return copy
+    }
+}
+
 /// Ordinary conversation maintenance has a different source from private
 /// peer history. Preserve direct-user annotations and unrelated tool output.
 enum RoomConversation {
@@ -44,32 +122,39 @@ enum RoomConversation {
     static func ordinary(_ rounds: [ToolInteraction]) -> [ToolInteraction] {
         rounds.compactMap { round in
             guard hasPeerRound(round) else { return round }
-            let assistant = round.assistantMessage
-            let roomIDs = Set(assistant.toolCalls.filter { $0.function.name == "room" }.map(\.id))
-            var results: [ToolResultMessage] = []
-            for var result in round.results {
-                result.roomDelivery = nil
-                if roomIDs.contains(result.toolCallId) {
-                    guard !result.harnessAnnotations.isEmpty || !result.deliveredCompletions.isEmpty else { continue }
-                    let foreground = RoundDelivery.foregroundContent(of: result)
-                    result.content = "[Colleague data omitted]" + String(result.content.dropFirst(foreground.count))
-                }
-                results.append(result)
-            }
-            let kept = Set(results.map(\.toolCallId))
-            let calls = assistant.toolCalls.compactMap { call -> ToolCall? in
-                guard roomIDs.contains(call.id) else { return call }
-                guard kept.contains(call.id) else { return nil }
-                return ToolCall(id: call.id, type: call.type, function: .init(name: "room", arguments: "{}"))
-            }
-            guard !calls.isEmpty else { return nil }
-            var clean = AssistantToolCallMessage(content: roomIDs.isEmpty ? assistant.content : nil,
-                                                 toolCalls: calls, reasoning: roomIDs.isEmpty ? assistant.reasoning : nil,
-                                                 reasoningDetails: roomIDs.isEmpty ? assistant.reasoningDetails : nil,
-                                                 producedByModel: assistant.producedByModel)
-            clean.issuedAt = assistant.issuedAt
-            return ToolInteraction(assistantMessage: clean, results: results)
+            return redactedRound(round, deliveryOnly: false)
         }
+    }
+
+    fileprivate static func redactedRound(_ round: ToolInteraction, deliveryOnly: Bool) -> ToolInteraction? {
+        let assistant = round.assistantMessage
+        let roomIDs = Set(assistant.toolCalls.filter { $0.function.name == "room" }.map(\.id))
+        var results: [ToolResultMessage] = []
+        for var result in round.results {
+            result.roomDelivery = nil
+            if roomIDs.contains(result.toolCallId) {
+                guard !result.harnessAnnotations.isEmpty || !result.deliveredCompletions.isEmpty else { continue }
+                let foreground = RoundDelivery.foregroundContent(of: result)
+                result.content = (deliveryOnly ? "" : "[Colleague data omitted]") + String(result.content.dropFirst(foreground.count))
+            }
+            results.append(result)
+        }
+        let kept = Set(results.map(\.toolCallId))
+        let calls = assistant.toolCalls.compactMap { call -> ToolCall? in
+            guard roomIDs.contains(call.id) else { return call }
+            guard kept.contains(call.id) else { return nil }
+            // A wire-only pair keeps the typed delivery at its original
+            // position, including when there was no other call to carry it.
+            let name = deliveryOnly ? "harness_delivery" : "room"
+            return ToolCall(id: call.id, type: call.type, function: .init(name: name, arguments: "{}"))
+        }
+        guard !calls.isEmpty else { return nil }
+        var clean = AssistantToolCallMessage(content: roomIDs.isEmpty ? assistant.content : nil,
+                                             toolCalls: calls, reasoning: roomIDs.isEmpty ? assistant.reasoning : nil,
+                                             reasoningDetails: roomIDs.isEmpty ? assistant.reasoningDetails : nil,
+                                             producedByModel: assistant.producedByModel)
+        clean.issuedAt = assistant.issuedAt
+        return ToolInteraction(assistantMessage: clean, results: results)
     }
 
     /// One short, attributed observation for the user-led task. Never copy

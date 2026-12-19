@@ -135,7 +135,7 @@ extension ConversationManager {
         let providerIsLMStudio = currentProviderIsLMStudio()
         var totalTokens: Int
         let decisionView = PruneSummaryRetention.compose(history, limit: KeepSummariesSetting.current())
-        if let real = promptMeasurement(for: decisionView.includingRoom(publishedRoom(inputs.persona?.room))) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(publishedRoom(inputs.persona?.room), rounds: rounds)) {
             totalTokens = real + (rounds.last.map { currentTurnInteractionTokens($0, isLMStudio: providerIsLMStudio) } ?? 0)
         } else {
             totalTokens = mandatoryEstimate.tokens

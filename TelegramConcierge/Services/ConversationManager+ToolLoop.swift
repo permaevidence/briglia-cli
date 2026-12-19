@@ -269,11 +269,12 @@ extension ConversationManager {
             editing: editingRun.config
         )
         let initialToolsForRound = initialNativeTools + initialMainMcpTools
-        // Freeze room eligibility with the native inventory. Only an
-        // actual prune or compaction can republish within this turn.
+        // Freeze the section with the initial inventory. A later solo
+        // round must also omit a previously captured section.
         try roomHistory?.flushCommit()
         let initialRoom = await captureRoomPrompt(nativeTools: initialNativeTools)
-        var room: RoomPrompt? { publishedRoom(initialRoom) }
+        var roomEnabled = initialRoom != nil
+        var room: RoomPrompt? { roomEnabled ? publishedRoom(initialRoom) : nil }
         var turnPersona: PromptPersona { persona.withRoom(room) }
         let prePruneSystemPromptDate = currentSystemPromptTimestamp()
 
@@ -491,6 +492,7 @@ extension ConversationManager {
             )
             let toolsForRound = nativeTools + mainMcpTools
             let roomOwner = RoomDelivery.owner(for: nativeTools)
+            roomEnabled = nativeTools.contains { $0.function.name == "board" }
             lastRoomOwner = roomOwner
             lastToolsForRound = toolsForRound
             lastDeferredSummaries = deferredSummaries
@@ -557,7 +559,7 @@ extension ConversationManager {
                     images: imagesDirectory, documents: documentsDirectory, tools: toolsForRound,
                     calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
                     totalChunks: totalChunkCount, date: systemPromptDate, deferred: deferredSummaries,
-                    persona: turnPersona, editing: editingRun.config)
+                    persona: turnPersona, editing: editingRun.config, roomProjection: .init(owner: roomOwner))
             }
             var estimate = try await requestEstimate()
             // The final fixed-text guard counts bytes and message framing
@@ -578,7 +580,9 @@ extension ConversationManager {
             }
             previousPromptScope = scope
             expectedPromptEstimate = estimate.tokens
-            let measured = room?.section == nil ? lastPromptTokens : promptMeasurement(for: projectedView.includingRoom(room))
+            let measuredView = projectedView.includingRoom(room, rounds: toolInteractions)
+            let measured = room == nil && measuredView.renderKey == projectedView.renderKey
+                ? lastPromptTokens : promptMeasurement(for: measuredView)
             if measured == nil, toolInteractions.isEmpty,
                estimate.fixedTextTokens > configuredMaxContextTokens() {
                 throw PruneArchiveStore.Failure("The configured context budget cannot fit the remaining instructions and message text (estimated \(estimate.fixedTextTokens) tokens). Reduce fixed context or increase the configured budget; no tools ran.")
@@ -599,7 +603,7 @@ extension ConversationManager {
                     var requestRounds = toolInteractions
                     let recovered = try await ImageRejectionRecovery.run(
                         send: { log in
-                            sentRenderKey = requestComposition.includingRoom(room).renderKey; sentStubIDs = requestComposition.stubIDs
+                            sentRenderKey = requestComposition.includingRoom(room, rounds: requestRounds).renderKey; sentStubIDs = requestComposition.stubIDs
                             return try await openRouterService.generateResponse(
                                 messages: requestHistory,
                                 imagesDirectory: imagesDirectory,
@@ -703,7 +707,7 @@ extension ConversationManager {
                 var requestRounds = toolInteractions
                 let recovered = try await ImageRejectionRecovery.run(
                     send: { log in
-                        sentRenderKey = requestComposition.includingRoom(room).renderKey; sentStubIDs = requestComposition.stubIDs
+                        sentRenderKey = requestComposition.includingRoom(room, rounds: requestRounds).renderKey; sentStubIDs = requestComposition.stubIDs
                         return try await openRouterService.generateResponse(
                             messages: requestHistory,
                             imagesDirectory: imagesDirectory,
@@ -1123,6 +1127,9 @@ extension ConversationManager {
                     let projects = Array(Set(known + (extractAccessedProjects(from: toolInteractions) ?? []))).sorted()
                     activeTurnCheckpoints[runID]?.accessedProjects = projects
                 }
+                // A peer can leave during tool execution. Invalidate the
+                // previous live measurement before the mid-loop decision.
+                if let roomOwner, RoomTool.current?.owner != roomOwner { roomEnabled = false }
                 // Mid-loop: prune stored tool interactions from older turns if context is growing too large
                 // BGPRUNE{ A-M/open
                 if backgroundPruneEngaged {
@@ -1282,6 +1289,11 @@ extension ConversationManager {
         }
         // }BGPRUNE
         for attempt in 0...4 {
+            if let owner = lastRoomOwner, RoomTool.current?.owner != owner {
+                lastRoomOwner = nil
+                roomEnabled = false
+                lastToolsForRound.removeAll { $0.function.name == "room" }
+            }
             let tail = attempt == 0
                 ? forceFinishTail
                 : """
@@ -1350,7 +1362,7 @@ extension ConversationManager {
                         send: { log in
                             // The attempt's projection, read at send time (same value as today's).
                             let bgPruneFinalHistory = finalHistory
-                            sentRenderKey = finalComposition.includingRoom(room).renderKey; sentStubIDs = finalComposition.stubIDs
+                            sentRenderKey = finalComposition.includingRoom(room, rounds: finalForceInteractions).renderKey; sentStubIDs = finalComposition.stubIDs
                             return try await openRouterService.generateResponse(
                                 messages: bgPruneFinalHistory,
                                 imagesDirectory: imagesDirectory,
@@ -1451,7 +1463,7 @@ extension ConversationManager {
                 // Same image-rejection recovery as the tool loop (plan v2 §2.4).
                 let recovered = try await ImageRejectionRecovery.run(
                     send: { log in
-                        sentRenderKey = finalComposition.includingRoom(room).renderKey; sentStubIDs = finalComposition.stubIDs
+                        sentRenderKey = finalComposition.includingRoom(room, rounds: finalForceInteractions).renderKey; sentStubIDs = finalComposition.stubIDs
                         return try await openRouterService.generateResponse(
                             messages: finalHistory,
                             imagesDirectory: imagesDirectory,

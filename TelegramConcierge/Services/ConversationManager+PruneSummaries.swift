@@ -849,7 +849,7 @@ extension ConversationManager {
         let summaryLimit = KeepSummariesSetting.current()
         let decisionView = PruneSummaryRetention.compose(messagesForLLM, limit: summaryLimit)
         var totalTokens: Int
-        if let real = promptMeasurement(for: decisionView.includingRoom(persona?.room)) {
+        if let real = promptMeasurement(for: decisionView.includingRoom(persona?.room, rounds: currentTurnInteractions)) {
             let unsentInteractionTokens = currentTurnInteractions.last.map { currentTurnInteractionTokens($0, isLMStudio: providerIsLMStudio) } ?? 0
             totalTokens = real + unsentInteractionTokens
         } else {
@@ -901,7 +901,7 @@ extension ConversationManager {
             isMidLoop: true
         )
 
-        let oldMetadataTokens = decisionView.messages.reduce(0) { $0 + prunedContextSummaryTokens(for: $1) + $1.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 } }
+        let oldMetadataTokens = replayMetadataTokens(decisionView.messages)
         messagesForLLM = try await commitPrune(plan: plan, compressedIndices: compressedIndices, safeBoundary: safeBoundary,
                 source: plannedSource, currentRounds: currentTurnInteractions, trigger: "mid-turn") { snapshotForSummary in
                 await generatePrunedContextSummary(
@@ -923,7 +923,7 @@ extension ConversationManager {
         totalTokens -= plan.savedTokens
         totalTokens -= roomWakeSavings(compressedIndices, in: plannedSource)
         totalTokens += roomSectionDelta(from: persona?.room)
-        totalTokens += PruneSummaryRetention.compose(messagesForLLM, limit: summaryLimit).messages.reduce(0) { $0 + prunedContextSummaryTokens(for: $1) + $1.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 } } - oldMetadataTokens
+        totalTokens += replayMetadataTokens(PruneSummaryRetention.compose(messagesForLLM, limit: summaryLimit).messages) - oldMetadataTokens
         let anyPruned = !plan.actions.isEmpty || !compressedIndices.isEmpty
         // If we pruned but context is STILL over budget, report exhausted so the
         // caller can force a response rather than looping indefinitely.

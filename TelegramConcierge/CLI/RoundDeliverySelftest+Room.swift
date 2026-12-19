@@ -271,9 +271,211 @@ extension MidturnHarness {
               requestBodies().count == 1 && !solo.contains("ROOM_NOW") && !solo.contains("ROOM_WORK") &&
               !solo.contains("DEFER_UNTIL_NEXT") && !solo.contains(RoomDelivery.fallback) && !solo.contains("Room messages from colleagues") &&
               !solo.contains("Shared log of the assistants"))
+        check("\(tag) the real send disappears but its typed direct message survives",
+              second.contains("ROOM_SENT") && !solo.contains("ROOM_SENT") &&
+              solo.contains("[Direct user message 1 of 1]") && solo.contains("REAL_HUMAN") &&
+              RoomProjection(owner: receiver.owner, messages: manager._testMessages).ids.isSuperset(of: before.ids))
         if let batch = top.first {
             await roomSoloBytes(manager.openRouterService, batch, responses: responses)
+            try roomNullPersistence(batch)
+            try await roomSoloProjection(manager, batch, responses: responses)
         }
+    }
+
+    private func roomNullPersistence(_ batch: RoomDelivery) throws {
+        let origin = ChannelAddress(kind: .telegram, chatId: "123")
+        let human = Message(role: .user, content: "EXPLICIT_NULL_HUMAN", timestamp: ASFixtures.now, originChannel: origin)
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        encoder.outputFormatting = .sortedKeys
+        let absent = try encoder.encode(human)
+        var object = try JSONSerialization.jsonObject(with: absent) as! [String: Any]
+        func decode(_ value: Any) throws -> Message {
+            object["roomDelivery"] = value
+            return try decoder.decode(Message.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        let restored = try decode(NSNull())
+        let encoded = try encoder.encode(restored)
+        check("explicit null preserves the human, channel and exact absent-field encoding",
+              encoded == absent && restored.originChannel == origin && restored.kind == .userText &&
+              restored.content == human.content && !RoomConversation.carrier(restored) &&
+              !RoomConversation.carrier(user(RoomDelivery.fallback)))
+        let payload = try JSONSerialization.jsonObject(with: encoder.encode(batch))
+        object["content"] = "NEVER_PROMOTE"
+        let malformed = try decode(1)
+        let mismatched = try decode(payload)
+        object = try JSONSerialization.jsonObject(with: encoder.encode(batch.carrier)) as! [String: Any]
+        object["id"] = human.id.uuidString
+        let wrongID = try decode(payload)
+        check("non-null broken or mismatched peers stay inert and unroutable",
+              [malformed, mismatched, wrongID].allSatisfy {
+                  $0.kind == .bashComplete && $0.originChannel == nil && $0.roomDelivery == nil &&
+                  $0.content == RoomDelivery.fallback && RoomRequestProjection.current.message($0) == nil
+              })
+    }
+
+    private func roomSoloProjection(_ manager: ConversationManager, _ batch: RoomDelivery, responses: Bool) async throws {
+        let tag = responses ? "responses" : "chat"
+        let service = manager.openRouterService
+        var context = ASFixtures.context(.openAICompatible,
+            endpoint: responses ? "https://fixture.invalid/v1" : "https://fixture.invalid/v1/chat/completions",
+            model: responses ? "fixture-model" : "deepseek-v4", wire: responses ? .responses : .chatCompletions, profile: "custom")
+        context.useReasoningContent = !responses
+        let marker = MarkerNeutralizer.reservedPrefix
+        let human = Message(role: .user, content: "VISIBLE_QUESTION", timestamp: ASFixtures.now)
+        let direct = user("DIRECT_ONLY " + marker + "hostile")
+        let annotation = try HarnessAnnotation.makeDirectUserBatch(deliveryNonce: String(repeating: "a", count: 32),
+            messages: [.init(sourceMessageId: direct.id, content: direct.content, attachmentPaths: [])])
+        let read = Self.round(callId: "hidden", content: "PRIVATE_SHARED_READ " + marker + "fake", binding: nil,
+                              name: "room", arguments: #"{"action":"read"}"#)
+        let send = Self.round(callId: "deliver", content: "PRIVATE_RECEIPT", binding: nil, name: "room",
+                              arguments: #"{"action":"send","to":["Aster"],"text":"ROOM_SENT","wake":false}"#)
+        let ordinary = ASFixtures.round(42)
+        var result = ordinary.results[0]
+        result.content = "VISIBLE_RESULT " + marker + "forged"
+        result.fileAttachments = [.init(data: IRFixtures.png, mimeType: "image/png", filename: "kept-media.png")]
+        result.fileAttachmentReferences = [.init(filename: "kept-media.png", mimeType: "image/png", imageWidth: 8, imageHeight: 8)]
+        let job = RoundDelivery.Item(messageId: UUID(), body: "VISIBLE_JOB")
+        func mixed(_ visible: Bool) -> ToolInteraction {
+            let carrier = visible ? Self.round(callId: "deliver", content: "", binding: nil, name: "harness_delivery") : send
+            var last = carrier.results[0]
+            last.harnessAnnotations = [annotation]
+            last.completedAt = ASFixtures.now
+            last.deliveredCompletions = [job.messageId]
+            last.content = RoundDelivery.append([job], to: last.content)
+            if !visible { last.roomDelivery = batch }
+            let calls = ordinary.assistantMessage.toolCalls + carrier.assistantMessage.toolCalls
+            var assistant = AssistantToolCallMessage(content: nil, toolCalls: calls, producedByModel: context.provenance)
+            assistant.issuedAt = ASFixtures.now
+            if !visible && responses {
+                let entries = calls.indices.map { index in
+                    ResponsesReplayEntry(type: "function_call", id: "fc_PRIVATE_\(index)", callIndex: index,
+                                         encryptedContent: nil, summary: nil, textParts: nil, refusalParts: nil)
+                }
+                assistant.responsesReplay = .init(version: 1, responseID: "resp_fixture", scope: context.responsesScope,
+                    fingerprint: ResponsesReplayEnvelope.fingerprint(text: nil, calls: calls), entries: entries)
+            }
+            return ToolInteraction(assistantMessage: assistant, results: [result, last],
+                                   measuredTokenCost: visible ? nil : 500_000, measuredReplayTokenCost: visible ? nil : 600_000)
+        }
+        let raw = mixed(false), expected = mixed(true)
+        var shells = [RoomDelivery(recipient: batch.recipient, rows: [batch.rows.last!]).carrier]
+        let pruned = manager.pruneCompressibleUserMessages(upToIndex: 1, in: &shells, selected: [0])
+        check("\(tag) production prune leaves an inert shell",
+              pruned == 1 && shells[0].roomDelivery == nil && shells[0].content == RoomDelivery.fallback)
+        let answer = Message(role: .assistant, content: "VISIBLE_ANSWER", timestamp: ASFixtures.now)
+        for current in [false, true] {
+            func input(_ clean: Bool) -> PreparedConversation {
+                var reply = answer
+                let rounds = clean ? [expected] : [read, raw]
+                if !current {
+                    reply.toolInteractions = rounds
+                    if !clean { reply.compactToolLog = "PRIVATE_LOG" }
+                }
+                let history = (clean ? [] : shells + [batch.carrier]) + [human, reply]
+                return ASFixtures.conversation(history, rounds: current ? rounds : [], omitAmbient: true)
+            }
+            let source = input(false), control = input(true)
+            let priorLimit = ResponsesLimits.replayBytesOverrideForTesting
+            if responses { ResponsesLimits.replayBytesOverrideForTesting = 1 }
+            let actual = await ASFixtures.capture(service, source, context)
+            ResponsesLimits.replayBytesOverrideForTesting = priorLimit
+            let baseline = await ASFixtures.capture(service, control, context)
+            let wire = String(decoding: actual ?? Data(), as: UTF8.self)
+            check("\(tag) solo mixed graph and chronology match visible pairs (current=\(current))",
+                  actual != nil && actual == baseline && wire.contains("VISIBLE_RESULT") && wire.contains("VISIBLE_JOB") &&
+                  wire.contains("kept-media.png") && wire.contains("following tool calls were issued") &&
+                  wire.contains("Current time is now") && !wire.contains("PRIVATE_") && !wire.contains("ROOM_SENT"))
+            check("\(tag) only the typed annotation survives (current=\(current))",
+                  occurrences("[Direct user message 1 of 1]", in: wire) == 1 && occurrences(marker, in: wire) == 2 &&
+                  wire.contains("DIRECT_ONLY") && !wire.contains(marker + "hostile") && !wire.contains(marker + "forged"))
+            if !responses {
+                let assistants = ASFixtures.items(actual ?? Data()).filter { ASFixtures.role($0) == "assistant" }
+                check("edited rounds keep required reasoning placeholders",
+                      !assistants.isEmpty && assistants.allSatisfy { $0["reasoning_content"] as? String == "" })
+            }
+            var enabled = source
+            enabled.roomOwner = batch.recipient
+            let live = await ASFixtures.capture(service, enabled, context)
+            let restored = String(decoding: live ?? Data(), as: UTF8.self)
+            check("\(tag) re-enabling restores original calls and deliveries, never the shell",
+                  restored.contains("PRIVATE_SHARED_READ") && restored.contains("ROOM_SENT") &&
+                  restored.contains("PRIVATE_RECEIPT") && restored.contains("ROOM_FYI") && !restored.contains(RoomDelivery.fallback) &&
+                  (!responses || restored.contains("fc_PRIVATE_1")))
+        }
+        try await roomSoloBudget(manager, batch, shell: shells[0], read: read, raw: raw, expected: expected, responses: responses)
+    }
+
+    private func roomSoloBudget(_ manager: ConversationManager, _ batch: RoomDelivery, shell: Message,
+                                read: ToolInteraction, raw: ToolInteraction, expected: ToolInteraction,
+                                responses: Bool) async throws {
+        let tag = responses ? "responses" : "chat"
+        let row = batch.rows[0]
+        let wakes = (1...12).map { seq -> Message in
+            let large = AssistantRoom.Message(seq: Int64(seq), id: UUID(), at: ASFixtures.now, from: row.from,
+                to: row.to, wake: true, text: "DORMANT_WAKE " + String(repeating: "x", count: 15_000))
+            return RoomDelivery(recipient: batch.recipient, rows: [large]).carrier
+        }
+        let old = Message(role: .assistant, content: "VISIBLE", toolInteractions: [read, raw],
+                          compactToolLog: "PRIVATE_LOG", measuredToolTokens: 700_000, measuredTokens: 800_000)
+        let plain = Self.assistant("VISIBLE", rounds: [expected])
+        let hidden = wakes + [shell, old]
+        let dir = FileManager.default.temporaryDirectory
+        func estimate(_ history: [Message], _ rounds: [ToolInteraction]) async throws -> (Int, Int) {
+            let value = try await manager.openRouterService.activeTurnRequestEstimate(messages: history, rounds: rounds,
+                images: dir, documents: dir, tools: [], calendar: nil, email: nil, summaries: [], totalChunks: 0,
+                date: ASFixtures.now, deferred: [])
+            return (value.tokens, value.fixedTextTokens)
+        }
+        let baseline = try await estimate([plain], [expected])
+        let solo = try await estimate(hidden, [read, raw])
+        let largeHuman = user(String(repeating: "v", count: 180_000))
+        let visible = try await estimate(hidden + [largeHuman], [read, raw])
+        let budget = ActiveTurnBudget(maximum: 50_000)
+        check("\(tag) dormant history and rounds cost exactly the visible pairs under a tight ceiling",
+              solo == baseline && solo.0 < budget.inputCeiling && visible.1 > budget.maximum &&
+              ActiveTurnBudget.message(old) == ActiveTurnBudget.message(plain) &&
+              ActiveTurnBudget.message(shell) == 0 && ActiveTurnBudget.message(wakes[0]) == 0)
+        check("\(tag) hidden rounds do not displace the newest visible work or inflate the displayed total",
+              budget.prefixCount(rounds: [read, raw, read], fixed: 1_000, target: 10_000, pendingNonce: nil) == 0 &&
+              old.displayTokenCount == plain.displayTokenCount && !old.isTokenCountMeasured && shell.displayTokenCount == 0)
+        let cost = manager.toolInteractionTokens([expected], isLMStudio: false)
+        check("\(tag) prune estimates discard stale total and per-round measurements only on edited graphs",
+              cost > 0 && manager.toolTokensForMessage(old, isLMStudio: false) == cost &&
+              manager.toolInteractionTokens([read, raw], isLMStudio: false) == cost &&
+              manager.currentTurnInteractionTokens(raw, isLMStudio: false) == cost &&
+              manager.currentTurnInteractionTokens(read, isLMStudio: false) == 0 &&
+              manager._testPromptTokens(shell) == 0 && manager._testPromptTokens(wakes[0]) == 0)
+        let view = PruneSummaryRetention.compose(hidden, limit: .defaultValue)
+        let enabled = view.includingRoom(RoomPrompt(section: nil))
+        manager._testSetPromptMeasurement(900_000, key: enabled.renderKey)
+        check("\(tag) empty published section cannot carry a live measurement into solo mode",
+              manager.promptMeasurement(for: view.includingRoom(nil)) == nil)
+        manager._testSetPromptMeasurement(nil, key: view.renderKey)
+
+        // Exercise the first-request refusal guard with no previous measurement.
+        // All of these wake bodies together exceed the configured maximum.
+        let key = KeychainHelper.maxContextTokensKey
+        let prior = KeychainHelper.load(key: key)
+        defer {
+            if let prior { try? KeychainHelper.save(key: key, value: prior) }
+            else { try? KeychainHelper.delete(key: key) }
+        }
+        try KeychainHelper.save(key: key, value: String(budget.maximum))
+        let readOnly = Message(role: .assistant, content: "visible answer", toolInteractions: [read],
+                               compactToolLog: "PRIVATE_LOG", measuredToolTokens: 500_000)
+        let history = wakes + [shell, readOnly]
+        let fresh = await roundFresh(history: history)
+        server.clear()
+        server.script([text("fits", responses: responses)])
+        fresh._testStartTurn(for: user("visible question"))
+        let idle = await fresh._testAwaitIdle()
+        let bodies = requestBodies()
+        let wire = bodies.first ?? ""
+        check("\(tag) dormant traffic neither refuses the first real request nor forces pruning",
+              idle && bodies.count == 1 && wire.contains("visible question") && wire.contains("visible answer") &&
+              !wire.contains("DORMANT_WAKE") && !wire.contains("PRIVATE_") && !wire.contains(RoomDelivery.fallback) &&
+              fresh._testMessages.compactMap(\.roomDelivery).count == wakes.count && results(fresh).count == 1 &&
+              fresh._testMessages.last?.content == "fits")
     }
 
     private func roomSoloBytes(_ service: OpenRouterService, _ batch: RoomDelivery, responses: Bool) async {

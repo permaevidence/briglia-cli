@@ -8,10 +8,11 @@ extension OpenRouterService {
         _ conversation: PreparedConversation, context: ProviderExecutionContext
     ) async throws -> LLMResponse {
         let systemPrompt = conversation.systemPrompt
-        let truncatedMessages = conversation.messages
+        let projection = RoomRequestProjection(owner: conversation.roomOwner)
+        let truncatedMessages = conversation.messages.compactMap(projection.message)
         let imagesDirectory = conversation.imagesDirectory
         let documentsDirectory = conversation.documentsDirectory
-        let toolResultMessages = conversation.toolResultMessages
+        let toolResultMessages = conversation.toolResultMessages?.compactMap(projection.round)
         let tailSystemMessage = conversation.tailSystemMessage
         let tailUserMessage = conversation.tailUserMessage
         var apiMessages: [OpenRouterAPIMessage] = []
@@ -28,7 +29,6 @@ extension OpenRouterService {
 
         // Convert conversation messages, interleaving stored tool interactions
         for message in truncatedMessages {
-            if let batch = message.roomDelivery, batch.recipient != roomOwner { continue }
             // Tool run log messages are system metadata, not model output.
             // Sending them as "assistant" causes Claude to mimic the log format
             // instead of actually invoking tools.

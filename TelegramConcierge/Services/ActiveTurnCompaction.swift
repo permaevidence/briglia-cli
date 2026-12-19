@@ -143,7 +143,11 @@ struct ActiveTurnBudget {
         default: return 0
         }
     }
-    static func round(_ round: ToolInteraction) -> Int {
+    static func round(_ round: ToolInteraction, projection: RoomRequestProjection? = nil) -> Int {
+        if let projection { return projection.round(round).map(projectedRound) ?? 0 }
+        return RoomRequestProjection.currentRound(round).map(projectedRound) ?? 0
+    }
+    fileprivate static func projectedRound(_ round: ToolInteraction) -> Int {
         let assistant = round.assistantMessage
         var n = text(assistant.content ?? "") + readable(assistant.reasoning) + readable(assistant.reasoningDetails) + 100
         n += assistant.toolCalls.reduce(0) { $0 + text($1.function.name) + text($1.function.arguments) + 32 }
@@ -162,7 +166,10 @@ struct ActiveTurnBudget {
         return max(n, round.measuredTokenCost ?? 0)
     }
     static func message(_ message: Message) -> Int {
-        var n = text(message.roomPromptText) + 64 + message.toolInteractions.reduce(0) { $0 + round($1) }
+        RoomRequestProjection.currentMessage(message).map(projectedMessage) ?? 0
+    }
+    fileprivate static func projectedMessage(_ message: Message) -> Int {
+        var n = text(message.roomPromptText) + 64 + message.toolInteractions.reduce(0) { $0 + projectedRound($1) }
         n += message.mediaFileCount * (message.mediaPruned ? 256 : 8192)
         n += readable(message.finalReasoning) + readable(message.finalReasoningDetails)
         if message.responsesReplay != nil { n += 8192 }
@@ -187,9 +194,12 @@ struct ActiveTurnBudget {
         112_000 - max(0, priorSummaryBytes - CompactionSummaryPolicy.legacyMaxBytes)
     }
     func prefixCount(rounds: [ToolInteraction], fixed: Int, target: Int, pendingNonce: String?,
-                     pendingRoom: RoomDelivery? = nil) -> Int {
+                     pendingRoom: RoomDelivery? = nil, projection: RoomRequestProjection? = nil) -> Int {
         guard !rounds.isEmpty else { return 0 }
-        let costs = rounds.map(Self.round)
+        // Keep canonical indices for transfer, but protect the last visible
+        // round even when it is followed by dormant calls.
+        let costs = rounds.map { Self.round($0, projection: projection) }
+        guard let last = costs.lastIndex(where: { $0 > 0 }) else { return 0 }
         let desired = min(inputCeiling, max(target, fixed + min(20_000, inputCeiling / 3)))
         var total = fixed + costs.reduce(0, +)
         var count = 0, removed = 0
@@ -197,7 +207,7 @@ struct ActiveTurnBudget {
             if let pendingRoom, rounds[index].results.contains(where: {
                 pendingRoom.overlaps($0.roomDelivery)
             }) { break }
-            if index == rounds.count - 1 && costs[index] + fixed < inputCeiling { break }
+            if index > last || (index == last && costs[index] + fixed < inputCeiling) { break }
             if let nonce = pendingNonce, rounds[index].results.contains(where: {
                 $0.harnessAnnotations.contains { $0.deliveryNonce == nonce }
             }) { break }
@@ -206,7 +216,7 @@ struct ActiveTurnBudget {
             // would grow the context; keep taking completed rounds.
             if total <= desired && removed >= Self.summaryAllowance { break }
         }
-        return count
+        return removed > 0 ? count : 0
     }
 }
 
@@ -251,7 +261,8 @@ extension OpenRouterService {
         images: URL, documents: URL, tools: [ToolDefinition], calendar: String?, email: String?,
         summaries: [ArchivedSummaryItem], totalChunks: Int, date: Date,
         deferred: [(name: String, description: String, toolCount: Int)],
-        persona: PromptPersona? = nil, editing: EditingConfig = .standard) throws -> (tokens: Int, fixedTextTokens: Int, scope: String) {
+        persona: PromptPersona? = nil, editing: EditingConfig = .standard,
+        roomProjection: RoomRequestProjection? = nil) throws -> (tokens: Int, fixedTextTokens: Int, scope: String) {
         let prepared = prepareConversation(messages: messages, imagesDirectory: images,
             documentsDirectory: documents, tools: tools, toolResultMessages: rounds,
             calendarContext: calendar, emailContext: email, chunkSummaries: summaries,
@@ -270,9 +281,13 @@ extension OpenRouterService {
         // Only irreducible input may refuse a first request locally. Media,
         // replay and tool history remain conservative selection allowances;
         // without a provider measurement they cannot establish an overflow.
-        let fixedText = fixed + messages.reduce(0) { $0 + ActiveTurnBudget.text($1.roomPromptText) + 64 }
-        return (fixed + messages.reduce(0) { $0 + ActiveTurnBudget.message($1) }
-                + rounds.reduce(0) { $0 + ActiveTurnBudget.round($1) }, fixedText, scope)
+        let projection = roomProjection ?? RoomRequestProjection(
+            owner: RoomDelivery.owner(for: tools), includeCalls: persona?.room != nil)
+        let visible = messages.compactMap(projection.message)
+        let fixedText = fixed + visible.reduce(0) { $0 + ActiveTurnBudget.text($1.roomPromptText) + 64 }
+        let historyCost = visible.reduce(0) { $0 + ActiveTurnBudget.projectedMessage($1) }
+        let roundCost = rounds.compactMap(projection.round).reduce(0) { $0 + ActiveTurnBudget.projectedRound($1) }
+        return (fixed + historyCost + roundCost, fixedText, scope)
     }
 }
 

@@ -28,10 +28,18 @@ struct RoomPrompt: Equatable, Sendable {
 }
 
 extension ComposedHistory {
-    func includingRoom(_ room: RoomPrompt?) -> Self {
-        guard let room, room.section != nil else { return self }
-        return Self(messages: messages, limit: limit,
-                    renderKey: room.measurementKey(renderKey), stubIDs: stubIDs)
+    func includingRoom(_ room: RoomPrompt?, rounds: [ToolInteraction] = []) -> Self {
+        let key: String
+        if let room {
+            key = room.measurementKey(renderKey)
+        } else if messages.contains(where: RoomConversation.hasRoom) || rounds.contains(where: RoomConversation.hasPeerRound) {
+            // Even before the first published section, a live measurement
+            // includes deliveries and reads that a solo request omits.
+            key = ResponsesReplayEnvelope.hash(Data("solo:\(renderKey)".utf8))
+        } else {
+            return self
+        }
+        return Self(messages: messages, limit: limit, renderKey: key, stubIDs: stubIDs)
     }
 }
 

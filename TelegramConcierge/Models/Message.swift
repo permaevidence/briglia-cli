@@ -178,6 +178,10 @@ struct Message: Identifiable, Codable, Equatable {
     /// Best available token count for this message: measured (from API) if available,
     /// otherwise a rough estimate (~4 chars/token + media + tool costs).
     var displayTokenCount: Int {
+        RoomRequestProjection.currentMessage(self)?.projectedTokenCount ?? 0
+    }
+
+    private var projectedTokenCount: Int {
         if let measured = measuredTokens { return measured }
         var tokens = max(roomPromptText.count / 4, 1) + renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         tokens += demotedSummaryNotes.reduce(0) { $0 + $1.count / 4 }
@@ -212,7 +216,7 @@ struct Message: Identifiable, Codable, Equatable {
     }
 
     /// Whether the token count is measured (from API) or estimated.
-    var isTokenCountMeasured: Bool { measuredTokens != nil }
+    var isTokenCountMeasured: Bool { RoomRequestProjection.currentMessage(self)?.measuredTokens != nil }
 
     // MARK: - Convenience accessors for single-attachment cases
 
@@ -426,7 +430,8 @@ struct Message: Identifiable, Codable, Equatable {
         // Origin channel (new field, nil for old stored messages → falls back
         // to the last active channel at send time).
         originChannel = try? container.decodeIfPresent(ChannelAddress.self, forKey: .originChannel)
-        if role == .user, container.contains(.roomDelivery) {
+        if role == .user, container.contains(.roomDelivery),
+           (try? container.decodeNil(forKey: .roomDelivery)) != true {
             // Even a broken room payload or an unknown kind must never fall
             // back to a human message. Keep peer text out of legacy content.
             if kind == .bashComplete, content == RoomDelivery.fallback, originChannel == nil,

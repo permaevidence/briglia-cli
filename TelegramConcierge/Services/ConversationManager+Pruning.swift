@@ -331,6 +331,7 @@ extension ConversationManager {
     }
 
     func estimatedPromptTokens(for message: Message, isLMStudio: Bool? = nil) -> Int {
+        guard RoomRequestProjection.visible(message) else { return 0 }
         var tokens = max(message.roomPromptText.count / 4 + 1, 1)
         tokens += message.activeTurnCompaction.map { ActiveTurnBudget.text($0.promptText) } ?? 0
         tokens += prunedContextSummaryTokens(for: message) + message.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
@@ -371,6 +372,7 @@ extension ConversationManager {
     }
 
     func currentTurnInteractionTokens(_ interaction: ToolInteraction, isLMStudio: Bool) -> Int {
+        guard let interaction = RoomRequestProjection.currentRound(interaction) else { return 0 }
         if let measured = interaction.measuredTokenCost, measured > 0 {
             return measured
         }
@@ -407,7 +409,9 @@ extension ConversationManager {
     func toolInteractionTokens(_ interactions: [ToolInteraction], isLMStudio: Bool? = nil) -> Int {
         let providerIsLMStudio = isLMStudio ?? currentProviderIsLMStudio()
         var tokens = 0
-        for interaction in interactions {
+        let visible = interactions.contains(where: RoomConversation.hasPeerRound)
+            ? interactions.compactMap(RoomRequestProjection.current.round) : interactions
+        for interaction in visible {
             if let measured = interaction.measuredReplayTokenCost, measured > 0 {
                 tokens += measured
             } else if let measured = interaction.measuredTokenCost, measured > 0 {
@@ -423,6 +427,7 @@ extension ConversationManager {
     /// Token cost for a message's tool interactions. Prefers the per-message
     /// measured total (sum of all round deltas), falls back to per-interaction.
     func toolTokensForMessage(_ message: Message, isLMStudio: Bool? = nil) -> Int {
+        guard let message = RoomRequestProjection.currentMessage(message) else { return 0 }
         if let measured = message.measuredToolTokens, measured > 0 {
             return measured
         }
@@ -449,6 +454,7 @@ extension ConversationManager {
     /// Uses measured total tokens when available to derive actual media cost;
     /// falls back to 1450 tokens/file estimate.
     func mediaSavingsForMessage(_ message: Message, isLMStudio: Bool? = nil) -> Int {
+        guard let message = RoomRequestProjection.currentMessage(message) else { return 0 }
         if let measured = message.measuredTokens {
             let textTokens = message.content.count / 4 + 1
             let toolTokens = message.measuredToolTokens ?? toolInteractionTokens(message.toolInteractions, isLMStudio: isLMStudio)
@@ -485,7 +491,7 @@ extension ConversationManager {
     func lastAssistantIndexWithTools(in msgs: [Message], mandatoryTokens: Int = 1024) -> Int? {
         guard let index = msgs.indices.last(where: { msgs[$0].role == .assistant && (!msgs[$0].toolInteractions.isEmpty || msgs[$0].activeTurnCompaction != nil) }) else { return nil }
         let budget = ActiveTurnBudget(maximum: configuredMaxContextTokens())
-        let mandatory = msgs.reduce(0) { $0 + ActiveTurnBudget.text($1.content) + 64 } + mandatoryTokens
+        let mandatory = msgs.filter(RoomRequestProjection.visible).reduce(0) { $0 + ActiveTurnBudget.text($1.roomPromptText) + 64 } + mandatoryTokens
         let payload = ActiveTurnBudget.message(msgs[index]) - ActiveTurnBudget.text(msgs[index].content)
         if payload >= budget.inputCeiling { return nil }
         // If the fixed input alone cannot fit, dropping a small recent turn
@@ -499,6 +505,14 @@ extension ConversationManager {
         let demoted = message.demotedSummaryNotes.reduce(0) { $0 + $1.count / 4 }
         guard let summary = message.prunedContextSummary, !summary.isEmpty else { return demoted }
         return max(summary.count / 4, 1) + demoted
+    }
+
+    func replayMetadataTokens(_ history: [Message]) -> Int {
+        history.reduce(0) { total, message in
+            guard RoomRequestProjection.visible(message) else { return total }
+            return total + prunedContextSummaryTokens(for: message)
+                + message.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
+        }
     }
 
     /// A joining FYI can follow the trigger. Keep the whole live suffix
@@ -545,8 +559,10 @@ extension ConversationManager {
                 let savedTokens = toolTokensForMessage(sourceMessages[i], isLMStudio: providerIsLMStudio)
                     + estimatedFinalReasoningTokens(sourceMessages[i])
                     + (sourceMessages[i].activeTurnCompaction.map { ActiveTurnBudget.text($0.promptText) } ?? 0)
-                actions.append(.toolInteractions(index: i, savedTokens: savedTokens))
-                totalTokens -= savedTokens
+                if savedTokens > 0 || !sourceMessages[i].toolInteractions.contains(where: RoomConversation.hasPeerRound) {
+                    actions.append(.toolInteractions(index: i, savedTokens: savedTokens))
+                    totalTokens -= savedTokens
+                }
             }
 
             guard totalTokens > targetTokens else { break }
@@ -690,7 +706,8 @@ extension ConversationManager {
     /// rendered through their generic text, each as character count / 4.
     static func manualPruneNoteTokens(_ history: [Message]) -> Int {
         history.reduce(0) { total, message in
-            total + (message.prunedContextSummary?.count ?? 0) / 4
+            guard RoomRequestProjection.visible(message) else { return total }
+            return total + (message.prunedContextSummary?.count ?? 0) / 4
                 + message.demotedSummaryNotes.reduce(0) { $0 + $1.count / 4 }
                 + message.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         }
@@ -1017,7 +1034,7 @@ extension ConversationManager {
     private func activeEstimate(_ checkpoint: TurnCheckpoint, history: [Message], tools: [ToolDefinition],
         calendar: String?, email: String?, summaries: [ArchivedSummaryItem], totalChunks: Int,
         date: Date, deferred: [(name: String, description: String, toolCount: Int)],
-        persona: PromptPersona?) async throws -> Int {
+        persona: PromptPersona?, roomProjection: RoomRequestProjection) async throws -> Int {
         // /keepsummaries: the estimate sees what the request will show.
         let projection = PruneSummaryRetention.compose(try checkpoint.projectedHistory(history, canonical: messages),
                                                        limit: KeepSummariesSetting.current()).messages
@@ -1025,7 +1042,7 @@ extension ConversationManager {
             rounds: checkpoint.retainedInteractions, images: imagesDirectory, documents: documentsDirectory,
             tools: tools, calendar: calendar, email: email, summaries: summaries,
             totalChunks: totalChunks, date: date, deferred: deferred, persona: persona,
-            editing: mainRunEditing?.config ?? .standard)
+            editing: mainRunEditing?.config ?? .standard, roomProjection: roomProjection)
         latestEstimateScope = estimate.scope
         return Int(ceil(Double(estimate.tokens) * (promptEstimateCorrections[estimate.scope] ?? 1)))
     }
@@ -1056,6 +1073,8 @@ extension ConversationManager {
             throw PruneArchiveStore.Failure("Compaction owner unavailable")
         }
         let roomTransfer = try beginRoomTransfer(rounds: original.retainedInteractions)
+        let projection = RoomRequestProjection(owner: roomTransfer.flatMap { $0.enabled ? $0.room.owner : nil })
+        func cost(_ round: ToolInteraction) -> Int { ActiveTurnBudget.round(round, projection: projection) }
         let knownUsers = Set(history.map(\.id))
             .union(original.deliveredUserMessageIDs)
             .union(pendingMidTurnMessages.map(\.id))
@@ -1070,13 +1089,14 @@ extension ConversationManager {
         let budget = ActiveTurnBudget(maximum: configuredMaxContextTokens())
         let target = configuredTargetContextTokens(maximum: budget.maximum, room: persona?.room)
         let before = try await activeEstimate(original, history: history, tools: tools, calendar: calendar,
-            email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred, persona: persona)
+            email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred,
+            persona: persona, roomProjection: projection)
         try Task.checkCancellation()
         guard activeRunId == runID else { throw CancellationError() }
-        let fixed = before - original.retainedInteractions.reduce(0) { $0 + ActiveTurnBudget.round($1) } + ActiveTurnBudget.summaryAllowance
+        let fixed = before - original.retainedInteractions.reduce(0) { $0 + cost($1) } + ActiveTurnBudget.summaryAllowance
         let pendingRoom = roomInFlight?.batch
         let count = budget.prefixCount(rounds: original.retainedInteractions, fixed: fixed,
-            target: target, pendingNonce: inFlightMidTurnBatch?.nonce, pendingRoom: pendingRoom)
+            target: target, pendingNonce: inFlightMidTurnBatch?.nonce, pendingRoom: pendingRoom, projection: projection)
         let prefix = Array(original.retainedInteractions.prefix(count))
         let protectedRound = original.retainedInteractions.firstIndex { round in
             round.results.contains { pendingRoom?.overlaps($0.roomDelivery) == true }
@@ -1119,12 +1139,12 @@ extension ConversationManager {
         // only bulky foreground text to the checked snapshot.
         var reduced: [ToolResultMessage] = []
         if let protectedRound {
-            let remaining = before - prefix.reduce(0) { $0 + ActiveTurnBudget.round($1) }
+            let remaining = before - prefix.reduce(0) { $0 + cost($1) }
             if count == 0 || remaining > budget.maximum {
                 let i = protectedRound - count
                 reduced = candidate.retainedInteractions[i].boundForeground(using: reference)
-                guard !reduced.isEmpty, remaining - ActiveTurnBudget.round(original.retainedInteractions[protectedRound])
-                        + ActiveTurnBudget.round(candidate.retainedInteractions[i]) <= budget.maximum else {
+                guard !reduced.isEmpty, remaining - cost(original.retainedInteractions[protectedRound])
+                        + cost(candidate.retainedInteractions[i]) <= budget.maximum else {
                     throw PruneArchiveStore.Failure("The pending delivery and remaining instructions exceed the context budget. Work retained.")
                 }
             }
@@ -1167,7 +1187,8 @@ extension ConversationManager {
             nextPersona = persona.withRoom(try roomTransfer.history.preview(intent, in: roomTransfer.session))
         }
         let after = try await activeEstimate(candidate, history: history, tools: tools, calendar: calendar,
-            email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred, persona: nextPersona)
+            email: email, summaries: summaries, totalChunks: totalChunks, date: date, deferred: deferred,
+            persona: nextPersona, roomProjection: projection)
         // Same yardstick as the trigger: the configured budget. The 90% input
         // ceiling steers selection only. Refusing a shrunken context that the
         // pessimistic estimator still placed above the ceiling ended real turns
