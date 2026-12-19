@@ -217,10 +217,10 @@ extension ConversationManager {
         let manifestIndices = Array(Set(plan.affectedIndices + compressedIndices)).sorted()
         // Step 4: eligibility (any failure → today's inline statement).
         func ineligible(_ reason: String) -> Bool { bgPruneLog("bgprune.ineligible.\(reason)"); return false }
-        guard !plan.isEmpty || !compressedIndices.isEmpty,
-              let anchor = pruneSummaryAnchorIndex(plan: plan, compressedIndices: compressedIndices, messageCount: source.count) else {
+        guard !manifestIndices.isEmpty, manifestIndices.allSatisfy(source.indices.contains) else {
             return ineligible("empty")
         }
+        let anchor = pruneSummaryAnchorIndex(in: source, affected: manifestIndices)
         guard totalTokens < limits.ceiling else { return ineligible("at-ceiling") }
         guard BackgroundPruneCeiling.backgroundAllowed(maximum: limits.maximum, ceiling: limits.ceiling) else { return ineligible("headroom") }
         let projected = BackgroundPruneCeiling.saturatingAdd(
@@ -510,29 +510,17 @@ extension ConversationManager {
         guard stillAuthorized() else { outcome = refusal(); return (outcome, [:]) }
         let plan = bgPrunePlan(job)
         let source = job.source
-        let anchor = job.anchor
         var text: String? = nil
         if case .text(let summary) = result.summary { text = summary }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         var stubReference: PruneArchiveReference?
         defer { PruneArchiveStore.release(stubReference) }
-        var candidateView = source
+        var candidateView = RoomConversation.identifyingOutcomes(source)
         applyPrunePlan(plan, to: &candidateView)
         _ = pruneCompressibleUserMessages(upToIndex: job.safeBoundary, in: &candidateView, selected: Set(job.compressedIndices))
         if plan.toolActionCount > 0 { pruneOldCompactToolLogs(in: &candidateView) }
-        let hadSummary = PruneSummaryRetention.isFullAnchor(candidateView[anchor])
-        let summaryParts = [candidateView[anchor].prunedContextSummary, text].compactMap { $0 }.filter { !$0.isEmpty }
-        candidateView[anchor].prunedContextSummary = summaryParts.isEmpty ? nil : summaryParts.joined(separator: "\n\n")
-        if !(text ?? "").isEmpty {
-            let fresh = Self.coverageRecordingDisabledForTesting ? nil
-                : PruneSummaryRetention.coverage(of: source, manifest: plan.affectedIndices + job.compressedIndices)
-            candidateView[anchor].prunedContextSummaryCoverage = PruneSummaryRetention.merged(
-                hadSummary: hadSummary, previous: candidateView[anchor].prunedContextSummaryCoverage, fresh: fresh)
-        }
-        candidateView[anchor].pruneArchiveReferences.append(job.snapshotRef)
-        if let measured = candidateView[anchor].measuredTokens {
-            candidateView[anchor].measuredTokens = measured + job.snapshotRef.promptText.count / 4
-        }
+        recordPruneSummary(text, reference: job.snapshotRef, anchor: job.anchor, source: source,
+                           affected: plan.affectedIndices + job.compressedIndices, in: &candidateView)
         stubReference = prepareSummaryStubs(in: &candidateView, trigger: job.site.rawValue)
         Self.beforePruneHistoryWriteForTesting?()
         for (old, updated) in zip(source, candidateView) {
@@ -1083,7 +1071,7 @@ extension ConversationManager {
         let persona = inputs.persona
         // /keepsummaries: one composition (read once here) for every attempt;
         // the canonical source still drives the manifest and the fallback.
-        let requestMessages = RoomConversation.visible(PruneSummaryRetention.compose(sourceMessages, limit: KeepSummariesSetting.current()).messages)
+        let requestMessages = ordinary.requestMessages(limit: KeepSummariesSetting.current())
 
         let manifest = pruneSummaryManifest(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages)
         guard !manifest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .text(nil) }

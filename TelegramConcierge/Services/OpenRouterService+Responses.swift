@@ -14,7 +14,7 @@ extension OpenRouterService {
         var chronology = ChronologyCursor()
         let roomOwner = conversation.roomOwner
         let projection = RoomRequestProjection(owner: roomOwner)
-        let messages = conversation.messages.compactMap(projection.message)
+        let messages = projection.history(conversation.messages)
         // Reserve ongoing work first. Bound historical native cache entries as
         // complete rounds; their canonical text/calls/results still replay.
         // Ciphertext size is never converted into a token estimate.
@@ -164,6 +164,9 @@ extension OpenRouterService {
                 if message.toolInteractions.isEmpty, let log = message.compactToolLog, !log.isEmpty {
                     input.append(ResponsesAdapter.message(role: "assistant", text: MarkerNeutralizer.escape(log)))
                 }
+            }
+            let skipBody = RoomConversation.skipsBody(message)
+            if !skipBody && message.role == .assistant {
                 // Day/offset change at this reply: a system item before the
                 // reply's own items (native or semantic), never a prefix.
                 let lead = chronology.messageLead(for: message.timestamp)
@@ -185,7 +188,7 @@ extension OpenRouterService {
                         input.append(ResponsesAdapter.message(role: "assistant", text: MarkerNeutralizer.escape(message.content)))
                     }
                 }
-            } else {
+            } else if !skipBody {
                 var media: [ContentPart] = [], hints: [String] = []
                 for name in message.imageFileNames + message.referencedImageFileNames {
                     let url = conversation.imagesDirectory.appendingPathComponent(name)

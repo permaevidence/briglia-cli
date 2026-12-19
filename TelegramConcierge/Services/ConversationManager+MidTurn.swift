@@ -957,6 +957,9 @@ extension ConversationManager {
         // `deliverAgentMidTurnMessage` reads the latest channel again when
         // the text is sent, if there is a phone link.)
         let ambientTurn = userMessage.originChannel == nil
+        // Settlement can clear the batch and archiving can move its carrier
+        // before the final reply is stored. Capture the typed start now.
+        let startedWithRoom = userMessage.roomDelivery != nil || roomInFlight?.run == runId
         await toolExecutor.setMidTurnMessageSender { [weak self] text in
             guard let self else { return }
             try await self.deliverAgentMidTurnMessage(text, for: runId, to: midTurnAddress, ambientTurn: ambientTurn)
@@ -1026,6 +1029,7 @@ extension ConversationManager {
                 measuredTokens: response.measuredAssistantTokens
             )
             assistantMessage.responsesReplay = response.responsesReplay
+            assistantMessage.silentRoomOutcome = visible == nil && startedWithRoom
             if let checkpoint = activeTurnCheckpoints[runId], checkpoint.isEnvelope {
                 assistantMessage.activeTurnCompaction = checkpoint.activeTurnCompaction
                 assistantMessage.accessedProjectIds = Array(Set(assistantMessage.accessedProjectIds + checkpoint.accessedProjects)).sorted()

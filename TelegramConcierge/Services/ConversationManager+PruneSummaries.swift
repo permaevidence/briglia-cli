@@ -246,10 +246,33 @@ extension ConversationManager {
         }
     }
 
-    func pruneSummaryAnchorIndex(plan: PrunePlan, compressedIndices: [Int], messageCount: Int) -> Int? {
-        let affected = plan.affectedIndices + compressedIndices
-        guard let maxAffected = affected.max(), maxAffected >= 0, maxAffected < messageCount else { return nil }
-        return maxAffected
+    /// Keep the full manifest for snapshot and transfer. Only an ordinary
+    /// row can carry the summary and its recovery link after the cut.
+    func pruneSummaryAnchorIndex(in source: [Message], affected: [Int]) -> Int? {
+        let hidden = RoomConversation.omitted(source)
+        return affected.filter { !hidden.contains(source[$0].id) }.max()
+    }
+
+    func recordPruneSummary(_ text: String?, reference: PruneArchiveReference?, anchor: Int?,
+                            source: [Message], affected: [Int], in view: inout [Message]) {
+        // A room-only cut still commits the transfer and its private snapshot.
+        guard let anchor else { return }
+        let hadSummary = PruneSummaryRetention.isFullAnchor(view[anchor])
+        var parts = [view[anchor].prunedContextSummary, text].compactMap { $0 }.filter { !$0.isEmpty }
+        if reference == nil { parts.append("Detailed history discarded by explicit /prune nosnapshot; no new snapshot was saved.") }
+        view[anchor].prunedContextSummary = parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        if !(text ?? "").isEmpty || reference == nil {
+            let fresh = Self.coverageRecordingDisabledForTesting ? nil
+                : PruneSummaryRetention.coverage(of: source, manifest: affected)
+            view[anchor].prunedContextSummaryCoverage = PruneSummaryRetention.merged(
+                hadSummary: hadSummary, previous: view[anchor].prunedContextSummaryCoverage, fresh: fresh)
+        }
+        if let reference {
+            view[anchor].pruneArchiveReferences.append(reference)
+            if let measured = view[anchor].measuredTokens {
+                view[anchor].measuredTokens = measured + reference.promptText.count / 4
+            }
+        }
     }
 
     func notifyAutomaticPruningStarted(
@@ -312,7 +335,7 @@ extension ConversationManager {
                         from: targetMessages[index].toolInteractions
                     )
                 }
-                if let active = targetMessages[index].activeTurnCompaction {
+                if !targetMessages[index].silentRoomOutcome, let active = targetMessages[index].activeTurnCompaction {
                     targetMessages[index].pruneArchiveReferences.append(active.latestSnapshotReference)
                     targetMessages[index].activeTurnCompaction = nil
                 }
@@ -353,7 +376,7 @@ extension ConversationManager {
             var lines: [String] = []
             let role = message.role == .user ? "user" : "assistant"
             lines.append("Turn \(index + 1) (\(role), \(timeFormatter.string(from: message.timestamp)))")
-            if let active = message.activeTurnCompaction {
+            if !message.silentRoomOutcome, let active = message.activeTurnCompaction {
                 lines.append("Also transfer this earlier active-turn summary: " + MarkerNeutralizer.escape(active.summaryText))
             }
 
@@ -425,7 +448,7 @@ extension ConversationManager {
         // /keepsummaries: the decision's composition, for every attempt
         // (retries and tool-refusal replies included). The canonical source
         // still drives the manifest and the fallback.
-        let requestMessages = RoomConversation.visible(PruneSummaryRetention.compose(sourceMessages, limit: summaryLimit).messages)
+        let requestMessages = ordinary.requestMessages(limit: summaryLimit)
 
         // Only the newly unprotected oversized newest tool turn takes the
         // bounded path. Ordinary historical-prune request bytes stay unchanged.

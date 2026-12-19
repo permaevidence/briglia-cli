@@ -193,6 +193,9 @@ extension MidturnHarness {
         _ = await manager._testAwaitIdle()
         let idle = requestBodies()
         let top = manager._testMessages.compactMap(\.roomDelivery)
+        check("\(tag) silent wake retains provenance in memory and on disk",
+              manager._testMessages.last?.silentRoomOutcome == true &&
+              manager.committedMessages.last?.silentRoomOutcome == true)
         check("\(tag) one ambient turn for the offline batch", started && idle.count == 1 &&
               top.flatMap(\.rows).map(\.id) == [later.id, urgent.id] && manager._testQueue.isEmpty &&
               manager._testMessages.first?.kind == .bashComplete && manager._testMessages.last?.content == "[SKIP]")
@@ -267,6 +270,9 @@ extension MidturnHarness {
         manager._testStartTurn(for: user("now alone"))
         _ = await manager._testAwaitIdle()
         let solo = requestBodies().first ?? ""
+        let soloItems = ASFixtures.items(server.completeRequests.first?.body ?? Data())
+        check("\(tag) real silent wake is absent from solo replies",
+              !soloItems.contains { ASFixtures.role($0) == "assistant" && ASFixtures.text($0).contains(BackgroundReply.marker) })
         check("\(tag) solo replay has no live room data or fallback",
               requestBodies().count == 1 && !solo.contains("ROOM_NOW") && !solo.contains("ROOM_WORK") &&
               !solo.contains("DEFER_UNTIL_NEXT") && !solo.contains(RoomDelivery.fallback) && !solo.contains("Room messages from colleagues") &&
@@ -362,6 +368,7 @@ extension MidturnHarness {
                                    measuredTokenCost: visible ? nil : 500_000, measuredReplayTokenCost: visible ? nil : 600_000)
         }
         let raw = mixed(false), expected = mixed(true)
+        try await silentRoomWire(manager, batch, context: context, mixed: raw)
         var shells = [RoomDelivery(recipient: batch.recipient, rows: [batch.rows.last!]).carrier]
         let pruned = manager.pruneCompressibleUserMessages(upToIndex: 1, in: &shells, selected: [0])
         check("\(tag) production prune leaves an inert shell",
@@ -465,6 +472,7 @@ extension MidturnHarness {
             else { try? KeychainHelper.delete(key: key) }
         }
         try KeychainHelper.save(key: key, value: String(budget.maximum))
+        try await silentRoomCeiling(manager, batch, responses: responses)
         let readOnly = Message(role: .assistant, content: "visible answer", toolInteractions: [read],
                                compactToolLog: "PRIVATE_LOG", measuredToolTokens: 500_000)
         let history = wakes + [shell, readOnly]
@@ -480,6 +488,156 @@ extension MidturnHarness {
               !wire.contains("DORMANT_WAKE") && !wire.contains("PRIVATE_") && !wire.contains(RoomDelivery.fallback) &&
               fresh._testMessages.compactMap(\.roomDelivery).count == wakes.count && results(fresh).count == 1 &&
               fresh._testMessages.last?.content == "fits")
+    }
+
+    private func silentRoomWire(_ manager: ConversationManager, _ batch: RoomDelivery,
+                                context: ProviderExecutionContext, mixed: ToolInteraction) async throws {
+        let tag = context.wireProtocol.rawValue
+        let marker = MarkerNeutralizer.reservedPrefix
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let decoder = JSONDecoder()
+        let question = user("ordinary continuation")
+        var silent = Message(role: .assistant, content: BackgroundReply.marker, timestamp: ASFixtures.now,
+                             finalReasoning: .string("PRIVATE_REASONING"), finalReasoningDetails: .string("PRIVATE_DETAILS"),
+                             finalReasoningModel: context.provenance, measuredToolTokens: 600_000, measuredTokens: 800_000)
+        silent.responsesReplay = .init(version: 1, responseID: "resp_private", scope: context.responsesScope,
+            fingerprint: ResponsesReplayEnvelope.fingerprint(text: silent.content, calls: []), entries: [
+                .init(type: "reasoning", id: "rs_private", callIndex: nil, encryptedContent: "PRIVATE_CIPHER",
+                      summary: ["PRIVATE_NATIVE"], textParts: nil, refusalParts: nil),
+                .init(type: "message", id: "msg_private", callIndex: nil, encryptedContent: nil,
+                      summary: nil, textParts: [silent.content.utf8.count], refusalParts: [false])])
+        let legacy = try encoder.encode(silent)
+        let ordinary = try decoder.decode(Message.self, from: legacy)
+        let roundTrip = try encoder.encode(ordinary)
+        check("\(tag) unrelated silent reply has unchanged encoding",
+              legacy == roundTrip && !String(decoding: legacy, as: UTF8.self).contains("silentRoomOutcome"))
+        var pair = RoomConversation.identifyingOutcomes([batch.carrier, silent])
+        let service = manager.openRouterService
+        func capture(_ rows: [Message]) async -> Data? {
+            await ASFixtures.capture(service, ASFixtures.conversation(rows + [question], rounds: [], omitAmbient: true), context)
+        }
+        let baseline = await capture([])
+        let live = await capture(pair)
+        let legacyWire = await capture([batch.carrier, ordinary])
+        let literal = user(BackgroundReply.marker)
+        let humanWire = await capture([batch.carrier, literal, ordinary])
+        let humanControl = await capture([literal, ordinary])
+        check("\(tag) human input breaks adjacency even when it quotes the marker",
+              humanControl != nil && humanWire == humanControl && humanWire != baseline)
+        let unrelated = [Message(role: .user, content: "other reminder", kind: .reminderFired), ordinary]
+        let unrelatedWire = await capture([batch.carrier] + unrelated)
+        let control = await capture(unrelated)
+        check("\(tag) silent pair disappears without changing unrelated ambient history",
+              baseline != nil && live == baseline && legacyWire == baseline && unrelatedWire == control &&
+              String(decoding: control ?? Data(), as: UTF8.self).contains(BackgroundReply.marker))
+        var enabled = ASFixtures.conversation(pair, rounds: [], omitAmbient: true)
+        enabled.roomOwner = batch.recipient
+        let restored = await ASFixtures.capture(service, enabled, context)
+        let replay = String(decoding: restored ?? Data(), as: UTF8.self)
+        check("\(tag) private replay remains available to the participant",
+              replay.contains(context.wireProtocol == .responses ? "PRIVATE_CIPHER" : "PRIVATE_REASONING"))
+        _ = manager.pruneCompressibleUserMessages(upToIndex: 1, in: &pair, selected: [0])
+        let pruned = try decoder.decode([Message].self, from: encoder.encode(pair))
+        let detached = Array(pruned.dropFirst())
+        let prunedWire = await capture(pruned)
+        let shellWire = await capture([pruned[0], ordinary])
+        let detachedWire = await capture(detached)
+        let view = PruneSummaryRetention.compose(detached, limit: .defaultValue)
+        check("\(tag) shell or split history cannot revive private reasoning or measurements",
+              prunedWire == baseline && shellWire == baseline && detachedWire == baseline && pruned[0].roomDelivery == nil &&
+              detached[0].silentRoomOutcome && detached[0].responsesReplay != nil &&
+              detached[0].finalReasoning?.responsesString == "PRIVATE_REASONING" &&
+              detached[0].measuredTokens == 800_000 && !detached[0].isTokenCountMeasured &&
+              detached[0].displayTokenCount == 0 && manager._testPromptTokens(detached[0]) == 0 &&
+              ActiveTurnBudget.message(detached[0]) == 0 && view.includingRoom(nil).renderKey != view.renderKey)
+
+        func reference(_ digit: String) throws -> PruneArchiveReference {
+            try .init(id: UUID(), basename: "2026-01-02_030405Z_" + String(repeating: digit, count: 32) + ".txt")
+        }
+        let active = try reference("1"), older = try reference("2"), demoted = try reference("3")
+        var work = detached[0]
+        work.toolInteractions = [mixed]
+        work.activeTurnCompaction = try .init(summaryText: "ACTIVE_WORK", reference: active, through: 1)
+        work.editedFilePaths = ["edited.swift"]
+        work.prunedContextSummary = "PRIOR_SUMMARY " + marker + "hostile"
+        work.pruneArchiveReferences = [older]
+        work.demotedPruneSummaries = [try .init(line: "OLDER_POINTER " + demoted.basename, snapshot: demoted, coverage: nil)]
+        var shell = pruned[0]
+        shell.prunedContextSummary = "SHELL_SUMMARY " + marker + "hostile"
+        shell.pruneArchiveReferences = [try reference("4")]
+        let history = [shell, work]
+        let input = RoomConversation.pruneInput(history, affected: [1])
+        let visible = input.requestMessages(limit: .defaultValue)
+        let summary = await capture(visible)
+        let solo = await capture(history)
+        for data in [solo, summary] {
+            let wire = String(decoding: data ?? Data(), as: UTF8.self)
+            check("\(tag) silent mixed work survives with typed deliveries and all earlier metadata",
+                  !input.roomOnly && wire.contains("VISIBLE_RESULT") && wire.contains("VISIBLE_JOB") &&
+                  occurrences("[Direct user message 1 of 1]", in: wire) == 1 && wire.contains("DIRECT_ONLY") &&
+                  wire.contains("PRIOR_SUMMARY") && wire.contains("ACTIVE_WORK") && wire.contains("edited.swift") &&
+                  wire.contains("SHELL_SUMMARY") && wire.contains(shell.pruneArchiveReferences[0].basename) &&
+                  wire.contains(active.basename) && wire.contains(older.basename) && wire.contains(demoted.basename) &&
+                  !wire.contains("PRIVATE_") && !wire.contains(marker + "hostile") && !wire.contains(BackgroundReply.marker))
+        }
+        let body = String(decoding: solo ?? Data(), as: UTF8.self)
+        check("\(tag) a legacy shell can contribute metadata without a synthetic user message",
+              body.contains("SHELL_SUMMARY") && body.contains(shell.pruneArchiveReferences[0].basename) &&
+              !body.contains(RoomDelivery.fallback))
+    }
+
+    private func silentRoomCeiling(_ manager: ConversationManager, _ batch: RoomDelivery, responses: Bool) async throws {
+        let tag = responses ? "responses" : "chat"
+        guard let actual = manager._testMessages.first(where: { $0.silentRoomOutcome }) else {
+            check("\(tag) missing real wake outcome", false)
+            return
+        }
+        let row = batch.rows[0]
+        var pairs: [Message] = []
+        for seq in 1...760 {
+            let wake = AssistantRoom.Message(seq: Int64(seq), id: UUID(), at: ASFixtures.now, from: row.from,
+                to: row.to, wake: true, text: "PRIVATE_WAKE")
+            pairs.append(RoomDelivery(recipient: batch.recipient, rows: [wake]).carrier)
+            var outcome = Message(role: actual.role, content: actual.content, timestamp: ASFixtures.now,
+                                  finalReasoning: .string("PRIVATE_REASONING"), measuredTokens: 900_000)
+            outcome.silentRoomOutcome = actual.silentRoomOutcome
+            outcome.responsesReplay = actual.responsesReplay
+            pairs.append(outcome)
+        }
+        let fresh = await roundFresh(history: pairs)
+        fresh.loadConversation()
+        fresh._testSetPromptMeasurement(nil, key: PruneSummaryRetention.emptyRenderKey)
+        let dir = FileManager.default.temporaryDirectory
+        func estimate(_ history: [Message]) async throws -> (Int, Int) {
+            let cost = try await fresh.openRouterService.activeTurnRequestEstimate(messages: history, rounds: [],
+                images: dir, documents: dir, tools: [], calendar: nil, email: nil, summaries: [], totalChunks: 0,
+                date: ASFixtures.now, deferred: [])
+            return (cost.tokens, cost.fixedTextTokens)
+        }
+        let empty = try await estimate([])
+        let cost = try await estimate(fresh._testMessages)
+        let plan = fresh.buildPrunePlan(for: fresh._testMessages, totalTokens: 90_000, targetTokens: 10_000,
+                                        protectedIndex: nil, providerIsLMStudio: false)
+        check("\(tag) dormant private reasoning cannot earn prune savings", plan.isEmpty)
+        server.script([text("ordinary reply", responses: responses)])
+        fresh._testStartTurn(for: user("short question"))
+        let idle = await fresh._testAwaitIdle()
+        let wire = requestBodies().first ?? ""
+        let body = server.completeRequests.first?.body ?? Data()
+        let items = ASFixtures.items(body)
+        check("\(tag) 760 silent outcomes add no framing and pass the 50k first-request guard",
+              cost == empty && fresh.configuredMaxContextTokens() == 50_000 && idle && requestBodies().count == 1 &&
+              wire.contains("short question") && !wire.contains("PRIVATE_") && !wire.contains(RoomDelivery.fallback) &&
+              !items.contains { ASFixtures.role($0) == "assistant" } && fresh._testMessages.last?.content == "ordinary reply")
+        let file = StoragePaths.dataRoot.appendingPathComponent("conversation.json")
+        let disk = try JSONDecoder().decode([Message].self, from: Data(contentsOf: file))
+        for rows in [fresh._testMessages, disk] {
+            let replies = rows.filter(\.silentRoomOutcome)
+            check("\(tag) solo request preserves every private wake and outcome",
+                  rows.compactMap(\.roomDelivery).count == 760 && replies.count == 760 &&
+                  replies.allSatisfy { $0.content == BackgroundReply.marker && $0.finalReasoning?.responsesString == "PRIVATE_REASONING" })
+        }
     }
 
     private func roomSoloBytes(_ service: OpenRouterService, _ batch: RoomDelivery, responses: Bool) async {

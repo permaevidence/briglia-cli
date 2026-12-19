@@ -147,7 +147,7 @@ final class BackgroundPruneJob {
     let planBoundary: Int
     let compressedIndices: [Int]
     let safeBoundary: Int
-    let anchor: Int
+    let anchor: Int?
     let manifestIDs: [UUID]
     let triggerMessageID: UUID?
     let snapshotRef: PruneArchiveReference
@@ -175,7 +175,7 @@ final class BackgroundPruneJob {
     init(historyGeneration: UInt64, freezeRunId: UUID?, site: BackgroundPruneSite,
          frozenPreimage: [Message], source: [Message], summaryRounds: [ToolInteraction],
          planActions: [BackgroundPrunePlanAction], planBoundary: Int, compressedIndices: [Int],
-         safeBoundary: Int, anchor: Int, manifestIDs: [UUID], triggerMessageID: UUID?,
+         safeBoundary: Int, anchor: Int?, manifestIDs: [UUID], triggerMessageID: UUID?,
          snapshotRef: PruneArchiveReference, totalTokens: Int, targetTokens: Int,
          deadline: ContinuousClock.Instant) {
         self.id = UUID()

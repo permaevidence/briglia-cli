@@ -40,6 +40,7 @@ extension ConversationManager {
             // What is on disk, before any load-time cleanup below (a failed
             // cleanup save leaves the disk content as the committed view).
             committedMessages = messages
+            messages = RoomConversation.identifyingOutcomes(messages)
             noteHistoryLoaded()
             var dirty = false
             // Cleanup old compact tool logs from previous runs to keep context lean.

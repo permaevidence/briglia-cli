@@ -169,7 +169,7 @@ struct ActiveTurnBudget {
         RoomRequestProjection.currentMessage(message).map(projectedMessage) ?? 0
     }
     fileprivate static func projectedMessage(_ message: Message) -> Int {
-        var n = text(message.roomPromptText) + 64 + message.toolInteractions.reduce(0) { $0 + projectedRound($1) }
+        var n = fixedText(message) + message.toolInteractions.reduce(0) { $0 + projectedRound($1) }
         n += message.mediaFileCount * (message.mediaPruned ? 256 : 8192)
         n += readable(message.finalReasoning) + readable(message.finalReasoningDetails)
         if message.responsesReplay != nil { n += 8192 }
@@ -179,6 +179,9 @@ struct ActiveTurnBudget {
         n += message.renderedPruneArchiveReferences.reduce(0) { $0 + text($1.promptText) }
         n += message.demotedSummaryNotes.reduce(0) { $0 + text($1) }
         return n
+    }
+    fileprivate static func fixedText(_ message: Message) -> Int {
+        RoomConversation.skipsBody(message) ? 0 : text(message.roomPromptText) + 64
     }
     /// Allowance for the summary that replaces a compacted prefix; `fixed`
     /// includes it. It covers the largest accepted summary
@@ -283,8 +286,8 @@ extension OpenRouterService {
         // without a provider measurement they cannot establish an overflow.
         let projection = roomProjection ?? RoomRequestProjection(
             owner: RoomDelivery.owner(for: tools), includeCalls: persona?.room != nil)
-        let visible = messages.compactMap(projection.message)
-        let fixedText = fixed + visible.reduce(0) { $0 + ActiveTurnBudget.text($1.roomPromptText) + 64 }
+        let visible = projection.history(messages)
+        let fixedText = fixed + visible.reduce(0) { $0 + ActiveTurnBudget.fixedText($1) }
         let historyCost = visible.reduce(0) { $0 + ActiveTurnBudget.projectedMessage($1) }
         let roundCost = rounds.compactMap(projection.round).reduce(0) { $0 + ActiveTurnBudget.projectedRound($1) }
         return (fixed + historyCost + roundCost, fixedText, scope)

@@ -1136,8 +1136,11 @@ actor OpenRouterService {
         // exposed as harness metadata beside the message, never as a prefix
         // on the assistant text (a prefix teaches the model to imitate it).
         // Tool run logs are system metadata, not replies.
-        if message.role == .assistant, !message.content.hasPrefix("[TOOL RUN LOG") {
+        if message.role == .assistant, !RoomConversation.skipsBody(message), !message.content.hasPrefix("[TOOL RUN LOG") {
             lines.append(Chronology.assistantReplyTimeLine(message.timestamp))
+        }
+        if RoomConversation.carrier(message), let active = message.activeTurnCompaction {
+            lines.append(active.promptText)
         }
 
         if !message.downloadedDocumentFileNames.isEmpty {

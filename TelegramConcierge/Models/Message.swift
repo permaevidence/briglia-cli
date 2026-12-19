@@ -143,6 +143,9 @@ struct Message: Identifiable, Codable, Equatable {
     // Default `.userText` means the user actually typed this and it must NEVER be compressed.
     var kind: MessageKind
     var roomDelivery: RoomDelivery? = nil
+    // The trigger may leave history before its reply. This describes only
+    // the final response, never the tools or metadata sharing this row.
+    var silentRoomOutcome = false
 
     // Transport the message arrived on (user messages) — the turn's replies are
     // routed back to this address. nil for legacy messages and synthetic
@@ -183,7 +186,8 @@ struct Message: Identifiable, Codable, Equatable {
 
     private var projectedTokenCount: Int {
         if let measured = measuredTokens { return measured }
-        var tokens = max(roomPromptText.count / 4, 1) + renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
+        var tokens = RoomConversation.skipsBody(self) ? 0 : max(roomPromptText.count / 4, 1)
+        tokens += renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         tokens += demotedSummaryNotes.reduce(0) { $0 + $1.count / 4 }
         if let prunedContextSummary, !prunedContextSummary.isEmpty {
             tokens += prunedContextSummary.count / 4
@@ -293,6 +297,7 @@ struct Message: Identifiable, Codable, Equatable {
     
     enum CodingKeys: String, CodingKey {
         case roomDelivery
+        case silentRoomOutcome
         case responsesReplay, pruneArchiveReferences, activeTurnCompaction
         case id, role, content, timestamp
         // New array fields
@@ -430,6 +435,9 @@ struct Message: Identifiable, Codable, Equatable {
         // Origin channel (new field, nil for old stored messages → falls back
         // to the last active channel at send time).
         originChannel = try? container.decodeIfPresent(ChannelAddress.self, forKey: .originChannel)
+        if role == .assistant, content == BackgroundReply.marker || content.isEmpty {
+            silentRoomOutcome = (try? container.decode(Bool.self, forKey: .silentRoomOutcome)) == true
+        }
         if role == .user, container.contains(.roomDelivery),
            (try? container.decodeNil(forKey: .roomDelivery)) != true {
             // Even a broken room payload or an unknown kind must never fall
@@ -499,6 +507,7 @@ struct Message: Identifiable, Codable, Equatable {
         }
         try container.encodeIfPresent(originChannel, forKey: .originChannel)
         try container.encodeIfPresent(roomDelivery, forKey: .roomDelivery)
+        if silentRoomOutcome { try container.encode(true, forKey: .silentRoomOutcome) }
     }
 
     // Manual Equatable — excludes toolInteractions (ToolInteraction is not Equatable)
@@ -525,6 +534,7 @@ struct Message: Identifiable, Codable, Equatable {
         lhs.demotedPruneSummaries == rhs.demotedPruneSummaries &&
         lhs.activeTurnCompaction == rhs.activeTurnCompaction &&
         lhs.providerRejectedImageFileNames == rhs.providerRejectedImageFileNames &&
-        lhs.kind == rhs.kind && lhs.roomDelivery == rhs.roomDelivery
+        lhs.kind == rhs.kind && lhs.roomDelivery == rhs.roomDelivery &&
+        lhs.silentRoomOutcome == rhs.silentRoomOutcome
     }
 }

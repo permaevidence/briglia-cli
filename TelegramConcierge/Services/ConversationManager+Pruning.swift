@@ -333,8 +333,8 @@ extension ConversationManager {
     }
 
     func estimatedPromptTokens(for message: Message, isLMStudio: Bool? = nil) -> Int {
-        guard RoomRequestProjection.visible(message) else { return 0 }
-        var tokens = max(message.roomPromptText.count / 4 + 1, 1)
+        guard let message = RoomRequestProjection.currentMessage(message) else { return 0 }
+        var tokens = RoomConversation.skipsBody(message) ? 0 : max(message.roomPromptText.count / 4 + 1, 1)
         tokens += message.activeTurnCompaction.map { ActiveTurnBudget.text($0.promptText) } ?? 0
         tokens += prunedContextSummaryTokens(for: message) + message.renderedPruneArchiveReferences.reduce(0) { $0 + $1.promptText.count / 4 }
         // Replayed final-response reasoning costs prompt tokens; keep the
@@ -440,6 +440,7 @@ extension ConversationManager {
     /// (character-based; reasoning has no measured delta of its own).
     func estimatedFinalReasoningTokens(_ message: Message) -> Int {
         guard message.hasFinalReasoningPayload else { return 0 }
+        if message.silentRoomOutcome, RoomTool.current == nil { return 0 }
         var chars = 0
         if let reasoning = message.finalReasoning { chars += jsonValueCharacterCount(reasoning) }
         if let details = message.finalReasoningDetails { chars += jsonValueCharacterCount(details) }
@@ -543,7 +544,9 @@ extension ConversationManager {
         var totalTokens = initialTotalTokens
         var actions: [PruneAction] = []
         var pruningBoundary = 0
-        let roomOwner = sourceMessages.contains(where: { $0.roomDelivery != nil }) ? RoomTool.current?.owner : nil
+        let sourceMessages = RoomConversation.identifyingOutcomes(sourceMessages)
+        let roomOwner = sourceMessages.contains(where: RoomConversation.hasRoom) ? RoomTool.current?.owner : nil
+        let projection = RoomRequestProjection(owner: roomOwner)
 
         for i in 0..<sourceMessages.count {
             guard totalTokens > targetTokens else { break }
@@ -556,11 +559,15 @@ extension ConversationManager {
                 continue
             }
 
-            if sourceMessages[i].role == .assistant
-                && (!sourceMessages[i].toolInteractions.isEmpty || sourceMessages[i].hasFinalReasoningPayload || sourceMessages[i].activeTurnCompaction != nil) {
-                let savedTokens = toolTokensForMessage(sourceMessages[i], isLMStudio: providerIsLMStudio)
-                    + estimatedFinalReasoningTokens(sourceMessages[i])
-                    + (sourceMessages[i].activeTurnCompaction.map { ActiveTurnBudget.text($0.promptText) } ?? 0)
+            guard let visible = projection.message(sourceMessages[i]) else { continue }
+            // A silent reply has no ordinary final text. Its existing
+            // active summary stays intact alongside any new metadata.
+            let active = visible.silentRoomOutcome ? nil : visible.activeTurnCompaction
+            if visible.role == .assistant
+                && (!visible.toolInteractions.isEmpty || visible.hasFinalReasoningPayload || active != nil) {
+                let savedTokens = toolTokensForMessage(visible, isLMStudio: providerIsLMStudio)
+                    + estimatedFinalReasoningTokens(visible)
+                    + (active.map { ActiveTurnBudget.text($0.promptText) } ?? 0)
                 if savedTokens > 0 || !sourceMessages[i].toolInteractions.contains(where: RoomConversation.hasPeerRound) {
                     actions.append(.toolInteractions(index: i, savedTokens: savedTokens))
                     totalTokens -= savedTokens
@@ -607,9 +614,9 @@ extension ConversationManager {
         currentRounds: [ToolInteraction] = [], trigger: String, noSnapshot: Bool = false,
         summary: ([Message]) async -> String?
     ) async throws -> [Message] {
-        guard let anchor = pruneSummaryAnchorIndex(plan: plan, compressedIndices: compressedIndices, messageCount: source.count) else {
-            return source
-        }
+        let affected = plan.affectedIndices + compressedIndices
+        guard !affected.isEmpty, affected.allSatisfy(source.indices.contains) else { return source }
+        let anchor = pruneSummaryAnchorIndex(in: source, affected: affected)
         let roomTransfer = try beginRoomTransfer()
         let livePreimage = messages
         let sourceIDs = Set(source.map(\.id))
@@ -656,25 +663,12 @@ extension ConversationManager {
               try encoder.encode(Array(messages.prefix(livePreimage.count))) == preimageBytes else {
             throw PruneArchiveStore.Failure("Conversation changed during pruning; details remain intact. Retry at an idle boundary.")
         }
-        var candidateView = source
+        var candidateView = RoomConversation.identifyingOutcomes(source)
         applyPrunePlan(plan, to: &candidateView)
         _ = pruneCompressibleUserMessages(upToIndex: safeBoundary, in: &candidateView, selected: Set(compressedIndices))
         if plan.toolActionCount > 0 { pruneOldCompactToolLogs(in: &candidateView) }
-        let hadSummary = PruneSummaryRetention.isFullAnchor(candidateView[anchor])
-        var summaryParts = [candidateView[anchor].prunedContextSummary, text].compactMap { $0 }.filter { !$0.isEmpty }
-        if noSnapshot { summaryParts.append("Detailed history discarded by explicit /prune nosnapshot; no new snapshot was saved.") }
-        candidateView[anchor].prunedContextSummary = summaryParts.isEmpty ? nil : summaryParts.joined(separator: "\n\n")
-        if !(text ?? "").isEmpty || noSnapshot {
-            // Coverage of what this prune actually summarized: its manifest.
-            let fresh = Self.coverageRecordingDisabledForTesting ? nil
-                : PruneSummaryRetention.coverage(of: source, manifest: plan.affectedIndices + compressedIndices)
-            candidateView[anchor].prunedContextSummaryCoverage = PruneSummaryRetention.merged(
-                hadSummary: hadSummary, previous: candidateView[anchor].prunedContextSummaryCoverage, fresh: fresh)
-        }
-        if let reference { candidateView[anchor].pruneArchiveReferences.append(reference) }
-        if let measured = candidateView[anchor].measuredTokens {
-            candidateView[anchor].measuredTokens = measured + (reference?.promptText.count ?? 0) / 4
-        }
+        recordPruneSummary(text, reference: reference, anchor: anchor, source: source,
+                           affected: affected, in: &candidateView)
         if !noSnapshot {
             stubReference = prepareSummaryStubs(in: &candidateView, trigger: trigger)
         }
@@ -1269,7 +1263,7 @@ extension ConversationManager {
             return exchange != nil && combined.utf8.count <= CompactionSummaryPolicy.maxBytes ? combined : previous
         }
         let rounds = ordinary
-        let contextMessages = contextMessages.filter { !RoomConversation.carrier($0) }
+        let contextMessages = RoomConversation.visible(contextMessages)
         let selected: ProviderExecutionContext
         if let execution { selected = execution }
         else { selected = await openRouterService.executionContext(modelOverride: nil, providerOverride: nil,

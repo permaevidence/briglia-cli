@@ -9,7 +9,7 @@ extension OpenRouterService {
     ) async throws -> LLMResponse {
         let systemPrompt = conversation.systemPrompt
         let projection = RoomRequestProjection(owner: conversation.roomOwner)
-        let truncatedMessages = conversation.messages.compactMap(projection.message)
+        let truncatedMessages = projection.history(conversation.messages)
         let imagesDirectory = conversation.imagesDirectory
         let documentsDirectory = conversation.documentsDirectory
         let toolResultMessages = conversation.toolResultMessages?.compactMap(projection.round)
@@ -98,6 +98,13 @@ extension OpenRouterService {
                 // Interactions were pruned — emit the compact log as system
                 // context (model-summarized tool output: untrusted-derived).
                 apiMessages.append(OpenRouterAPIMessage(role: "system", content: .text(MarkerNeutralizer.escape(compactLog))))
+            }
+
+            if RoomConversation.skipsBody(message) {
+                if let note = await historyMetadataNote(for: message) {
+                    apiMessages.append(OpenRouterAPIMessage(role: "system", content: .text(MarkerNeutralizer.escape(note))))
+                }
+                continue
             }
 
             // Day header on the first message and on a change of day (plus an

@@ -35,7 +35,10 @@ extension ComposedHistory {
         } else if messages.contains(where: RoomConversation.hasRoom) || rounds.contains(where: RoomConversation.hasPeerRound) {
             // Even before the first published section, a live measurement
             // includes deliveries and reads that a solo request omits.
-            key = ResponsesReplayEnvelope.hash(Data("solo:\(renderKey)".utf8))
+            // Older solo requests still replayed silent outcomes.
+            let prefix = RoomConversation.identifyingOutcomes(messages).contains(where: \.silentRoomOutcome)
+                ? "solo-silent" : "solo"
+            key = ResponsesReplayEnvelope.hash(Data("\(prefix):\(renderKey)".utf8))
         } else {
             return self
         }

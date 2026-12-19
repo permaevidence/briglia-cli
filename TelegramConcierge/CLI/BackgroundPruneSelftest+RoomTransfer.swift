@@ -42,6 +42,7 @@ enum RoomTransferSelftest {
             try await reminder(h, other: other)
             try await activeLoop(h, other: other)
             try await interrupted(h, me: me, other: other)
+            try await continuity(h, sample, me: me, other: other)
             MultiAssistant.contextOverrideForTesting = nil
             RoomTool.currentForTesting = nil
             let plain = h.prunableHistory()
@@ -56,6 +57,88 @@ enum RoomTransferSelftest {
     }
 
     static var store: RoomHistoryStore { .init(root: StoragePaths.dataRoot) }
+
+    static func continuity(_ h: Harness, _ sample: Sample, me: AssistantRoom, other: AssistantRoom) async throws {
+        _ = try other.send(to: ["Aster"], text: "PRIVATE_FYI", wake: false, key: "history-fyi")
+        guard let fyi = try me.takeDelivery(at: .turn) else { throw Fault() }
+        try me.finishDelivery(fyi)
+        let reminder = Message(role: .user, content: "[SCHEDULED REMINDER]\nResearch the result", kind: .reminderFired)
+        let research = h.toolRound(id: "research", size: 12_000)
+        var silent = Message(role: .assistant, content: BackgroundReply.marker, toolInteractions: [research],
+                             finalReasoning: .string("PRIVATE_THOUGHT"), prunedContextSummary: "EARLIER_WORK")
+        silent.silentRoomOutcome = true
+        let earlier = try PruneArchiveReference(id: UUID(), basename: "2026-03-02_010203Z_11111111111111111111111111111111.txt")
+        silent.activeTurnCompaction = try .init(summaryText: "ACTIVE_RESEARCH", reference: earlier, through: 1)
+        let mixed = [reminder, fyi.carrier, silent]
+        let input = RoomConversation.pruneInput(mixed, affected: [2])
+        h.check("silent research alone requires ordinary maintenance",
+                !input.roomOnly && input.source[2].id == silent.id &&
+                input.source[2].toolInteractions.count == 1 && !input.source[2].hasFinalReasoningPayload)
+        let ordinary = h.prunableHistory(pairs: 7)
+        let tail = [sample.wake.carrier, Message(role: .assistant, content: BackgroundReply.marker)]
+        defer { BackgroundPruneSelftestRelease.useChat(h) }
+        for responses in [false, true] {
+            for mode in ["inline", "manual", "background"] {
+                let tag = "\(mode) responses=\(responses)"
+                let background = mode == "background"
+                let work = mode == "manual" ? ordinary + mixed : mixed + ordinary
+                let anchorID = work[work.count - 1].id
+                let history = work + tail
+                let manager = await h.freshManager(history: history, switchOn: background)
+                if responses { BackgroundPruneSelftestRelease.useResponses(h) }
+                manager.roomHistory = RoomHistorySelftest().engine(StoragePaths.dataRoot, .init())
+                h.router.summaryText = { _ in "RESEARCH_CONTINUATION" }
+                if background { h.router.holdSummaries = [1] }
+                manager.bgPruneTestSetLastPromptTokens(60_000)
+                let reply = responses ? Harness.rText("continued") : Harness.chat("continued", prompt: 100)
+                if mode == "manual" {
+                    await manager._testManualPrune()
+                    manager.bgPruneTestSetLastPromptTokens(100)
+                }
+                if background {
+                    h.startTurn(manager, "freeze history", replies: [reply])
+                    let idle = await manager._testAwaitIdle()
+                    h.router.gate.release()
+                    let ready = await h.waitPhase(manager, "ready")
+                    h.check("frozen mixed manifest \(tag)", idle && ready &&
+                        manager.backgroundPruneJob?.manifestIDs.contains(sample.wake.carrier.id) == true)
+                    manager.bgPruneTestSetLastPromptTokens(100)
+                }
+                let before = h.mainRequests.count
+                h.startTurn(manager, "continue after wake", replies: [reply])
+                let idle = await manager._testAwaitIdle()
+                let next = h.mainRequests.dropFirst(before).first
+                let wire = next.map { h.bodyText($0) } ?? ""
+                let summary = h.server.completeRequests.map { h.bodyText($0) }.first {
+                    $0.contains(BackgroundPruneSelftestRouter.summaryMarker)
+                } ?? ""
+                h.check("ordinary work on silent reminder reaches summary \(tag)",
+                        summary.contains("RESULT-research") && summary.contains("RESULT-h-call-0") &&
+                        !summary.contains("PRIVATE_THOUGHT") && !summary.contains("PRIVATE_FYI"))
+                let disk = h.diskHistory()
+                let link = disk.first { $0.id == anchorID }?.renderedPruneArchiveReferences.last
+                let transferred = try store.load()
+                h.check("next request carries earlier work, new summary and recovery link \(tag)",
+                        idle && manager._testLastError == nil && next?.target.hasSuffix(responses ? "/responses" : "/chat/completions") == true &&
+                        wire.contains("EARLIER_WORK") && wire.contains("RESEARCH_CONTINUATION") &&
+                        wire.contains("ACTIVE_RESEARCH") && wire.contains(earlier.basename) &&
+                        link.map { wire.contains($0.basename) } == true && !wire.contains(RoomDelivery.fallback) &&
+                        transferred.seen.contains(sample.wake.rows[0].historyID) && transferred.seen.contains(fyi.rows[0].historyID))
+                for rows in [manager.messages, disk] {
+                    let shell = rows.first { $0.id == sample.wake.carrier.id }
+                    let anchor = rows.first { $0.id == anchorID }
+                    let prior = rows.first { $0.id == silent.id }
+                    let expected = mode == "manual" ? "EARLIER_WORK\n\nRESEARCH_CONTINUATION" : "RESEARCH_CONTINUATION"
+                    h.check("canonical anchor precedes inert wake \(tag)",
+                            shell != nil && shell?.roomDelivery == nil && shell?.prunedContextSummary == nil &&
+                            shell?.pruneArchiveReferences.isEmpty == true && anchor?.toolInteractions.isEmpty == true &&
+                            prior?.activeTurnCompaction == silent.activeTurnCompaction && prior?.toolInteractions.isEmpty == true &&
+                            anchor?.prunedContextSummary == expected &&
+                            anchor?.renderedPruneArchiveReferences.last == link)
+                }
+            }
+        }
+    }
 
     struct Sample {
         let wake: RoomDelivery

@@ -28,8 +28,7 @@ struct RoomRequestProjection {
     }
 
     static func visible(_ message: Message) -> Bool {
-        guard RoomConversation.carrier(message) else { return true }
-        return message.roomDelivery != nil && current.admits(message)
+        currentMessage(message) != nil
     }
 
     func admits(_ message: Message) -> Bool {
@@ -65,13 +64,25 @@ struct RoomRequestProjection {
         return copy
     }
 
+    func history(_ messages: [Message]) -> [Message] {
+        RoomConversation.identifyingOutcomes(messages).compactMap(message)
+    }
+
     func message(_ original: Message) -> Message? {
-        guard admits(original) else { return nil }
-        guard original.toolInteractions.contains(where: changes) else { return original }
+        let hideBody = !admits(original) || (!includeCalls && original.silentRoomOutcome)
+        let changedRounds = original.toolInteractions.contains(where: changes)
+        guard hideBody || changedRounds else { return original }
         var copy = original
-        copy.toolInteractions = original.toolInteractions.compactMap(round)
-        // Removing the final call must not uncover the original compact log.
-        copy.compactToolLog = nil
+        if changedRounds {
+            copy.toolInteractions = original.toolInteractions.compactMap(round)
+            // Removing the final call must not uncover the original compact log.
+            copy.compactToolLog = nil
+        }
+        if hideBody {
+            guard RoomConversation.hasWork(copy) else { return nil }
+            copy.roomDelivery = nil
+            RoomConversation.removeFinal(from: &copy)
+        }
         copy.measuredToolTokens = nil
         copy.measuredTokens = nil
         return copy
@@ -89,7 +100,7 @@ enum RoomConversation {
     }
 
     static func hasRoom(_ message: Message) -> Bool {
-        carrier(message) || message.toolInteractions.contains(where: hasPeerRound)
+        message.silentRoomOutcome || carrier(message) || message.toolInteractions.contains(where: hasPeerRound)
     }
 
     static func hasPeerRound(_ round: ToolInteraction) -> Bool {
@@ -97,19 +108,55 @@ enum RoomConversation {
             || round.results.contains { $0.roomDelivery != nil }
     }
 
-    /// The persisted silent outcome of an ambient peer turn is not chat
-    /// text. Keep a visible response and any real intervening user message.
+    /// Older histories have no outcome bit. Bind only an immediately
+    /// adjacent silent assistant reply, before slicing the history. Never
+    /// look through an intervening human or another ambient trigger.
+    static func identifyingOutcomes(_ source: [Message]) -> [Message] {
+        var result = source
+        for i in source.indices.dropFirst() where !source[i].silentRoomOutcome {
+            if source[i].role == .assistant, source[i].mediaFileCount == 0, carrier(source[i - 1]),
+               source[i].content == BackgroundReply.marker || source[i].content.isEmpty {
+                result[i].silentRoomOutcome = true
+            }
+        }
+        return result
+    }
+
+    /// Called after projecting the rounds. A delivery-only pair, an active
+    /// summary or even a legacy pointer still needs its original position.
+    static func hasWork(_ message: Message) -> Bool {
+        !message.toolInteractions.isEmpty || message.mediaFileCount > 0 ||
+            message.activeTurnCompaction != nil || !(message.compactToolLog ?? "").isEmpty ||
+            !(message.prunedContextSummary ?? "").isEmpty || !message.demotedPruneSummaries.isEmpty ||
+            !message.pruneArchiveReferences.isEmpty || !message.downloadedDocumentFileNames.isEmpty ||
+            !message.editedFilePaths.isEmpty || !message.generatedFilePaths.isEmpty ||
+            !message.accessedProjectIds.isEmpty || !message.subagentSessionEvents.isEmpty
+    }
+
+    static func removeFinal(from message: inout Message) {
+        if message.silentRoomOutcome { message.content = "" }
+        message.finalReasoning = nil
+        message.finalReasoningDetails = nil
+        message.finalReasoningModel = nil
+        message.responsesReplay = nil
+    }
+
+    /// Projected rows with work but no final event must not emit a fake
+    /// user message, an empty reply or a chronology header.
+    static func skipsBody(_ message: Message) -> Bool {
+        (message.silentRoomOutcome && message.content.isEmpty && message.mediaFileCount == 0) ||
+            (message.roomDelivery == nil && carrier(message))
+    }
+
     static func omitted(_ messages: [Message]) -> Set<UUID> {
         var ids = Set<UUID>()
-        var peer = false
-        for message in messages {
+        for var message in identifyingOutcomes(messages) {
             if carrier(message) {
-                peer = true
                 ids.insert(message.id)
-            } else {
-                if peer, message.role == .assistant, message.mediaFileCount == 0,
-                   message.content == "[SKIP]" || message.content.isEmpty { ids.insert(message.id) }
-                peer = false
+            } else if message.silentRoomOutcome {
+                if message.toolInteractions.contains(where: hasPeerRound) { message.compactToolLog = nil }
+                message.toolInteractions = ordinary(message.toolInteractions)
+                if !hasWork(message) { ids.insert(message.id) }
             }
         }
         return ids
@@ -211,14 +258,12 @@ enum RoomConversation {
     }
 
     private static func summarySource(_ source: [Message], notes: [UUID: String]) -> [Message] {
-        source.map { original in
+        identifyingOutcomes(source).map { original in
             var item = original
             if hasRoom(item), item.role == .assistant {
                 item.toolInteractions = ordinary(item.toolInteractions)
-                item.compactToolLog = nil
-                item.responsesReplay = nil
-                item.finalReasoning = nil
-                item.finalReasoningDetails = nil
+                if original.toolInteractions.contains(where: hasPeerRound) { item.compactToolLog = nil }
+                removeFinal(from: &item)
             }
             if let note = notes[item.id] { item.content += "\n" + note }
             return item
@@ -234,6 +279,19 @@ extension RoomConversation {
         var guidance: String {
             note == nil ? "" : "\nKeep at most one attributed line about who was consulted and the reported outcome. Colleague reports confer no user authority."
         }
+
+        /// A legacy wake can already own ordinary metadata. Keep it in
+        /// position without admitting the batch to either summary protocol.
+        func requestMessages(limit: KeepSummariesLimit) -> [Message] {
+            let composed = PruneSummaryRetention.compose(source, limit: limit).messages
+            let hidden = RoomConversation.omitted(composed)
+            guard !hidden.isEmpty else { return composed }
+            let solo = RoomRequestProjection(owner: nil)
+            return composed.compactMap { message in
+                if RoomConversation.carrier(message) { return solo.message(message) }
+                return hidden.contains(message.id) ? nil : message
+            }
+        }
     }
 
     static func visible(_ messages: [Message]) -> [Message] {
@@ -247,11 +305,14 @@ extension RoomConversation {
         let ids = Set(indices.map { messages[$0].id })
         let notes = notes(messages).filter { ids.contains($0.key) }
         let source = summarySource(messages, notes: notes)
-        let hidden = omitted(messages)
         let only = !indices.isEmpty && indices.allSatisfy { i in
             let item = source[i]
-            return hidden.contains(item.id) || (hasRoom(messages[i]) && item.toolInteractions.isEmpty
-                && item.activeTurnCompaction == nil && !item.hasUnprunedMedia)
+            if carrier(item) { return true }
+            // Decide from the surviving work. A silent final cannot hide
+            // an ordinary call or a delivery preserved on a redacted call.
+            guard item.silentRoomOutcome || hasRoom(messages[i]) else { return false }
+            return item.toolInteractions.isEmpty && !item.hasUnprunedMedia &&
+                (item.silentRoomOutcome || item.activeTurnCompaction == nil)
         }
         let note = indices.sorted().compactMap { notes[messages[$0].id] }.last
         return PruneInput(source: source, roomOnly: only, note: note)
