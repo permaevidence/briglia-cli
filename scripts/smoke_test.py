@@ -1207,6 +1207,24 @@ def _section_ambient_status():
           (result.stdout + result.stderr)[-2500:])
 
 
+@section("room")
+def _section_room():
+    result = run_selftest([os.path.abspath(ADA), "__room-selftest"], capture_output=True,
+                          text=True, timeout=600)
+    check("room-selftest", result.returncode == 0
+          and result.stdout.splitlines()[-1:] == ["Room selftest passed"],
+          f"rc={result.returncode} stdout={result.stdout[-2500:]!r} stderr={result.stderr[-2500:]!r}")
+
+
+@section("room-history")
+def _section_room_history():
+    result = run_selftest([os.path.abspath(ADA), "__room-history-selftest"], capture_output=True,
+                          text=True, timeout=600)
+    check("room-history-selftest", result.returncode == 0
+          and result.stdout.splitlines()[-1:] == ["Room history checks passed"],
+          f"rc={result.returncode} stdout={result.stdout[-2500:]!r} stderr={result.stderr[-2500:]!r}")
+
+
 @section("cache-boundary")
 def _section_cache_boundary():
     # 3c5-quater-octies. Cache-boundary continuity of consecutive real
