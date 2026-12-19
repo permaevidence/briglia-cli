@@ -787,6 +787,7 @@ extension ConversationManager {
         let destination = destinationDirectory
             .appendingPathComponent("\(baseName)-\(formatter.string(from: Date())).\(MindExportService.fileExtension)")
         do {
+            try roomHistory?.prepareForMindExport()
             try await MindExportService.shared.exportMind(to: destination, scope: scope)
             var sizeNote = ""
             if let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),

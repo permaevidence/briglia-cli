@@ -138,17 +138,17 @@ extension MidturnHarness {
     }
 
     private func roomSoloBytes(_ service: OpenRouterService, _ batch: RoomDelivery, responses: Bool) async {
-        let context = ASHarness.context(.openAICompatible,
+        let context = ASFixtures.context(.openAICompatible,
             endpoint: responses ? "https://fixture.invalid/v1" : "https://fixture.invalid/v1/chat/completions",
             model: "fixture-model", wire: responses ? .responses : .chatCompletions, profile: "custom")
         let human = user("same human question")
-        let round = ASHarness.round(1)
+        let round = ASFixtures.round(1)
         var annotated = round
         annotated.results[0].roomDelivery = batch
-        let plain = ASHarness.conversation([human], rounds: [round], omitAmbient: true)
-        let replay = ASHarness.conversation([batch.carrier, human], rounds: [annotated], omitAmbient: true)
-        let original = await ASHarness.capture(service, plain, context)
-        let actual = await ASHarness.capture(service, replay, context)
+        let plain = ASFixtures.conversation([human], rounds: [round], omitAmbient: true)
+        let replay = ASFixtures.conversation([batch.carrier, human], rounds: [annotated], omitAmbient: true)
+        let original = await ASFixtures.capture(service, plain, context)
+        let actual = await ASFixtures.capture(service, replay, context)
         check("solo request bytes unchanged with dormant peer history (responses=\(responses))",
               original != nil && actual == original)
     }

@@ -717,7 +717,7 @@ extension ConversationManager {
         // pre-wipe sessions, including any suspended model completion.
         let history = roomHistory ?? RoomHistory(archive: archiveService)
         roomHistory = history
-        do { try await history.wipe() }
+        do { try history.wipe() }
         catch { failures.append("private room archive could not be erased — retry /deleteuserdata") }
         do {
             let room = try MindRoomMemory.local()
@@ -1435,7 +1435,9 @@ extension ConversationManager {
         // point through the final apply or rollback, no old writer may
         // publish into the replacement archive.
         let history = roomHistory
-        await history?.suspendForReplacement()
+        let confirmedBreak = history?.pendingCommit?.breakID
+        let uncertainWrite = history?.unconfirmedWrite
+        history?.suspendForReplacement()
         await discardPreImportBackgroundOutputs()
         var holdsRoomUndo = false
         do {
@@ -1450,7 +1452,7 @@ extension ConversationManager {
             // predate them).
             try resetEarlyWakeStateForReplacedHistory()
             if holdsRoomUndo {
-                try await history?.resumeAfterReplacement()
+                try history?.resumeAfterReplacement()
                 try MindRoomReplacement.commit()
             }
         } catch {
@@ -1461,18 +1463,18 @@ extension ConversationManager {
             await MindExportService.shared.discardStagedMind(staged)
             do {
                 if holdsRoomUndo {
-                    await history?.suspendForReplacement()
+                    history?.suspendForReplacement()
                     try MindRoomReplacement.recover()
                 }
                 try MindRoomReplacement.requireReady()
-                try await history?.resumeAfterReplacement()
+                try history?.resumeAfterRollback(confirmed: confirmedBreak, uncertain: uncertainWrite)
             } catch {
                 return .failedApply(MindRoomMemory.Problem.rollback.localizedDescription)
             }
             return .failedApply(error.localizedDescription)
         }
         if !holdsRoomUndo {
-            do { try await history?.resumeAfterReplacement() }
+            do { try history?.resumeAfterReplacement() }
             catch { return .failedApply("The restored room archive could not be opened. Check storage and restart Briglia.") }
         }
         await reloadAfterMindRestore()

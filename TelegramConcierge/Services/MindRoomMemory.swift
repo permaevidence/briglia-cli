@@ -9,7 +9,7 @@ struct MindRoomMemory {
     let raw: AssistantRoom.Backup?
 
     enum Problem: LocalizedError {
-        case wrongOwner, unavailable, invalid, rollback
+        case wrongOwner, unavailable, invalid, rollback, pendingTransfer
 
         var errorDescription: String? {
             switch self {
@@ -21,6 +21,8 @@ struct MindRoomMemory {
                 return "The backup's room history is incomplete or invalid."
             case .rollback:
                 return "Room memory recovery is incomplete. Check free space and permissions, then restart Briglia."
+            case .pendingTransfer:
+                return "Room history has an unfinished transfer. Restart this assistant to recover it before exporting."
             }
         }
     }
@@ -70,6 +72,11 @@ struct MindRoomMemory {
         let store = RoomHistoryStore(root: source)
         let archive = source.appendingPathComponent("archive")
         guard try Disk.exists(archive, directory: true) else { return }
+        // Offline exports have no manager to finish a transfer. Never copy
+        // a post-prune conversation with the pre-prune private index.
+        if try Disk.exists(store.folder, directory: true), try Disk.exists(store.transferURL) {
+            throw Problem.pendingTransfer
+        }
         let target = destination.appendingPathComponent("archive")
         try PrivateStorage.ensureDirectory(target)
         for name in try Disk.names(archive) where name.lowercased() != "room-history" {

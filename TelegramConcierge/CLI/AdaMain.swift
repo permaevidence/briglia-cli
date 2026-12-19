@@ -116,7 +116,7 @@ struct AdaCLI: AsyncParsableCommand {
                       PlaywrightSelftest.self,
                       SecretStoreSelftest.self, ReleaseSigningSelftest.self,
                       VerifyEnvelopeCommand.self, TestSignEnvelopeCommand.self, PackLabCommand.self,
-                      MindSelftest.self, SetupAPISelftest.self,
+                      MindSelftest.self, RoomMindTransferSelftest.self, SetupAPISelftest.self,
                       MigrationRunCommand.self, MigrationSelftest.self,
                       Migrate.self, MigrateProbe.self, MigrateGate.self,
                       AppChatSocketSelftest.self,

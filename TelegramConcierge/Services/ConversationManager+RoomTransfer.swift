@@ -60,6 +60,26 @@ struct RoomTransfer {
 }
 
 extension RoomHistory {
+    /// Under the export gate only the owning manager knows which writes
+    /// succeeded. Leave uncertain renames for normal restart recovery.
+    func prepareForMindExport() throws {
+        do { try flushCommit() }
+        catch { throw MindRoomMemory.Problem.pendingTransfer }
+        guard unconfirmedWrite == nil else { throw MindRoomMemory.Problem.pendingTransfer }
+    }
+
+    /// A failed import moves the original archive back, including its
+    /// journal. Recover the retry state only for that local transaction.
+    func resumeAfterRollback(confirmed: UUID?, uncertain: RoomHistoryStore.Intent.Witness?) throws {
+        try resumeAfterReplacement()
+        guard let intent = try store.pending() else { return }
+        if intent.breakID == confirmed {
+            pendingCommit = intent
+        } else {
+            unconfirmedWrite = uncertain
+        }
+    }
+
     /// Commit the private index before acknowledging the intent. Replaying a
     /// prune after the index rename uses its original break ID, so a delayed
     /// summary cannot become visible at an unrelated save.
