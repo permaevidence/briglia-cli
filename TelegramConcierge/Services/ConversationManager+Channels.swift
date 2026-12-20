@@ -298,8 +298,12 @@ extension ConversationManager {
         }
         // App history is the delivery. Wire answers count only after success,
         // and a send that suspended cannot answer a newer question.
-        if let question, activeRunId == runId, joinedUser?.run == runId, joinedUser?.message == question {
+        guard activeRunId == runId else { return }
+        if joinedUser?.run == runId {
+            guard joinedUser?.message == question else { return }
             joinedUser?.answered = true
+        } else if activeTurnTriggerMessage?.kind == .userText {
+            directUpdateRun = runId
         }
     }
 

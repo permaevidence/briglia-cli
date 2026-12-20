@@ -111,6 +111,9 @@ class ConversationManager: ObservableObject {
     /// The latest direct user delivery can have no origin address. Scope its
     /// immediate answer to both the run and the last message the model saw.
     var joinedUser: (run: UUID, message: UUID, answered: Bool)?
+    /// Progress delivered for the initiating user. Once a question joins,
+    /// only that question's own delivery counts.
+    var directUpdateRun: UUID?
 
     /// Background memory-maintenance work currently in flight, surfaced in the
     /// app chat so the user knows the app is busy (and mustn't be quit).

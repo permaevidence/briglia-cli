@@ -992,9 +992,10 @@ extension ConversationManager {
             
             var didMutateHistory = false
 
-            let answeringUser = userMessage.kind == .userText ||
-                (joinedUser?.run == runId && joinedUser?.answered == false)
-            let visible = BackgroundReply.visibleAnswer(response.finalText, answeringUser: answeringUser)
+            let joined = joinedUser?.run == runId ? joinedUser : nil
+            let visible = BackgroundReply.visibleAnswer(
+                response.finalText, answeringUser: userMessage.kind == .userText || joined?.answered == false,
+                deliveredUpdate: joined?.answered ?? (directUpdateRun == runId))
             let finalResponse = visible.map(capAssistantMessageForHistoryAndTelegram) ?? BackgroundReply.marker
             let downloadedFilenames = ToolExecutor.getPendingDownloadedFilenames()
             // Store measured token count on the user message that triggered this turn

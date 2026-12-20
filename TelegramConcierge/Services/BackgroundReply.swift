@@ -24,9 +24,11 @@ enum BackgroundReply {
     }
 
     /// nil means leave the continuation alone and record only the diagnostic.
-    static func visibleAnswer(_ text: String, answeringUser: Bool) -> String? {
-        if isMarker(text) || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return answeringUser ? missingAnswer : nil
+    static func visibleAnswer(_ text: String, answeringUser: Bool, deliveredUpdate: Bool = false) -> String? {
+        if isMarker(text) { return answeringUser ? missingAnswer : nil }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard answeringUser else { return nil }
+            return deliveredUpdate ? "The task ended without a final update." : missingAnswer
         }
         return text
     }

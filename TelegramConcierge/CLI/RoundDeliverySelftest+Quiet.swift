@@ -341,6 +341,86 @@ extension MidturnHarness {
         try await quietAnswer(sender, responses: responses, outcome: .failed)
         try await quietAnswer(sender, responses: responses, outcome: .newerQuestion)
         try await quietAnswer(sender, responses: responses, outcome: .marker)
+        try await quietDirect(responses: responses)
+        try await quietDirectJoin(responses: responses)
+    }
+
+    private func quietDirect(responses: Bool) async throws {
+        let manager = await roundFresh()
+        let wire = QuietTelegram()
+        await wire.install()
+        manager._svRegisterChannel(wire.service)
+        manager._svSetPairedChatId(nil)
+        manager.lastUserChannelAddress = nil
+        let telegram = ChannelAddress(kind: .telegram, chatId: "42")
+        let progress = "Checking the report."
+        let neutral = "The task ended without a final update."
+        let missing = BackgroundReply.missingAnswer
+        // Responses rejects empty output at decode time. Whitespace reaches
+        // the final-answer decision on both transports.
+        let blank = " \t\n"
+        let cases: [(id: String, origin: ChannelAddress?, update: String?, final: String,
+                     history: [String], delivered: [String])] = [
+            ("progress", telegram, progress, responses ? blank : "", [progress, neutral], [progress, neutral]),
+            ("nextRun", telegram, nil, blank, [missing], [missing]),
+            ("failed", telegram, progress, blank, [progress, missing], [missing]),
+            ("refused", telegram, "> [SKIP]", blank, [missing], [missing]),
+            ("noTarget", nil, progress, blank, [progress, missing], []),
+            ("app", ConversationManager.appChannelAddress, progress, blank, [progress, neutral], []),
+            ("literal", telegram, progress, "[SKIP]", [progress, missing], [progress, missing]),
+            ("rendered", telegram, progress, "### [SKIP]", [progress, missing], [progress, missing])
+        ]
+        // Keep the same manager so the first update cannot cover the next run.
+        for row in cases {
+            server.clear()
+            wire.refusedText = row.id == "failed" ? progress : nil
+            wire.attempts.removeAll()
+            wire.delivered.removeAll()
+            var script: [String] = []
+            if let update = row.update {
+                script.append(tools([(id: row.id, name: "mid_turn_message_user", args: ["text": update])],
+                                    responses: responses))
+            }
+            script.append(text(row.final, responses: responses))
+            server.script(script)
+            let start = manager.messages.count
+            await manager._testDispatchUser(Message(role: .user, content: "Check the report.", originChannel: row.origin))
+            let idle = await manager._testAwaitIdle()
+            let disk = try JSONDecoder().decode([Message].self, from: Data(contentsOf: manager.conversationFileURL))
+            let attempts = row.id == "failed" ? [progress, missing] : row.delivered
+            check("quiet direct \(row.id) wire and saved history (responses=\(responses))",
+                  idle && requestBodies().count == script.count && wire.attempts == attempts && wire.delivered == row.delivered &&
+                  [manager.messages, disk].allSatisfy { messages in
+                      messages.dropFirst(start).filter { $0.role == .assistant }.map(\.content) == row.history
+                  })
+        }
+    }
+
+    private func quietDirectJoin(responses: Bool) async throws {
+        let manager = await roundFresh()
+        let wire = SVRecordingChannel(kind: .telegram)
+        manager._svRegisterChannel(wire)
+        let telegram = ChannelAddress(kind: .telegram, chatId: "42")
+        let question = Message(role: .user, content: "Which line changed?", originChannel: telegram)
+        let progress = "Reading the report."
+        server.script([
+            tools([(id: "progress", name: "mid_turn_message_user", args: ["text": progress])], responses: responses),
+            text(" \n", responses: responses)
+        ])
+        wire.hold(call: 1)
+        await manager._testDispatchUser(Message(role: .user, content: "Check the report.", originChannel: telegram))
+        let suspended = await waitUntil { wire.hasStarted(call: 1) }
+        await manager._testDispatchUser(question)
+        wire.release(call: 1)
+        let idle = await manager._testAwaitIdle()
+        let joined = results(manager).flatMap(\.harnessAnnotations).flatMap(\.messages).map(\.sourceMessageId)
+        let expected = [progress, BackgroundReply.missingAnswer]
+        let disk = try JSONDecoder().decode([Message].self, from: Data(contentsOf: manager.conversationFileURL))
+        check("quiet direct suspended update cannot answer the next question (responses=\(responses))",
+              suspended && idle && joined == [question.id] && manager._testQueue.isEmpty &&
+              manager.joinedUser?.message == question.id && manager.joinedUser?.answered == false &&
+              requestBodies().count == 2 && wire.delivered == expected &&
+              [manager.messages, disk].allSatisfy { $0.filter { $0.role == .assistant }.map(\.content) == expected })
     }
 
     private func quietPriorInstruction(_ sender: AssistantRoom, _ root: URL, responses: Bool) async throws {
