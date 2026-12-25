@@ -82,6 +82,8 @@ final class ProfileHarness {
         e[AssistantProfile.experimentalKey] = "1"
         // `profiles add` leaves the new assistant off.
         e["BRIGLIA_TEST_ADD_ONLY"] = "1"
+        // No assistant downloads the browser tools: its tasks would wait for them.
+        e["BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP"] = "1"
         e[LandingZone.testRootKey] = root.appendingPathComponent("landing").path
         e[TruncationService.testSpillRootKey] = root.appendingPathComponent("tmp").path + "/"
         e[Prefs.testSuitePrefixKey] = Self.suitePrefix

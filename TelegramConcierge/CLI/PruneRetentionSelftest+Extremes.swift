@@ -101,6 +101,7 @@ extension RetentionHarness {
             env["XDG_DATA_HOME"] = root.appendingPathComponent("data").path
             env["XDG_STATE_HOME"] = root.appendingPathComponent("state").path
             env["XDG_CACHE_HOME"] = root.appendingPathComponent("cache").path
+            env["BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP"] = "1"
             let process = Process()
             process.executableURL = source
             process.arguments = ["chat"]

@@ -2182,6 +2182,7 @@ def _section_integrated():
     home = tempfile.mkdtemp(prefix="ada-smoke-")
     try:
         env = isolated_env(home)
+        env["BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP"] = "1"   # part 8 runs with the browser tools
         config_dir = os.path.join(home, ".config", "briglia")
         os.makedirs(config_dir, exist_ok=True)
         secrets = {
@@ -2477,6 +2478,7 @@ def _section_integrated():
             threading.Thread(target=llm.serve_forever, daemon=True).start()
 
             env = isolated_env(home)
+            env["BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP"] = "1"
             env["BRIGLIA_ENVELOPE_URL"] = f"http://127.0.0.1:{cdn_port}/manifest.sig.json"
             env["BRIGLIA_RELEASE_URL_PREFIX"] = f"http://127.0.0.1:{cdn_port}/dl/v{{version}}/"
             env["BRIGLIA_RELEASE_TEST_KEY"] = f"{test_key_id}:{test_pub_hex}"

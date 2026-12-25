@@ -73,19 +73,23 @@ enum HostContractPlacement {
                                               { _ = mkfifo($0, 0o644) }, { _ = mkfifo($0, 0) }, { _ = mkdir($0, 0o755) }]
             return things.map { refuses(folder(writable: writable, $0)) }
         }
-        func replaced(writable: Bool) -> [Bool] {
-            let place = folder(writable: writable)
-            guard case .acquired(let reader) = UpgradeFiles.holdInstallation(in: place) else { return [false] }
-            defer { reader.release() }
-            let before = reader.verifyName(), aside = base.appendingPathComponent("aside-\(writable)")
-            guard rename(place.path, aside.path) == 0 else { return [before, false] }
-            defer {
-                chmod(place.path, 0o755)
-                try? FileManager.default.removeItem(at: place)
-                _ = rename(aside.path, place.path)
+        /// Another folder takes the name while a reader holds the first one.
+        /// macOS 15 renames a folder only while the user may write in it, so
+        /// the right is there just for the rename.
+        func replaced(writable: Bool) -> (noticed: Bool, detail: String) {
+            let place = folder(writable: writable), aside = base.appendingPathComponent("aside-\(writable)")
+            func failed(_ step: String) -> (noticed: Bool, detail: String) {
+                (false, "the test itself could not \(step): \(String(cString: strerror(errno)))")
             }
-            guard mkdir(place.path, 0o755) == 0 else { return [before, false] }
-            return [before, !reader.verifyName()]
+            guard case .acquired(let reader) = UpgradeFiles.holdInstallation(in: place) else { return (false, "the folder was not held") }
+            defer { reader.release() }
+            let before = reader.verifyName()
+            guard chmod(place.path, 0o755) == 0 else { return failed("give the right to write") }
+            guard rename(place.path, aside.path) == 0 else { return failed("rename the folder") }
+            guard chmod(aside.path, writable ? 0o755 : 0o555) == 0 else { return failed("take the right to write away again") }
+            guard mkdir(place.path, 0o755) == 0 else { return failed("make the other folder") }
+            let after = reader.verifyName()
+            return (before && !after, "right before: \(before), still right after: \(after)")
         }
 
         let own = folder(writable: true)
@@ -98,7 +102,8 @@ enum HostContractPlacement {
                   holds(installed.appendingPathComponent(name), in: installed) && excludes(installed))
         let refused = wrong(writable: true)
         log.check("PL3 a link, a file with two names, a pipe or a folder at that name is refused", !refused.contains(false), "\(refused)")
-        log.check("PL4 a reader notices that the program's folder was replaced", replaced(writable: true) == [true, true])
+        let swapped = replaced(writable: true)
+        log.check("PL4 a reader notices that the program's folder was replaced", swapped.noticed, swapped.detail)
 
         guard geteuid() != 0 else {
             print("– PL5 to PL9 (a folder where the user may not write): NOT CHECKED AS ROOT, who may write everywhere")
@@ -116,6 +121,6 @@ enum HostContractPlacement {
         let faults = wrong(writable: false)
         log.check("PL8 there too, a link, a file with two names, a pipe or a folder at that name is refused", !faults.contains(false), "\(faults)")
         let away = replaced(writable: false)
-        log.check("PL9 there too, a reader notices that the program's folder was replaced", away == [true, true], "\(away)")
+        log.check("PL9 there too, a reader notices that the program's folder was replaced", away.noticed, away.detail)
     }
 }
