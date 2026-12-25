@@ -24,6 +24,7 @@ actor LSPClient {
 
     // Read state
     private var readBuffer = Data()
+    private var chunkContinuation: AsyncStream<Data>.Continuation?
 
     // Request correlation
     private var nextRequestId: Int = 1
@@ -76,17 +77,35 @@ actor LSPClient {
             Task { await self.handleTermination() }
         }
 
-        // stdout → actor-isolated ingest.
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        // stdout → actor-isolated ingest through one ordered stream, as in
+        // MCPClient. A task per chunk could run out of order: the framing
+        // then broke on a long answer and the client ended a healthy server.
+        //
+        // An empty read is the end of the pipe: the server is gone. The
+        // handler must go then too. Left in place it is called again at once,
+        // on a whole processor core, for as long as the registry keeps this
+        // client.
+        let (chunks, continuation) = AsyncStream<Data>.makeStream()
+        chunkContinuation = continuation
+        stdout.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
-            guard let self = self else { return }
-            Task { await self.ingest(data) }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                continuation.finish()
+                return
+            }
+            continuation.yield(data)
+        }
+        Task { [weak self] in
+            for await chunk in chunks {
+                guard let self else { break }
+                await self.ingest(chunk)
+            }
         }
 
-        // stderr → drain silently (could be piped to logs later).
+        // stderr → drain silently (could be piped to logs later), until its end.
         stderr.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
         }
 
         do {
@@ -158,6 +177,8 @@ actor LSPClient {
         process?.terminate()
         process = nil
         stdinHandle = nil
+        chunkContinuation?.finish()
+        chunkContinuation = nil
         isAlive = false
         isInitialized = false
     }

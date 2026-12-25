@@ -125,19 +125,22 @@ extension ProfileHarness {
         guard ensureExtra("gone", display: "Gone") else { check("remove: extra created", false); return }
         let config = configBase + "/briglia-profiles/gone", data = dataBase + "/briglia-profiles/gone"
         let homeGone = root.appendingPathComponent("home-gone").path
-        // Refused while its assistant runs; restored to active.
+        let first = run(["profiles", "remove", "default", "--yes", "--no-export"])
+        check("remove: the first assistant is never deleted", first.status == 2 && registryDoc()?.record("default") != nil, first.out)
         guard let running = startChild(["--profile", "gone", "__member-probe", "--assistant", "--hold", "20"]),
               running.waitFor(8, { $0.contains("\"uuid\"") }) else { check("remove: running assistant", false); return }
-        let refused = run(["profiles", "remove", "gone", "--yes"])
-        check("remove: refused while the assistant runs", refused.status != 0 && refused.out.contains("in use by a running assistant"), refused.out)
-        check("remove: refusal restores the record to active", registryDoc()?.record("gone")?.state == "active"
-              && registryDoc()?.record("gone")?.removingOp == nil && FileManager.default.fileExists(atPath: config))
-        // Stop: validated SIGTERM.
+        // Without its id typed nothing happens, not even a stop.
+        let cancelled = run(["profiles", "remove", "gone"])
+        check("remove: asks by name and does nothing without the typed id", cancelled.out.contains("Gone")
+              && registryDoc()?.record("gone")?.state == "active" && running.running
+              && FileManager.default.fileExists(atPath: config), cancelled.out)
+        // Stop: validated SIGTERM. The Terminal answers in the user's language.
+        let off = { (out: String) in out.contains("Turned off") || out.contains("Spento") }
         let stop = run(["profiles", "stop", "gone"])
         check("stop: signals the validated lease holder and waits for its lease to end",
-              stop.status == 0 && stop.out.contains("Stopped") && running.waitExit(10) != nil, stop.out)
+              stop.status == 0 && off(stop.out) && running.waitExit(10) != nil, stop.out)
         let again = run(["profiles", "stop", "gone"])
-        check("stop: nothing running → says so", again.out.contains("not running"), again.out)
+        check("stop: nothing running → it is off and stays off", again.status == 0 && off(again.out), again.out)
         // A forged sidecar (pid of an unrelated process) is never signalled.
         let sleeper = Process()
         sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -147,18 +150,25 @@ extension ProfileHarness {
             try? fake.update { $0.pid = sleeper.processIdentifier; $0.processStartTime = "forged" }
             let forged = run(["profiles", "stop", "gone"], extraEnv: ["BRIGLIA_TEST_STOP_WAIT": "1"])
             Thread.sleep(forTimeInterval: 0.3)
+            // It is named as the user knows it, with the name the commands take.
             check("stop: a sidecar whose pid is not the lease holder is refused, nothing signalled",
-                  forged.status != 0 && forged.out.contains("not the one that holds its lease") && sleeper.isRunning, forged.out)
+                  forged.status != 0 && forged.out.contains("‘Gone’ (gone)") && sleeper.isRunning, forged.out)
+            let kept = run(["profiles", "remove", "gone", "--yes", "--no-export"])
+            check("remove: an assistant that can't be stopped is not deleted", kept.status != 0 && sleeper.isRunning
+                  && registryDoc()?.record("gone")?.state == "active" && FileManager.default.fileExists(atPath: config), kept.out)
             fake.release()
         }
         if sleeper.isRunning { sleeper.terminate() }
-        // Mind export first (outside every lock), then removal.
+        // A running assistant is stopped, its memory exported (outside every
+        // lock), then removed.
+        guard let working = startChild(["--profile", "gone", "__member-probe", "--assistant", "--hold", "60"]),
+              working.waitFor(8, { $0.contains("\"uuid\"") }) else { check("remove: running assistant (2)", false); return }
         let exportDir = root.appendingPathComponent("exports", isDirectory: true)
         let removed = run(["profiles", "remove", "gone", "--yes", "--export-to", exportDir.path])
         let exported = (try? FileManager.default.contentsOfDirectory(atPath: exportDir.path)) ?? []
         check("remove: the memory export ran first (a .mind file of that assistant)",
               exported.contains { $0.hasPrefix("briglia-mind-gone-") }, "\(exported) \(removed.out)")
-        check("remove: removes the assistant", removed.status == 0 && registryDoc()?.record("gone") == nil, removed.out)
+        check("remove: stops the running assistant and removes it", removed.status == 0 && working.waitExit(10) != nil && registryDoc()?.record("gone") == nil, removed.out)
         check("remove: roots deleted, home folder kept and printed",
               !FileManager.default.fileExists(atPath: config) && !FileManager.default.fileExists(atPath: data)
               && FileManager.default.fileExists(atPath: homeGone) && removed.out.contains(homeGone), removed.out)
@@ -173,7 +183,8 @@ extension ProfileHarness {
         guard case .acquired(let foreign) = ProfileFileLock.take(opLock) else { return }
         mutateRegistry { d in if let i = d.index("gone") { d.records[i].state = "removing"; d.records[i].removingOp = "foreign-remover" } }
         let concurrent = run(["profiles", "remove", "gone", "--yes", "--no-export"])
-        check("remove: a second remover is refused while the first lives", concurrent.status != 0 && concurrent.out.contains("another removal"), concurrent.out)
+        check("remove: a second remover is refused while the first lives", concurrent.status != 0
+              && (concurrent.out.contains("another removal") || concurrent.out.contains("altra eliminazione")), concurrent.out)
         foreign.release()
         let resumed = run(["profiles", "remove", "gone", "--yes", "--no-export"])
         check("remove: resumes a dead remover's interrupted removal", resumed.status == 0 && registryDoc()?.record("gone") == nil, resumed.out)

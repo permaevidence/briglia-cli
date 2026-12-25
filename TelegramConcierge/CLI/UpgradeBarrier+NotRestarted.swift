@@ -33,16 +33,18 @@ extension UpgradeBarrier {
     /// Pure: the user-facing text (EN/IT).
     static func notRestartedText(names: [String], version: String, includesDefault: Bool) -> String {
         let list = names.map { "‘\($0)’" }.joined(separator: ", ")
-        let how: String
-        #if os(macOS)
-        how = includesDefault
-            ? "type `briglia` in a Terminal window (an extra assistant: Start on the Assistants page of `briglia menu`)"
-            : "press Start on the Assistants page of `briglia menu`"
-        #else
-        how = "open `briglia menu` and press Start"
-        #endif
-        return "⚠ After the update to \(version), \(list) did not restart by itself and is not running. To start it again, \(how). / "
-            + "Dopo l'aggiornamento a \(version), \(list) non si è riavviato da solo e non è in esecuzione: avvialo di nuovo."
+        var en = "press ‘Turn on’ on the Assistants page of `briglia menu`", it = "premi ‘Accendi’ nella pagina Assistenti di `briglia menu`"
+        if includesDefault {
+            #if os(macOS)
+            en = "type `briglia` in a Terminal window (another assistant: \(en))"
+            it = "scrivi `briglia` in una finestra del Terminale (un altro assistente: \(it))"
+            #else
+            en = "open `briglia menu` and press ‘Start’ (another assistant: \(en))"
+            it = "apri `briglia menu` e premi ‘Avvia’ (un altro assistente: \(it))"
+            #endif
+        }
+        return "⚠ After the update to \(version), \(list) did not restart by itself and is not running. To start it again, \(en). / "
+            + "Dopo l'aggiornamento a \(version), \(list) non si è riavviato da solo e non è in esecuzione. Per riavviarlo, \(it)."
     }
 
     /// Any live (or unidentifiable) assistant lease of `profile`.

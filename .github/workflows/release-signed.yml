@@ -128,7 +128,9 @@ jobs:
           VERSION: ${{ needs.authorize.outputs.version }}
         run: ./.github/scripts/stamp-version.sh "$VERSION"
       - name: Build
-        run: swift build -c release --force-resolved-versions
+        # -gnone (all three builds): no debug information. Nothing uses it, and
+        # with it the compiler needed 22 GiB on Linux x64 instead of 14.
+        run: swift build -c release --force-resolved-versions -Xswiftc -gnone
       - name: Release-artifact checks (development-only commands refuse; migration path answers)
         run: ./.github/scripts/check-release-artifact.sh .build/release/briglia
       - name: Package
@@ -167,7 +169,7 @@ jobs:
           VERSION: ${{ needs.authorize.outputs.version }}
         run: ./.github/scripts/stamp-version.sh "$VERSION"
       - name: Build (static Swift stdlib)
-        run: swift build -c release --static-swift-stdlib --force-resolved-versions
+        run: swift build -c release --static-swift-stdlib --force-resolved-versions -Xswiftc -gnone
       - name: Release-artifact checks (development-only commands refuse; migration path answers)
         run: ./.github/scripts/check-release-artifact.sh .build/release/briglia
       - name: Package
@@ -186,7 +188,8 @@ jobs:
     # GitHub-hosted native ARM runner — validated 2026-08-30 (4 CPU/16 GB,
     # release build 4m15s). QEMU fallback documented in the plan, §7.2.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    # An optimized build of the whole program takes close to an hour on four cores.
+    timeout-minutes: 120
     container: swift@sha256:159943c473b8d7c57fb18d1f0e9cd7f3b011f05511a39ee1f53ed92bc6cd13d9
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -208,7 +211,7 @@ jobs:
           VERSION: ${{ needs.authorize.outputs.version }}
         run: ./.github/scripts/stamp-version.sh "$VERSION"
       - name: Build (static Swift stdlib)
-        run: swift build -c release --static-swift-stdlib --force-resolved-versions
+        run: swift build -c release --static-swift-stdlib --force-resolved-versions -Xswiftc -gnone
       - name: Release-artifact checks (development-only commands refuse; migration path answers)
         run: ./.github/scripts/check-release-artifact.sh .build/release/briglia
       - name: Package

@@ -19,15 +19,16 @@ import Darwin
 ///
 /// The selection is made ONCE, by `ProfileBootstrap`, before ArgumentParser
 /// and before any storage/preferences/migration/logging static is touched
-/// (all of them are lazy). Stage 1 ships hidden: a non-default profile is
-/// accepted only while `BRIGLIA_EXPERIMENTAL_PROFILES=1` (plan D1).
+/// (all of them are lazy).
 enum AssistantProfile {
     static let defaultName = "default"
     /// Names that can never be an extra (plan §3.1).
     static let reservedNames: Set<String> = ["default", "all", "shared", "profiles"]
     /// The environment variable children inherit (§3.2).
     static let environmentKey = "BRIGLIA_PROFILE"
-    /// Stage-1 switch: without it every extra is refused (D1, hidden).
+    /// The switch of the time when extras were hidden. No longer needed; it
+    /// still turns coordination on (`CoordinationMode`) for old set-ups, and
+    /// children get it so that an older binary accepts an extra.
     static let experimentalKey = "BRIGLIA_EXPERIMENTAL_PROFILES"
     /// At most 8 assistants including default (D7).
     static let maxProfiles = 8
@@ -301,12 +302,13 @@ final class ProfileFileLock {
 
     /// Probe someone else's lease: acquired → dead (released at once);
     /// EWOULDBLOCK → live; anything else → unknown (fail closed). A missing
-    /// file is dead.
+    /// file is dead. An owner holds its lease alone, so probes share the lock:
+    /// two at the same moment must not take each other for the owner.
     static func probe(_ url: URL) -> Probe {
         let fd = open(url.path, O_RDWR | O_CLOEXEC)
         if fd < 0 { return errno == ENOENT ? .dead : .unknown }
         defer { close(fd) }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return .dead }
+        if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return .dead }
         return errno == EWOULDBLOCK ? .live : .unknown
     }
 }

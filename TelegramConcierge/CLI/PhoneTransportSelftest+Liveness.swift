@@ -579,6 +579,36 @@ extension PhoneTransportSelftest {
                     && written == 0 && !other.texts.contains(text),
                   "frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) waiting \(after.waiting) up \(after.relays[0].up) written \(written)")
 
+        // Whoever sends an answer that must not get lost is told whether
+        // a relay took it, and can send it again.
+        a = await peer()
+        set = a.set
+        func taken(_ text: String, _ allowed: Bool, stored: Bool, then end: Bool = false) async -> Bool? {
+            guard let answer = a.transmission(text, to: recipient, stored: stored) else { return nil }
+            let (handed, done) = AsyncStream<Bool>.makeStream()
+            a.set.transmit(answer, permission: PhonePermission(check: { allowed }), handed: { done.yield($0); done.finish() })
+            if end { a.set.shut() }
+            for await sent in handed { return sent }
+            return nil
+        }
+        // The real answers are stored ones.
+        for (stored, kind) in [(true, "stored"), (false, "unstored")] {
+            if !stored {
+                a = await peer()
+                set = a.set
+            }
+            let busy = await taken("\(kind) answer, its permission busy at the last look", false, stored: stored)
+            let waiting = await set.status().waiting
+            let again = await taken("\(kind) answer, sent again", true, stored: stored)
+            let arrived = await transportEventually(8) { other.texts.contains("\(kind) answer, sent again") }
+            let late = await taken("\(kind) answer, its set ended", true, stored: stored, then: true)
+            let shut = await taken("\(kind) answer, asked of an ended set", true, stored: stored)
+            log.check("PP44 a \(kind) answer is reported as taken once it is on its way, and as not taken when it was stopped: then nothing of it is left, and the next try arrives",
+                      busy == false && waiting == 0 && again == true && arrived && late != nil && shut == false
+                        && !other.texts.contains { $0.contains("busy at the last look") },
+                      "busy \(String(describing: busy)) waiting \(waiting) again \(String(describing: again)) arrived \(arrived) ended \(String(describing: late)) \(String(describing: shut))")
+        }
+
         // A start that was asked and not applied, then the end: nothing is dialled.
         let never = TransportPeer(endpoints, group.next(), clock, timing: patient)
         let connections = await server.currentStats().connections

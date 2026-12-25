@@ -64,10 +64,21 @@ enum UpgradeAuthority: Codable, Hashable {
             case .unreadable: return .unknown
             case .bytes(let data): bytes = data
             }
-            guard let stored = try? AssistantLink.storedPairings(bytes) else { return .unknown }
-            guard stored.wipe == wipe, let entry = stored.devices.first(where: { $0.key.hex == device }) else { return .revoked }
-            return self == Self.phone(entry, link: identity, epoch: epoch, wipe: wipe, switchEpoch: current) ? .valid : .revoked
+            guard let stored = try? AssistantLink.storedPairings(bytes),
+                  let through = try? AssistantLink.storedDelegations(bytes) else { return .unknown }
+            guard stored.wipe == wipe, let entry = (stored.devices + through).first(where: { $0.key.hex == device }),
+                  self == Self.phone(entry, link: identity, epoch: epoch, wipe: wipe, switchEpoch: current) else { return .revoked }
+            guard let association = entry.association else { return .valid }
+            return Self.listed(association, for: key.publicKey, by: PhoneExtraMembership.live(directory: StoragePaths.dataRoot))
         }
+    }
+
+    /// Another assistant knows a phone through the first one: it is paired as
+    /// long as the first one's list has it. A list that is just being written
+    /// or cannot be read is no "no".
+    static func listed(_ association: LinkAssociation, for key: LinkPublicKey, by membership: PhoneExtraMembership?) -> Validity {
+        guard let view = try? membership?.view(key: key, lockOwnStore: false) else { return .unknown }
+        return withExtendedLifetime(view) { view.authority.allows(association) ? .valid : .revoked }
     }
 }
 
@@ -129,7 +140,7 @@ extension UpgradeAuthority {
             // Unreadable settings cannot authorize a publication. Preserve
             // any uncertainty from a write once the critical section began.
             if entered { throw error }
-            if error is KeychainHelper.StoreDamagedError { throw UpgradeRefusal.busy }
+            if error is KeychainHelper.StoreDamagedError || error is ProviderAccounts.Busy { throw UpgradeRefusal.busy }
             // Failure to open or lock the file is a persistent fault.
             throw UpgradeRefusal.unreadable
         }

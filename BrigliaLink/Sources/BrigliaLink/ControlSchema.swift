@@ -186,7 +186,7 @@ public struct ControlMessage: Sendable, Equatable {
     /// Builds a message; the same rules as for one that is received.
     public init(_ type: ControlType, _ fields: [LinkJSON.Member] = []) throws {
         self.type = type
-        self.fields = try ControlSchema.checked(fields, type.fields)
+        self.fields = try type.checkedFields(fields)
         try type.checkRules(self)
         guard encoded().utf8.count <= ControlMessage.maximumBytes else { throw ControlFailure.tooLarge }
     }
@@ -206,7 +206,7 @@ public struct ControlMessage: Sendable, Equatable {
         }
         guard let type = ControlType.named(name) else { throw ControlFailure.unknownType }
         self.type = type
-        self.fields = try ControlSchema.checked(members.filter { !LinkText.same($0.name, "t") }, type.fields)
+        self.fields = try type.checkedFields(members.filter { !LinkText.same($0.name, "t") })
         try type.checkRules(self)
     }
 
@@ -246,6 +246,12 @@ public struct ControlMessage: Sendable, Equatable {
     public var summary: String {
         type.rawValue + "{" + fields.map { $0.name }.joined(separator: ",") + "}"
     }
+}
+
+// Never interpolate the contents of a secret control (including grants).
+extension ControlMessage: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { summary }
+    public var debugDescription: String { summary }
 }
 
 // Convenience for building fields.

@@ -515,7 +515,20 @@ actor ConversationArchiveService {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
-    private var apiKey: String = ""
+    private var configuredAPIKey = ""
+    private var apiKey: String {
+        get {
+            if ProviderAccounts.enabled { return KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "" }
+            return configuredAPIKey
+        }
+        set { configuredAPIKey = newValue }
+    }
+
+    private func chatRoute(_ stored: [String: String]) -> (LLMProvider, URL, String, String, String, String?, OpenRouterService.ChatReasoningFields) {
+        SettingsCapture.evaluate(store: stored) {
+            (currentProvider, baseURL, authorizationHeaderValue, activeAPIKey, model, reasoningEffort, chatReasoning)
+        }
+    }
 
     /// Returns the user-configured reasoning effort for the current provider.
     /// - OpenRouter: defaults to "high" when unspecified (preserves existing behavior).
@@ -923,7 +936,7 @@ actor ConversationArchiveService {
                             if ArchiveError.isDeterministicFailure(error) || SIWCPlanState.isPause(error) { break }
                             if attempt < maintenanceRetryLimit {
                                 let delay = min(2.0 * pow(2.0, Double(attempt - 1)), 30.0)
-                                print("[ArchiveService] Recovery summary failed (attempt \(attempt)): \(error). Retrying in \(Int(delay))s...")
+                                print("[ArchiveService] Recovery summary failed (attempt \(attempt)): \(LogText.reason(error)). Retrying in \(Int(delay))s...")
                                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                             }
                         }
@@ -931,7 +944,7 @@ actor ConversationArchiveService {
 
                     guard let summary else {
                         let errorText = lastError.map { $0.localizedDescription } ?? "unknown error"
-                        print("[ArchiveService] Giving up on pending chunk \(pending.id.uuidString.prefix(8))... this pass: \(errorText)")
+                        print("[ArchiveService] Giving up on pending chunk \(pending.id.uuidString.prefix(8))... this pass: \(LogText.reason(errorText))")
                         await MaintenanceAlertCenter.shared.reportFailure(
                             .conversationSummary,
                             error: errorText,
@@ -1836,7 +1849,7 @@ actor ConversationArchiveService {
                     if ArchiveError.isDeterministicFailure(error) || SIWCPlanState.isPause(error) { break }
                     if attempt < consolidationRetryLimit {
                         let delay = min(2.0 * pow(2.0, Double(attempt - 1)), 30.0)
-                        print("[ArchiveService] Consolidation failed (attempt \(attempt)): \(error). Retrying in \(Int(delay))s...")
+                        print("[ArchiveService] Consolidation failed (attempt \(attempt)): \(LogText.reason(error)). Retrying in \(Int(delay))s...")
                         try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     }
                 }
@@ -1847,7 +1860,7 @@ actor ConversationArchiveService {
                 // are untouched, so nothing is lost — consolidation re-triggers on
                 // every subsequent archive event while the backlog is >= threshold.
                 let errorText = lastError.map { $0.localizedDescription } ?? "unknown error"
-                print("[ArchiveService] Giving up on consolidation this pass: \(errorText)")
+                print("[ArchiveService] Giving up on consolidation this pass: \(LogText.reason(errorText))")
                 await MaintenanceAlertCenter.shared.reportFailure(
                     .chunkConsolidation,
                     error: errorText,
@@ -2077,7 +2090,7 @@ actor ConversationArchiveService {
                 if ArchiveError.isDeterministicFailure(error) || SIWCPlanState.isPause(error) { break }
                 if attempt < maintenanceRetryLimit {
                     let delay = min(2.0 * pow(2.0, Double(attempt - 1)), 30.0)
-                    print("[ArchiveService] \(kind == .rolling ? "Rolling" : "Sealed") meta-summary failed (attempt \(attempt)): \(error). Retrying in \(Int(delay))s...")
+                    print("[ArchiveService] \(kind == .rolling ? "Rolling" : "Sealed") meta-summary failed (attempt \(attempt)): \(LogText.reason(error)). Retrying in \(Int(delay))s...")
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
             }
@@ -2087,7 +2100,7 @@ actor ConversationArchiveService {
             // A paused ChatGPT plan does not start the cooldown (§5.1 item 2).
             if !SIWCPlanState.isPause(lastError) { metaSummaryBackoffUntil = Date().addingTimeInterval(metaSummaryRetryCooldown) }
             let errorText = lastError.map { $0.localizedDescription } ?? "unknown error"
-            print("[ArchiveService] Giving up on \(kind == .rolling ? "rolling" : "sealed") meta-summary this pass: \(errorText)")
+            print("[ArchiveService] Giving up on \(kind == .rolling ? "rolling" : "sealed") meta-summary this pass: \(LogText.reason(errorText))")
             await MaintenanceAlertCenter.shared.reportFailure(
                 .metaSummary,
                 error: errorText,
@@ -2166,7 +2179,7 @@ actor ConversationArchiveService {
                     if ArchiveError.isDeterministicFailure(error) || SIWCPlanState.isPause(error) { break }
                     if attempt < maintenanceRetryLimit {
                         let delay = min(2.0 * pow(2.0, Double(attempt - 1)), 30.0)
-                        print("[ArchiveService] Pending meta-summary recovery failed (attempt \(attempt)): \(error). Retrying in \(Int(delay))s...")
+                        print("[ArchiveService] Pending meta-summary recovery failed (attempt \(attempt)): \(LogText.reason(error)). Retrying in \(Int(delay))s...")
                         try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     }
                 }
@@ -2176,7 +2189,7 @@ actor ConversationArchiveService {
                 // Keep the pending record for the next recovery pass and stop —
                 // remaining items would hit the same broken API.
                 let errorText = lastError.map { $0.localizedDescription } ?? "unknown error"
-                print("[ArchiveService] Giving up on pending meta-summary recovery this pass: \(errorText)")
+                print("[ArchiveService] Giving up on pending meta-summary recovery this pass: \(LogText.reason(errorText))")
                 metaSummaryBackoffUntil = Date().addingTimeInterval(metaSummaryRetryCooldown)
                 await MaintenanceAlertCenter.shared.reportFailure(
                     .metaSummary,
@@ -2470,14 +2483,14 @@ actor ConversationArchiveService {
                 if ArchiveError.isDeterministicFailure(error) || SIWCPlanState.isPause(error) { break }
                 if attempt < maintenanceRetryLimit {
                     let delay = min(2.0 * pow(2.0, Double(attempt - 1)), 30.0)
-                    print("[ArchiveService] User context append failed (attempt \(attempt)): \(error). Retrying in \(Int(delay))s...")
+                    print("[ArchiveService] User context append failed (attempt \(attempt)): \(LogText.reason(error)). Retrying in \(Int(delay))s...")
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
             }
         }
 
         let errorText = lastError.map { $0.localizedDescription } ?? "unknown error"
-        print("[ArchiveService] Giving up on user context extraction this pass: \(errorText)")
+        print("[ArchiveService] Giving up on user context extraction this pass: \(LogText.reason(errorText))")
         await MaintenanceAlertCenter.shared.reportFailure(
             .userContextExtraction,
             error: errorText,
@@ -2662,7 +2675,8 @@ actor ConversationArchiveService {
 
     func callLLM(systemPrompt: String, userPrompt: String, maxTokens: Int? = nil, sharedContextPrompt: String? = nil) async throws -> String {
         if let override = Self.callLLMOverrideForTesting { return try await override(systemPrompt, userPrompt) }
-        if let context = ResponsesAuxiliary.inheritedSnapshot(lane: .archive) {
+        let stored = KeychainHelper.loadSnapshot()
+        if let context = ResponsesAuxiliary.inheritedSnapshot(lane: .archive, snapshot: stored) {
             var input = [("system", archiveSystemPrefix)]
             if let sharedContextPrompt, !sharedContextPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 input.append(("system", sharedContextPrompt))
@@ -2670,13 +2684,14 @@ actor ConversationArchiveService {
             input += [("system", systemPrompt), ("user", userPrompt)]
             return try await ResponsesAuxiliary.text(context: context, messages: input, maxOutputTokens: maxTokens)
         }
-        let usingCustomEndpoint = isCustomEndpoint
+        let (currentProvider, baseURL, authorizationHeaderValue, activeAPIKey, model, reasoningEffort, chatReasoning) = chatRoute(stored)
+        let usingCustomEndpoint = currentProvider.isCustomEndpoint
 
         if usingCustomEndpoint && model.isEmpty {
             throw ArchiveError.notConfigured(reason: "Model name is not configured for archive operations")
         }
 
-        if !usingCustomEndpoint && apiKey.isEmpty {
+        if !usingCustomEndpoint && activeAPIKey.isEmpty {
             throw ArchiveError.notConfigured(reason: "OpenRouter API key is not configured for archive operations")
         }
         
@@ -2758,7 +2773,7 @@ actor ConversationArchiveService {
             request.timeoutInterval = usingCustomEndpoint ? 1200 : 360
             request.httpBody = try JSONEncoder().encode(body)
 
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await KeyedHTTP.modelData(for: request)
 
             guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -2813,7 +2828,8 @@ actor ConversationArchiveService {
     func maintenanceModelCall(systemPrompt: String, userPrompt: String, sharedContextPrompt: String? = nil,
                               budget: SendBudget, authBudget: SendBudget, roomRun: RoomModelRun? = nil) async throws -> MaintenanceReply {
         let shared = sharedContextPrompt.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        if var context = ResponsesAuxiliary.inheritedSnapshot(lane: .archive) {
+        let snapshot = KeychainHelper.loadSnapshot()
+        if var context = ResponsesAuxiliary.inheritedSnapshot(lane: .archive, snapshot: snapshot) {
             if let error = context.configurationError { throw UserContextMaintenance.ConfigurationError(reason: error) }
             context.sendBudget = budget
             context.authBudget = authBudget
@@ -2826,7 +2842,7 @@ actor ConversationArchiveService {
                                     promptTokens: reply.promptTokens, completionTokens: reply.completionTokens)
         }
         return try await callLLMDetailed(systemPrompt: systemPrompt, userPrompt: userPrompt,
-                                         sharedContextPrompt: shared, budget: budget, roomRun: roomRun)
+                                         sharedContextPrompt: shared, budget: budget, roomRun: roomRun, snapshot: snapshot)
     }
 
     /// The archive lane's shared context block for a SummarizationContext —
@@ -2850,12 +2866,15 @@ actor ConversationArchiveService {
     /// treated as a failed attempt instead of being re-asked. `callLLM`
     /// itself is unchanged.
     func callLLMDetailed(systemPrompt: String, userPrompt: String, sharedContextPrompt: String? = nil,
-                         budget: SendBudget, roomRun: RoomModelRun? = nil) async throws -> MaintenanceReply {
-        let usingCustomEndpoint = isCustomEndpoint
+                         budget: SendBudget, roomRun: RoomModelRun? = nil,
+                         snapshot: [String: String]? = nil) async throws -> MaintenanceReply {
+        let stored = snapshot ?? KeychainHelper.loadSnapshot()
+        let (currentProvider, baseURL, authorizationHeaderValue, activeAPIKey, model, reasoningEffort, chatReasoning) = chatRoute(stored)
+        let usingCustomEndpoint = currentProvider.isCustomEndpoint
         if usingCustomEndpoint && model.isEmpty {
             throw ArchiveError.notConfigured(reason: "Model name is not configured for archive operations")
         }
-        if !usingCustomEndpoint && apiKey.isEmpty {
+        if !usingCustomEndpoint && activeAPIKey.isEmpty {
             throw ArchiveError.notConfigured(reason: "OpenRouter API key is not configured for archive operations")
         }
 
@@ -2908,7 +2927,7 @@ actor ConversationArchiveService {
         request.httpBody = try JSONEncoder().encode(body)
 
         try budget.consume()
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await KeyedHTTP.modelData(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             let bodyPreview = String(data: data.prefix(300), encoding: .utf8)?

@@ -30,11 +30,20 @@ struct SubscriptionCommand: AsyncParsableCommand {
         case "models":
             print("Known compatibility candidates (not live entitlement discovery): \(ResponsesAdapter.subscriptionModelChoices.map(\.id).joined(separator: ", ")). Availability is verified by requests; catalog freshness is unknown.")
         case "scope":
-            // `briglia --profile <n> subscription scope [shared|own]` (§25.7).
+            // Existing private stores remain readable. Only the isolated
+            // profile harness provisions historical own-scope fixtures.
             guard let target = scopeArgument else {
                 print("ChatGPT: " + (SubscriptionSharing.scope() == .own ? "this assistant's own login" : "the shared login"))
                 if let s = SubscriptionSharing.sharingSentence() { print(s) }
                 return
+            }
+            if target == .own {
+                let env = ProcessInfo.processInfo.environment
+                guard adaCLIVersion.hasSuffix("-dev"), URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent == ProfileHarness.exeName,
+                      env[Prefs.testSuitePrefixKey] == ProfileHarness.suitePrefix,
+                      env["XDG_CONFIG_HOME"]?.contains("/briglia-pst-") == true else {
+                    throw ValidationError("ChatGPT uses one shared sign-in on this computer.")
+                }
             }
             try IdentityMigration.gateMutatingEntry()
             // The intake stop across processes (S3-R15-1 audit): the login

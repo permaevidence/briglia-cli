@@ -74,6 +74,9 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
             case "link-exchange": await PhoneTransportSelftest.linkExchange(log, group)
             case "link-outages": await PhoneTransportSelftest.linkOutages(log, group)
             case "link-parts": await PhoneTransportSelftest.linkParts(log, group)
+            case "link-persisted-restart": await PhoneTransportSelftest.linkPersistedRestart(log, group)
+            case "link-retry-clock": PhoneTransportSelftest.linkRetryClock(log)
+            case "link-pair-grace": PhoneTransportSelftest.linkPairGrace(log)
             case "link-lifecycle": await PhoneTransportSelftest.linkLifecycle(log, group)
             case "link-failures": await PhoneTransportSelftest.linkFailures(log, group)
             case "link-cleanup": await PhoneTransportSelftest.linkCleanup(log, group)
@@ -146,7 +149,7 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                   loopback?.trust == RelayEndpoint.Trust.none && loopback?.dialHost == "127.0.0.1" && loopback?.dialPort == 7001
                     && named?.dialHost == "127.0.0.1" && named?.dialPort == 7002 && named?.usesTLS == false
                     && plaintext)
-        let elsewhere = ["ws://192.168.1.2:7001", "ws://relay.example.com", "ws://127.0.0.1.example.com", "ws://127.0.0.2", "ws://0.0.0.0",
+        let elsewhere = ["ws://192.168.77.2:7001", "ws://relay.example.com", "ws://127.0.0.1.example.com", "ws://127.0.0.2", "ws://0.0.0.0",
                          "ws://localhost.example.com", "ws://10.0.0.1"]
         log.check("PE5 the loopback seam refuses every other host, and wss://",
                   elsewhere.allSatisfy { text in refusal { try RelayEndpoint(loopback: text) } == .notLoopback }

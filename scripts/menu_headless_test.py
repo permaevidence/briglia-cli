@@ -186,7 +186,8 @@ def main():
             s, _, _ = cl.raw("GET", asset)
             check("asset %s is served" % asset, s == 200)
         st = cl.status()
-        check("one assistant, switch off: no Assistants section in the page state (unchanged page)", "assistants" not in st and "menu_child" not in st)
+        check("one assistant, no switch: the page offers another one and shows no cards",
+              (st.get("assistants") or {}).get("cards") == [] and "menu_child" not in st)
         check("the page state lists the 9 steps, nothing done (web search and page reading: optional, done by the free services)",
               len(st.get("steps", [])) == 9 and not any(x["done"] for x in st["steps"] if x["id"] not in ("computer", "tools", "serper", "jina"))
               and all(x["done"] and not x["required"] for x in st["steps"] if x["id"] in ("serper", "jina"))
@@ -396,7 +397,7 @@ def handover_scenario():
 
 
 def assistants_scenario():
-    """Several assistants (MULTI_ASSISTANT_PLAN §28.3) with the switch on: the
+    """Several assistants (MULTI_ASSISTANT_PLAN §28.3), without any switch: the
     Assistants section, Add with a pasted token (validated through the mock
     Bot API inside its reservation), the cards, a rename through the other
     assistant's own setup-api child, the Italian page, no token anywhere."""
@@ -404,11 +405,12 @@ def assistants_scenario():
     env = dict(os.environ)
     env.update({
         "HOME": home, "XDG_CONFIG_HOME": home + "/.config", "XDG_DATA_HOME": home + "/.local/share",
-        "TMPDIR": home + "/tmp/", "BRIGLIA_IGNORE_LEGACY_SETUP_FLAG": "1", "BRIGLIA_EXPERIMENTAL_PROFILES": "1",
+        "TMPDIR": home + "/tmp/", "BRIGLIA_IGNORE_LEGACY_SETUP_FLAG": "1",
         "BRIGLIA_DEV_QUICKSETUP_STUBS": "1", "BRIGLIA_QUICKSETUP_NO_BROWSER": "1", "LANG": "en_US.UTF-8",
     })
     env.pop("LC_ALL", None)
     env.pop("BRIGLIA_PROFILE", None)
+    env.pop("BRIGLIA_EXPERIMENTAL_PROFILES", None)
     os.makedirs(home + "/tmp", exist_ok=True)
     os.makedirs(home + "/.config/briglia", exist_ok=True)
     with open(home + "/.config/briglia/secrets.json", "w") as f:
@@ -421,7 +423,7 @@ def assistants_scenario():
     run = Run(env)
     try:
         m = run.wait_for(r"http://127\.0\.0\.1:(\d+)/start\?t=([0-9a-f]{32})")
-        check("assistants: the menu starts with the switch on", m is not None, run.out())
+        check("assistants: the menu starts", m is not None, run.out())
         if not m:
             return
         cl = Client(int(m.group(1)))
@@ -452,6 +454,14 @@ def assistants_scenario():
         check("assistants: rename goes through that assistant's settings", j.get("ok") and any(c.get("name") == "Lavoro" for c in cards), j)
         s, j = cl.act("assistant_rename", profile="work", name="Bree")
         check("assistants: a rename to another assistant's name is refused", not j.get("ok"), j.get("message"))
+        s, j = cl.act("assistant_delete", profile="default", name="Bree")
+        check("assistants: the first assistant can't be deleted", not j.get("ok"), j.get("message"))
+        s, j = cl.act("assistant_delete", profile="work", name="Work")
+        check("assistants: Delete needs the name the assistant has now", not j.get("ok") and os.path.exists(extra), j.get("message"))
+        s, j = cl.act("assistant_delete", profile="work", name="Lavoro")
+        cards = (j.get("status", {}).get("assistants") or {}).get("cards") or []
+        check("assistants: Delete removes it and its settings, and only it",
+              j.get("ok") and [c.get("name") for c in cards] == ["Bree"] and not os.path.exists(extra), j)
         s, j = cl.act("lang", lang="it")
         s, j = cl.act("assistant_start", profile="default")
         check("assistants: the first assistant isn't started from a card (Italian message)", not j.get("ok") and "pulsante" in j.get("message", ""), j.get("message"))

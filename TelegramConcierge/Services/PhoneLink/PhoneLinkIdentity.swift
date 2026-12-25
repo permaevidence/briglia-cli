@@ -70,6 +70,9 @@ enum PhoneLinkEpoch {
     static func writeFresh(directory: URL = StoragePaths.dataRoot) -> WriteOutcome {
         UpgradeAuthority.publication.lock()
         defer { UpgradeAuthority.publication.unlock() }
+        let held: ProfileFileLock?
+        do { held = try PhoneMainMembership.writer(directory) } catch { return .notWritten }
+        defer { held?.release() }
         var generator = SystemRandomNumberGenerator()
         let value = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &generator)) }.joined()
         guard let data = try? JSONEncoder().encode(Document(v: 1, epoch: value)) else { return .notWritten }
@@ -248,9 +251,18 @@ enum PhoneLinkRecovery {
     struct SimulatedFiles: LinkStorage {
         let directory: URL
         var written: [LinkFile: [UInt8]] = [:]
+        var observer: PhoneAuthorityScope? = nil
 
         func load(_ file: LinkFile) -> LinkStored {
             if let bytes = written[file] { return .bytes(bytes) }
+            if file == .pairings, let observer {
+                do {
+                    let bytes = try PhonePrivateFile.read(directory.appendingPathComponent(file.rawValue)).map { Array($0) }
+                    observer.observed(bytes)
+                    guard let bytes else { return .absent }
+                    return .bytes(bytes)
+                } catch { return .unreadable }
+            }
             switch HostFiles.read(directory.appendingPathComponent(file.rawValue)) {
             case .absent: return .absent
             case .notKnown: return .unreadable
@@ -305,7 +317,12 @@ enum PhoneLinkRecovery {
     }
 
     static func recover(assistant: LinkPublicKey, directory: URL = StoragePaths.dataRoot) -> Recovered? {
-        var link = AssistantLink(assistant: assistant, storage: SimulatedFiles(directory: directory))
+        let scope = PhoneAuthorityScope(source: PhoneExtraMembership.live(directory: directory), key: assistant)
+        scope.begin()
+        defer { scope.end() }
+        let files = SimulatedFiles(directory: directory, observer: scope.source == nil ? nil : scope)
+        var link = AssistantLink(assistant: assistant, storage: files,
+                                 authority: { scope.view()?.authority })
         let lookups = link.beginRecovery()
         if case .paused = link.currentPhase { return nil }
         var entropy = SystemEntropy()

@@ -37,6 +37,9 @@ actor ReminderService {
     }()
 
     private var reminders: [Reminder] = []
+    // Keep a reservation through outbox production, not just shell execution.
+    private var checking = Set<UUID>()
+    private var editing = Set<UUID>()
 
     /// Harness-authored one-line notices about scripted-reminder creation,
     /// sent to the user's chat by ConversationManager's poll loop. The agent
@@ -110,12 +113,14 @@ actor ReminderService {
         recurrence: RecurrenceType,
         scriptSource: String,
         deleteAfterFire: Bool,
+        detector: WatcherDetector? = nil,
         notifyMode: String? = nil,
         triageInstructions: String? = nil,
         triageModelLane: String? = nil
     ) async throws -> (reminder: Reminder, seedOutputWarning: String?) {
         let id = UUID()
         let fileURL = scriptsDirectoryURL.appendingPathComponent("\(id.uuidString).sh")
+        let scriptSource = detector == nil ? scriptSource : WatcherDetector.stored(scriptSource)
         do {
             try PrivateStorage.writeAtomically(Data(scriptSource.utf8), to: fileURL, mode: 0o700)
         } catch {
@@ -128,16 +133,52 @@ actor ReminderService {
             throw ScriptValidationError(message: message)
         }
 
+        let validation: (WatcherDetector?, String?)
+        do {
+            validation = try await validateCandidate(fileURL, id: id, detector: detector)
+        } catch {
+            try cleanupAndThrow(error.localizedDescription)
+        }
+        var reminder = Reminder(
+            id: id, triggerDate: triggerDate, prompt: prompt, recurrence: recurrence,
+            scriptPath: fileURL.path, deleteAfterFire: deleteAfterFire ? true : nil,
+            scriptSHA256: Self.sha256Hex(of: scriptSource), notifyMode: notifyMode,
+            triageInstructions: triageInstructions, triageInstructionsSHA256: triageInstructions.map(Self.sha256Hex(of:)),
+            triageModelLane: triageModelLane
+        )
+        reminder.detector = validation.0
+        guard verifiedScriptSource(for: reminder) != nil else { try cleanupAndThrow("Candidate changed during validation.") }
+        reminders.append(reminder)
+        do { try saveRemindersChecked() } catch {
+            reminders.removeAll { $0.id == id }
+            try cleanupAndThrow("Registration not saved: \(error.localizedDescription)")
+        }
+        let routingNote = reminder.routesToTriage ? " Only triage escalations reach the main conversation." : ""
+        creationNotices.append("🔭 Check-script reminder created, \(recurrence.description): \"\(prompt.prefix(80))\".\(routingNote) If you didn't ask for this, tell me to delete it.")
+        saveNotices()
+        return (reminder, validation.1)
+    }
+
+    private func validateCandidate(_ fileURL: URL, id: UUID, detector: WatcherDetector?) async throws -> (WatcherDetector?, String?) {
+        func reject(_ message: String) throws -> Never { throw ScriptValidationError(message: message) }
+        if let detector {
+            let first = try await sample(fileURL.path, id: id, detector: detector)
+            // Validate again, but don't consume changes observed during validation.
+            _ = try await sample(fileURL.path, id: id, detector: first.next)
+            let note = first.next.previous == "true" && detector.mode == .condition
+                ? "Condition already true at baseline. Only a future false → true transition fires." : nil
+            return (first.next, note)
+        }
         // Seed run: establishes the baseline in the real state file. Must
         // exit 0; output is tolerated but reported back as a warning.
         let seed = await executeScript(atPath: fileURL.path, reminderId: id)
         if seed.timedOut || seed.exitCode != 0 {
-            try cleanupAndThrow("Validation failed on the seed run (\(seed.timedOut ? "timeout" : "exit \(seed.exitCode)")). stderr: \(seed.stderrTail)")
+            try reject("Validation failed on the seed run (\(seed.timedOut ? "timeout" : "exit \(seed.exitCode)")). stderr: \(seed.stderrTail)")
         }
         // Silent run: steady-state with no news must exit 0 and print nothing.
         var silent = await executeScript(atPath: fileURL.path, reminderId: id)
         if silent.timedOut || silent.exitCode != 0 {
-            try cleanupAndThrow("Validation failed on the second run (\(silent.timedOut ? "timeout" : "exit \(silent.exitCode)")). stderr: \(silent.stderrTail)")
+            try reject("Validation failed on the second run (\(silent.timedOut ? "timeout" : "exit \(silent.exitCode)")). stderr: \(silent.stderrTail)")
         }
         if !silent.stdoutTrimmed.isEmpty {
             // A busy source can emit a REAL new event between the seed and the
@@ -147,40 +188,17 @@ actor ReminderService {
             // re-reports it.
             let retry = await executeScript(atPath: fileURL.path, reminderId: id)
             if retry.timedOut || retry.exitCode != 0 {
-                try cleanupAndThrow("Validation failed on the third run (\(retry.timedOut ? "timeout" : "exit \(retry.exitCode)")). stderr: \(retry.stderrTail)")
+                try reject("Validation failed on the third run (\(retry.timedOut ? "timeout" : "exit \(retry.exitCode)")). stderr: \(retry.stderrTail)")
             }
             if !retry.stdoutTrimmed.isEmpty {
-                try cleanupAndThrow("Validation failed: two consecutive runs printed output, so the script re-reports already-seen events instead of deltas. Fix the seen-state logic (use $WATCHER_STATE) — a steady-state run must print nothing. Output: \(String(retry.stdoutTrimmed.prefix(500)))")
+                try reject("Validation failed: two consecutive runs printed output, so the script re-reports already-seen events instead of deltas. Fix the seen-state logic (use $WATCHER_STATE) or select a native mode — a steady-state run must print nothing. Output: \(String(retry.stdoutTrimmed.prefix(500)))")
             }
             silent = retry
         }
 
-        let reminder = Reminder(
-            id: id,
-            triggerDate: triggerDate,
-            prompt: prompt,
-            recurrence: recurrence,
-            scriptPath: fileURL.path,
-            deleteAfterFire: deleteAfterFire ? true : nil,
-            scriptSHA256: Self.sha256Hex(of: scriptSource),
-            notifyMode: notifyMode,
-            triageInstructions: triageInstructions,
-            triageInstructionsSHA256: triageInstructions.map(Self.sha256Hex(of:)),
-            triageModelLane: triageModelLane
-        )
-        reminders.append(reminder)
-        saveReminders()
-        let promptSnippet = String(prompt.prefix(80))
-        let routingNote = (notifyMode?.hasPrefix("subagent") == true)
-            ? " Fires go to a triage subagent first; only escalations reach the main conversation."
-            : ""
-        creationNotices.append("🔭 Check-script reminder created, \(recurrence.description): \"\(promptSnippet)\".\(routingNote) If you didn't ask for this, tell me to delete it.")
-        saveNotices()
-        print("[ReminderService] Added scripted reminder \(reminder.id) (recurring: \(recurrence.description))")
-
         let warning = seed.stdoutTrimmed.isEmpty ? nil
             : "Note: the seed run printed output. With a correct baseline rule the first run is silent too — the current script would have dumped pre-existing state as news on its first real check. Validation seeded the baseline anyway, so this is now harmless, but review the FIRST-run branch."
-        return (reminder, warning)
+        return (nil, warning)
     }
 
     // MARK: - External-trigger watchers
@@ -338,8 +356,130 @@ actor ReminderService {
     }
 
     /// Count one polled script run (scripted watchers).
-    func recordWatcherCheck(id: UUID) {
+    func recordWatcherCheck(id: UUID, outcome: ScriptCheckOutcome) {
+        guard let i = reminders.firstIndex(where: { $0.id == id }) else { return }
+        reminders[i].lastWatchCheck = Date()
+        if case .failed = outcome {
+            // Preserve the timestamp of the last valid observation.
+        } else {
+            reminders[i].lastWatchSuccess = reminders[i].lastWatchCheck
+        }
         _ = withTelemetry(id: id) { $0.checks += 1 }
+    }
+
+    /// Reserve a due check. Returns the row as it is now: the caller's copy
+    /// may be older than the previous check of the same watcher.
+    func claimCheck(_ row: Reminder) -> Reminder? {
+        guard !editing.contains(row.id), let live = reminder(withId: row.id),
+              live.scriptPath == row.scriptPath, live.scriptSHA256 == row.scriptSHA256,
+              !live.isPaused, !live.isImportQuarantined,
+              checking.insert(row.id).inserted else { return nil }
+        return live
+    }
+
+    func finishCheck(_ id: UUID) { checking.remove(id) }
+
+    func manualPause(_ id: UUID) throws {
+        guard let i = reminders.firstIndex(where: { $0.id == id }), reminders[i].isScripted else {
+            throw ScriptValidationError(message: "Only a watcher with a check script can be paused. Delete or reroute an external-trigger watcher instead.")
+        }
+        guard !reminders[i].isImportQuarantined else {
+            throw ScriptValidationError(message: "This imported watcher is already off until the user approves it with /resumewatcher.")
+        }
+        guard !checking.contains(id), !editing.contains(id) else {
+            throw ScriptValidationError(message: "The watcher is being checked right now. Try again in a minute.")
+        }
+        // A watcher already paused by failures can be kept off on request.
+        let old = reminders[i]
+        reminders[i].paused = true
+        reminders[i].manuallyPaused = true
+        do { try saveRemindersChecked() } catch { restore(old); throw error }
+    }
+
+    private func restore(_ old: Reminder) {
+        if let i = reminders.firstIndex(where: { $0.id == old.id }) { reminders[i] = old }
+    }
+
+    /// Validate under a disposable identity. Swap the row pointer in one
+    /// checked store transaction; never overwrite the live script or state.
+    func candidate(source: String?, id: UUID?, mode: String?, update: Bool) async throws -> String {
+        let row = id.flatMap { reminder(withId: $0) }
+        if let id {
+            guard let row, row.isScripted, !row.isImportQuarantined,
+                  verifiedScriptSource(for: row) != nil, !checking.contains(id),
+                  !FireOutbox.pending().contains(where: { $0.watcherId == id }),
+                  editing.insert(id).inserted else {
+                throw ScriptValidationError(message: "Missing, busy, pending, quarantined or unverified watcher.")
+            }
+        }
+        defer { if let id { editing.remove(id) } }
+        guard let body = source ?? row.flatMap({ verifiedScriptSource(for: $0) }),
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !update || (row != nil && source != nil) else {
+            throw ScriptValidationError(message: "Supply a script for test, or reminder_id and replacement script for update.")
+        }
+        let selected = mode ?? row?.detector?.mode.rawValue ?? "custom"
+        guard row == nil || selected == (row?.detector?.mode.rawValue ?? "custom") else {
+            throw ScriptValidationError(message: "This watcher uses mode \(row?.detector?.mode.rawValue ?? "custom"): omit mode to keep it. Another mode needs a new watcher.")
+        }
+        let scratch = UUID()
+        let path = scriptsDirectoryURL.appendingPathComponent("\(scratch.uuidString).sh")
+        let state = stateFileURL(forReminderId: scratch)
+        var keep = false
+        defer {
+            if !keep { try? FileManager.default.removeItem(at: path) }
+            try? FileManager.default.removeItem(at: state)
+        }
+        let stored = selected == "custom" ? body : WatcherDetector.stored(body)
+        try PrivateStorage.writeAtomically(Data(stored.utf8), to: path, mode: 0o700)
+        if selected == "custom", let id {
+            let live = stateFileURL(forReminderId: id)
+            if FileManager.default.fileExists(atPath: live.path) {
+                try PrivateStorage.writeAtomically(Data(contentsOf: live), to: state)
+            }
+        }
+        let detector = row?.detector ?? WatcherDetector.Mode(rawValue: selected).map { WatcherDetector(mode: $0) }
+        if !update {
+            if let detector {
+                let result = try await sample(path.path, id: scratch, detector: detector)
+                return "Valid sample; items=\(result.count), duplicates=\(result.duplicates), baseline=\(row == nil), would_fire=\(result.event != nil). Freshness not verified.\(Self.excerpt(result.sample))"
+            }
+            let result = await executeScript(atPath: path.path, reminderId: scratch)
+            guard !result.timedOut, result.exitCode == 0 else { throw ScriptValidationError(message: Self.failure(result)) }
+            return "Custom sample: output present=\(!result.stdoutTrimmed.isEmpty). No live cursor written.\(Self.excerpt(result.stdoutTrimmed))"
+        }
+        let (_, seedWarning) = try await validateCandidate(path, id: scratch, detector: detector)
+        guard let old = row, let i = reminders.firstIndex(where: { $0.id == old.id }),
+              reminders[i].scriptPath == old.scriptPath, !reminders[i].isImportQuarantined,
+              verifiedScriptSource(for: reminders[i]) != nil else {
+            throw ScriptValidationError(message: "Watcher changed during validation.")
+        }
+        let before = reminders[i]
+        var replacement = before
+        replacement.scriptPath = path.path
+        replacement.scriptSHA256 = Self.sha256Hex(of: stored)
+        guard verifiedScriptSource(for: replacement) != nil else { throw ScriptValidationError(message: "Candidate changed.") }
+        replacement.lastWatchSuccess = nil
+        replacement.lastWatchCheck = nil
+        replacement.lastObservedCount = nil
+        reminders[i] = replacement
+        do { try saveRemindersChecked() } catch { restore(before); throw error }
+        keep = true
+        removeScriptFileIfOrphaned(before.scriptPath)
+        creationNotices.append("🔭 Check script replaced, \(old.recurrence?.description ?? "one time"): \"\(old.prompt.prefix(80))\". If you didn't ask for this, tell me to delete it.")
+        saveNotices()
+        let warning = seedWarning == nil || selected != "custom" ? ""
+            : " Note: the first validation run printed output. That is right only for events newer than the saved state. If it printed old items, the new script does not read that state: fix it now, or they will be announced."
+        return "Updated script; retained ID, state, schedule, routing and pause status.\(warning)"
+    }
+
+    private static func excerpt(_ output: String) -> String {
+        output.isEmpty ? "" : " It printed: \(output.prefix(500))\(output.count > 500 ? "…" : "")"
+    }
+
+    private static func failure(_ result: ScriptRunResult) -> String {
+        (result.timedOut ? "script timed out after \(scriptTimeoutSeconds)s" : "script exited with code \(result.exitCode)")
+            + (result.stderrTail.isEmpty ? "" : "\nstderr: \(result.stderrTail)")
     }
 
     /// Count one produced fire batch (the §5 definition of "fire").
@@ -532,7 +672,7 @@ actor ReminderService {
         let now = Date()
         // External-trigger rows are pinned to .distantFuture; the isExternal
         // exclusion is belt-and-braces so they can never enter the clock path.
-        return reminders.filter { !$0.triggered && !$0.isPaused && !$0.isExternal && $0.triggerDate <= now }
+        return reminders.filter { !$0.triggered && !$0.isPaused && !$0.isExternal && !editing.contains($0.id) && $0.triggerDate <= now }
     }
     
     /// Complete a due plain reminder's occurrence: one-shots are removed,
@@ -626,10 +766,17 @@ actor ReminderService {
     /// so an injected instruction resuming one WOULD gain arbitrary code
     /// execution. Only the user-typed /resumewatcher command clears the
     /// quarantine (`resumeImportedWatcher`).
-    func resumeScriptedReminder(id: UUID) -> Result<Date, ScriptValidationError> {
+    func resumeScriptedReminder(id: UUID, userInitiated: Bool = false) -> Result<Date, ScriptValidationError> {
+        let old = reminder(withId: id)
+        if editing.contains(id) || (old?.manuallyPaused == true && !userInitiated) {
+            return .failure(ScriptValidationError(message: "Busy or manually paused. Resume a manual pause only at the user's request."))
+        }
         let outcome = resumeScriptedReminderInMemory(id: id)
         if case .success(let nextCheck) = outcome {
-            saveReminders()
+            do { try saveRemindersChecked() } catch {
+                if let old { restore(old) }
+                return .failure(ScriptValidationError(message: "Resume not saved."))
+            }
             print("[ReminderService] Resumed scripted reminder \(id), next check \(nextCheck)")
         }
         return outcome
@@ -663,7 +810,10 @@ actor ReminderService {
         }
         reminders[index].paused = nil
         reminders[index].consecutiveFailures = nil
-        reminders[index].resumesSinceLastSuccess = (reminders[index].resumesSinceLastSuccess ?? 0) + 1
+        if reminders[index].manuallyPaused != true {
+            reminders[index].resumesSinceLastSuccess = (reminders[index].resumesSinceLastSuccess ?? 0) + 1
+        }
+        reminders[index].manuallyPaused = nil
         // Next check: the earlier of "one polling interval from now" and the
         // row's own next future occurrence — so a 5-min watcher checks again
         // within 5 minutes, and a daily watcher doesn't fire off-schedule
@@ -818,7 +968,7 @@ actor ReminderService {
         /// Script ran clean and printed nothing: no news, reschedule silently.
         case noNews
         /// Script printed output: fire the reminder with the output attached.
-        case fired(output: String)
+        case fired(output: String, cursor: WatcherDetector?)
         /// Script failed (nonzero exit or timeout). `newFailureCount` is the
         /// consecutive-failure count including this run; `giveUp` is true when
         /// the cap is reached and the chain must fire an error and stop.
@@ -844,9 +994,14 @@ actor ReminderService {
         let timedOut: Bool
         let stdoutTrimmed: String
         let stderrTail: String
+        var truncated = false
     }
 
-    private func executeScript(atPath scriptPath: String, reminderId: UUID) async -> ScriptRunResult {
+    private static func tail(_ text: String) -> String {
+        text.count > scriptOutputTailChars ? "…" + String(text.suffix(scriptOutputTailChars)) : text
+    }
+
+    private func executeScript(atPath scriptPath: String, reminderId: UUID, native: Bool = false) async -> ScriptRunResult {
         func shellQuote(_ s: String) -> String {
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
@@ -854,12 +1009,9 @@ actor ReminderService {
         // umask 077: whatever the script creates under the data root (its
         // state file, scratch files) is owner-only from the start instead
         // of waiting for the next startup sweep.
-        let command = "umask 077; WATCHER_STATE=\(shellQuote(statePath)) \(PlatformShell.path) \(shellQuote(scriptPath))"
+        let command = "umask 077; WATCHER_STATE=\(shellQuote(statePath)) \(native ? WatcherDetector.runEnvironment + " " : "")\(PlatformShell.path) \(shellQuote(scriptPath))"
         let result = await BashTools.runAttached(command: command, killAfterSeconds: Self.scriptTimeoutSeconds)
 
-        func tail(_ text: String) -> String {
-            text.count > Self.scriptOutputTailChars ? "…" + String(text.suffix(Self.scriptOutputTailChars)) : text
-        }
         guard let data = result.content.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ScriptRunResult(exitCode: -1, timedOut: false, stdoutTrimmed: "", stderrTail: "could not parse script runner result")
@@ -867,9 +1019,22 @@ actor ReminderService {
         return ScriptRunResult(
             exitCode: json["exit_code"] as? Int ?? -1,
             timedOut: json["execution_timed_out"] as? Bool ?? false,
-            stdoutTrimmed: tail((json["stdout"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)),
-            stderrTail: tail((json["stderr"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+            stdoutTrimmed: (json["stdout"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            stderrTail: Self.tail((json["stderr"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)),
+            truncated: json["stdout_truncated"] as? Bool ?? false
         )
+    }
+
+    private func sample(_ path: String, id: UUID, detector: WatcherDetector) async throws -> WatcherDetector.Observation {
+        let result = await executeScript(atPath: path, reminderId: id, native: true)
+        guard !result.timedOut, result.exitCode == 0 else { throw ScriptValidationError(message: Self.failure(result)) }
+        return try detector.observe(result.stdoutTrimmed, truncated: result.truncated, digest: Self.sha256Hex(of:))
+    }
+
+    func commitObservation(_ detector: WatcherDetector, id: UUID) {
+        guard let i = reminders.firstIndex(where: { $0.id == id }) else { return }
+        reminders[i].detector = detector
+        // The immediately following fire-telemetry write persists this cursor.
     }
 
     /// Run a scripted reminder's check script and classify the result.
@@ -898,6 +1063,19 @@ actor ReminderService {
             }
         }
 
+        if let detector = reminder.detector {
+            do {
+                let observation = try await sample(scriptPath, id: reminder.id, detector: detector)
+                guard let i = reminders.firstIndex(where: { $0.id == reminder.id }) else { return .noNews }
+                reminders[i].lastObservedCount = observation.count
+                if let event = observation.event { return .fired(output: event, cursor: observation.next) }
+                reminders[i].detector = observation.next
+                return .noNews
+            } catch {
+                let count = priorFailures + 1
+                return .failed(error: error.localizedDescription, newFailureCount: count, giveUp: count >= Self.maxConsecutiveScriptFailures)
+            }
+        }
         let run = await executeScript(atPath: scriptPath, reminderId: reminder.id)
 
         if run.timedOut || run.exitCode != 0 {
@@ -912,7 +1090,7 @@ actor ReminderService {
         if run.stdoutTrimmed.isEmpty {
             return .noNews
         }
-        return .fired(output: run.stdoutTrimmed)
+        return .fired(output: Self.tail(run.stdoutTrimmed), cursor: nil)
     }
 
     /// Reload reminders after a Mind restore replaces the backing JSON file.
@@ -979,8 +1157,8 @@ actor ReminderService {
         var quarantinedCount = 0
         for index in rows.indices {
             guard let path = rows[index].scriptPath else { continue }
-            let expectedName = "\(rows[index].id.uuidString).sh"
-            if URL(fileURLWithPath: path).lastPathComponent == expectedName {
+            let expectedName = URL(fileURLWithPath: path).lastPathComponent
+            if expectedName.hasSuffix(".sh"), UUID(uuidString: String(expectedName.dropLast(3))) != nil {
                 let stagedScript = stagedScriptsDir.appendingPathComponent(expectedName)
                 let localPath = localScriptsDir.appendingPathComponent(expectedName).path
                 if path != localPath, FileManager.default.fileExists(atPath: stagedScript.path) {

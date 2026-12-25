@@ -40,9 +40,8 @@ extension ProfileHarness {
         check("unknown profile lists the profiles", failed(decide(["--profile", "nope"]))?.contains("default, work") == true)
         check("invalid name → refused", failed(decide(["--profile", "Work"]))?.contains("not a valid") == true)
         check("reserved name → refused", failed(decide(["--profile", "shared"])) != nil)
-        check("hidden: without the experimental switch an extra is refused",
-              failed(decide(["--profile", "work"], env: [:]))?.contains("not available") == true)
-        check("hidden: default needs no switch", ok(decide(["--profile", "default"], env: [:]))?.profile == "default")
+        check("an extra needs no switch", ok(decide(["--profile", "work"], env: [:]))?.profile == "work")
+        check("default needs no switch", ok(decide(["--profile", "default"], env: [:]))?.profile == "default")
         for cmd in [["upgrade"], ["toolchain", "status"], ["migrate"], ["upgradecheck", "off"]] {
             check("extra refuses \(cmd.joined(separator: " "))", failed(decide(["--profile", "work"] + cmd)) != nil)
         }
@@ -58,7 +57,7 @@ extension ProfileHarness {
         let conflict = run(["--profile", "work", "doctor"], extraEnv: [AssistantProfile.environmentKey: "health"])
         check("process: argv/env conflict exits 2", conflict.status == 2, "status \(conflict.status)")
         let hidden = run(["--profile", "nope", "--version"], removeEnv: [AssistantProfile.experimentalKey])
-        check("process: hidden without the switch (exit 2)", hidden.status == 2 && hidden.out.contains("not available"), hidden.out)
+        check("process: an unknown profile exits 2 without the switch too", hidden.status == 2 && hidden.out.contains("‘nope’"), hidden.out)
         check("process: refused selections create nothing", files(under: home) == before
               && !FileManager.default.fileExists(atPath: dataBase + "/briglia-profiles/nope"))
     }

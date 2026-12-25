@@ -20,6 +20,13 @@ struct SharedLoginProbeCommand: AsyncParsableCommand {
         let store = SubscriptionAuthStore()
         out["storeDir"] = store.directory.standardizedFileURL.path
         switch action {
+        case "services":
+            do { out["ok"] = try await Self.servicesProbe(arg ?? "") }
+            catch let failure as ServiceProbeFailure { out = failure.reply }
+        case "server-addresses":
+            out["ok"] = try await Self.serverAddressProbe(arg ?? "")
+        case "provider-accounts":
+            out["ok"] = try await Self.providerAccountsProbe(arg ?? "")
         case "status":
             out["scope"] = SubscriptionSharing.scope().rawValue
             out["protected"] = SubscriptionSharing.protectedStoreDirectories().map { $0.standardizedFileURL.path }
@@ -72,6 +79,9 @@ struct SharedLoginProbeCommand: AsyncParsableCommand {
             let s = KeychainHelper.loadSnapshot()
             out["binding"] = s[ProviderProfiles.subscriptionGenerationKey] ?? ""
             out["scopeKey"] = s[SubscriptionSharing.scopeKey] ?? ""
+        case "wipe-logs":
+            // The step of `/deleteuserdata` that removes the logs.
+            out["failures"] = UserDataWipe.wipeSharedArtifacts()
         case "set-secrets":
             // arg = JSON object of keys to write into this profile's store.
             if let data = arg?.data(using: .utf8), let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {

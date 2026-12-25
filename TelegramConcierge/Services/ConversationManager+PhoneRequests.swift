@@ -7,8 +7,9 @@ import Foundation
 // runs without a phone link (no link object exists with the switch off),
 // and nothing here changes what the terminal, the app socket or Telegram do.
 //
-// - `state_get` → `state` (`PhoneStateSnapshot`): read-only; no turn, no
-//   write, not history, the latest channel not moved.
+// - `state_get` → `state` (`PhoneStateSnapshot`): no turn or history.
+//   A separate authenticated directory inquiry may prepare the store and
+//   gets the list as soon as it can be read, within three seconds.
 // - `command` → `result`: a CLOSED table (`PhoneCommandTable`) with the
 //   argument grammar of each entry; an accepted line runs through the
 //   terminal's captured entry (`handleTerminalCommand`), so it takes the same
@@ -19,7 +20,7 @@ import Foundation
 // - `route_set` → `result`: `PhoneRoutes` (the browser menu's own preparation
 //   rules, committed by this assistant's settings writer, staged while busy).
 // - `state_changed`: a hint to the phones that are present, after a
-//   settings commit.
+//   settings commit, a change of the assistants or first picker preparation.
 
 /// The commands a phone may send (plan §3.8, `UI_COVERAGE.md`): each the
 /// app's control for one Telegram command, with the arguments that control
@@ -142,9 +143,97 @@ enum PhoneCommandTable {
 extension ConversationManager {
     // MARK: state_get
 
+    /// Only Link's live main inquiry calls this. Keep the read registered
+    /// until Link has chosen between the original and the proposed listing.
+    func phoneHostState(_ request: ControlMessage, context: PhoneRequestContext,
+                        deliver: @MainActor (ControlMessage, ControlMessage, PhonePickerRead?) -> Void) async {
+        let picker = PhonePickerRead.begin(self, request, context)
+        defer { picker?.finish() }
+        guard let original = await PhoneStateSnapshot.build(self, request: request, context: context) else { return }
+        guard let picker else { return deliver(original, original, nil) }
+        do {
+            try await PhoneOperationActivation.reopen(manager: self, picker: picker)
+            let result = await picker.hostReply(to: original)
+            deliver(original, result, picker)
+        } catch { deliver(original, original, nil) }
+    }
+
     func phoneState(_ request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage? {
-        if let hook = Self.phoneRequestStartForTesting { await hook(request) }
-        return await PhoneStateSnapshot.build(self, request: request, context: context)
+        await phoneState(request, context: context, deliverDirectory: nil)
+    }
+
+    // Only Link can take a production listing while this callback owns
+    // the writer. A successful handoff spends the one unnumbered reply.
+    func phoneState(_ request: ControlMessage, context: PhoneRequestContext,
+                    deliverDirectory: (@MainActor (ControlMessage, PhonePermission) -> Bool)?) async -> ControlMessage? {
+        if request.has("host_query") {
+            return await PhoneStateSnapshot.build(self, request: request, context: context)
+        }
+        let admission = beginPhoneInquiry(request, context: context)
+        // Never reuse a directory admission for a picker.
+        phoneDiscovery.pickerObstacle = "question not admitted"
+        let picker = PhonePickerRead.begin(self, request, context)
+        defer { picker?.finish() }
+        defer { if let admission { phoneDiscovery.end(self, admission) } }
+        if let admission, case .mainDirectory = admission.purpose,
+           deliverDirectory == nil || (try? admission.check(self)) == nil {
+            return await PhoneStateSnapshot.build(self, request: request, context: context)
+        }
+        if let hook = Self.phoneRequestStartForTesting {
+            await hook(request)
+            do {
+                try admission?.check(self)
+                try picker?.check()
+            } catch {
+                return await PhoneStateSnapshot.build(self, request: request, context: context)
+            }
+        }
+        guard let original = await PhoneStateSnapshot.build(self, request: request, context: context) else { return nil }
+        if let picker {
+            do {
+                phoneDiscovery.pickerObstacle = "reading them"
+                try await PhoneOperationActivation.reopen(manager: self, picker: picker)
+                return picker.reply(to: original)
+            } catch {
+                phoneDiscovery.pickerObstacle = PhoneDiscovery.named("record of requests", error)
+                return original
+            }
+        }
+        guard let current = admission,
+              original.value("sections")?.member("assistants")?.member("lines") != nil else { return original }
+        do { try current.check(self) } catch {
+            phoneDiscovery.stopped(self, at: "question", error)
+            return original
+        }
+        let preparing: Bool
+        if case .mainDirectory = current.purpose { preparing = false }
+        else { preparing = true }
+        var step = "record of requests"
+        do {
+            let evidence = try await PhoneOperationActivation.directory(manager: self, source: current.service,
+                                                                        inquiry: request, context: context,
+                                                                        preparing: preparing, original: original)
+            try current.check(self)
+            let result = await current.purpose.reply(to: original) {
+                await phoneDirectoryState(original, for: request, admission: current, evidence: evidence)
+            }
+            if preparing { phoneDiscovery.obstacle = "record of requests just made" }
+            if case .mainDirectory = current.purpose, result == original { return original }
+            step = "confirming the list"
+            try current.confirmReply(self, evidence: evidence)
+            if case .mainDirectory = current.purpose {
+                guard let permission = current.directoryDelivery,
+                      deliverDirectory?(result, permission) == true else {
+                    phoneDiscovery.stopped(self, at: "sending the list")
+                    return original
+                }
+                return nil
+            }
+            return result
+        } catch {
+            phoneDiscovery.stopped(self, at: step, error)
+            return original
+        }
     }
 
     // MARK: command, route_set, stop

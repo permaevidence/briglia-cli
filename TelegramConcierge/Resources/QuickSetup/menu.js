@@ -94,7 +94,9 @@
     return false;
   }
   function refresh() {
+    var before = siwcRevision;
     return api('GET', '/api/menu/status').then(function (r) {
+      if (before !== siwcRevision) return;
       if (r.json && r.json.steps) { S = r.json; if (followRedirect()) return; if (view.kind === 'loading') start(); render(); }
     }).catch(function () {});
   }
@@ -103,10 +105,25 @@
   // page state but shows no message and reports `stale`.
   function act(action, extra, step, current) {
     var body = extra || {}; body.action = action;
+    var signIn = action.indexOf('siwc_') === 0;
+    var beforeStart = action === 'siwc_continue' && siwcAttempt();
+    var revision = signIn ? ++siwcRevision : 0;
+    if (signIn) siwcUI.account = null;
     inflight++; render();
     return api('POST', '/api/menu', body).then(function (r) {
       inflight--;
       var j = r.json || {};
+      if (action === 'siwc_continue') {
+        var now = siwcAttempt();
+        // A poll may have already observed cancellation, completion or a
+        // different attempt. Never replace that answer with an old link.
+        if (revision !== siwcRevision || gone || redirected || S.closing ||
+            (now !== beforeStart && now !== 'starting/' && (!j.siwc_started || now !== 'waiting/' + j.siwc_started))) {
+          render();
+          return { stale: true };
+        }
+      }
+      if (signIn) siwcRevision++;
       if (j.status && j.status.steps) { S = j.status; if (followRedirect()) return j; }
       // Replaced on the server by a newer change to the same setting.
       if (j.superseded || (current && !current())) { j.stale = true; render(); return j; }
@@ -224,9 +241,10 @@
     el.appendChild(h('span', { class: 'ptext', text: S.running ? T('Running', 'In funzione') : paused ? T('Paused', 'In pausa') : T('Stopped', 'Fermo') }));
     if (S.running || paused) {
       // Linux: Stop also turns off start-at-boot (D9), said on the button.
-      var stopLabel = S.platform === 'linux' ? T('Stop (also off at startup until you press Start)', 'Ferma (spenta anche all’avvio finché non premi Avvia)') : T('Stop', 'Ferma');
+      // A narrow window shows only the word; the confirmation follows anyway.
+      var also = S.platform === 'linux' ? h('span', { class: 'also', text: T(' (also off at startup until you press Start)', ' (spento anche all’avvio finché non premi Avvia)') }) : null;
       el.appendChild(h('button', { class: 'pbtn stop', type: 'button', id: 'power-stop', title: T('Stop Briglia', 'Ferma Briglia'), disabled: inflight > 0,
-        onclick: function () { powerConfirm = true; render(); } }, ['■ ' + stopLabel]));
+        onclick: function () { powerConfirm = true; render(); } }, ['■ ' + T('Stop', 'Ferma'), also]));
     }
     if (!S.running) {
       el.appendChild(h('button', { class: 'pbtn go', type: 'button', id: 'power-start', title: T('Start Briglia', 'Avvia Briglia'), disabled: inflight > 0,
@@ -244,6 +262,7 @@
     var focused = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
     var caret = focused && document.activeElement.selectionStart !== undefined ? document.activeElement.selectionStart : null;
     renderInner();
+    if (!$('siwc-account')) siwcUI.account = null;
     if (focused) {
       var again = $(focused);
       if (again && again !== document.activeElement) {
@@ -264,7 +283,7 @@
     if (!S) { card.appendChild(h('div', { class: 'waiting' }, [h('span', { class: 'spinner' }), T('Loading…', 'Caricamento…')])); return; }
     renderChrome();
     if (S.closing === 'handover') {
-      card.appendChild(h('div', { class: 'waiting' }, [h('span', { class: 'spinner' }), T('Briglia started — opening its menu…', 'Briglia si è avviata: apro il suo menu…')]));
+      card.appendChild(h('div', { class: 'waiting' }, [h('span', { class: 'spinner' }), T('Briglia started — opening its menu…', 'Briglia si è avviato: apro il suo menu…')]));
       return;
     }
     if (S.closing) { card.appendChild(closingView()); return; }
@@ -284,10 +303,13 @@
     v.forEach(function (n) { if (n) card.appendChild(n); });
   }
 
+  // Texts shared with the terminal put commands in code marks.
+  function plain(text) { return String(text).replace(/`/g, ''); }
+
   function notice(step) {
     var n = local[step] && local[step].notice;
     if (!n) return null;
-    return h('div', { class: 'notice ' + n.kind }, [n.text]);
+    return h('div', { class: 'notice ' + n.kind }, [plain(n.text)]);
   }
 
   function welcomeView() {
@@ -386,9 +408,7 @@
     return s;
   }
   function phoneDate(seconds) {
-    var d = new Date(seconds * 1000);
-    function two(n) { return (n < 10 ? '0' : '') + n; }
-    return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
+    return new Date(seconds * 1000).toLocaleDateString(lang() === 'it' ? 'it-IT' : 'en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
   }
   // The switch (PHONE_MENU_DEFAULT_ON_PLAN §3.3): the saved choice; the
   // running Briglia's own state decides what is shown below it. A change
@@ -405,8 +425,8 @@
         if (saved.on && phones.length && !(phoneConfirm && phoneConfirm.kind === 'off')) { phoneConfirm = { kind: 'off' }; render(); return; }
         phoneConfirm = null; act('phone_switch', { on: !saved.on }, 'phone');
       } }, [saved.on ? T('Turn off', 'Disattiva') : T('Turn on', 'Attiva')])]),
-      h('p', { class: 'small', text: T('Lets the Briglia app on your phone talk to this assistant. Briglia connects to the relays only while a phone is paired or a pairing code is showing.',
-        'Permette all’app Briglia sul telefono di parlare con questo assistente. Briglia si collega ai relay solo mentre un telefono è abbinato o è mostrato un codice di abbinamento.') })];
+      h('p', { class: 'small', text: T('Messages travel encrypted over the internet, through relays. Briglia connects to the relays only while a phone is paired or a pairing code is showing.',
+        'I messaggi viaggiano cifrati su internet, attraverso dei relay. Briglia si collega ai relay solo mentre un telefono è abbinato o è mostrato un codice di abbinamento.') })];
     if (phoneConfirm && phoneConfirm.kind === 'off') {
       rows.push(h('div', { class: 'notice warn', id: 'phone-switch-off-confirm' }, [h('div', {}, [
         h('div', { text: phones.length === 1
@@ -417,7 +437,7 @@
           h('button', { class: 'btn ghost small', type: 'button', onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])])])]));
     }
     if (forced) {
-      rows.push(h('p', { class: 'small', id: 'phone-switch-forced', text: T('Set by BRIGLIA_EXPERIMENTAL_PHONE in this Briglia’s environment.', 'Impostata da BRIGLIA_EXPERIMENTAL_PHONE nell’ambiente di questa Briglia.') }));
+      rows.push(h('p', { class: 'small', id: 'phone-switch-forced', text: T('Set by BRIGLIA_EXPERIMENTAL_PHONE in this Briglia’s environment.', 'Impostata da BRIGLIA_EXPERIMENTAL_PHONE nell’ambiente di questo Briglia.') }));
     } else if (!P.running && P.unit_forces_on) {
       rows.push(h('p', { class: 'small', id: 'phone-switch-unit', text: T('The background service still sets BRIGLIA_EXPERIMENTAL_PHONE=1. Run briglia service install so this switch decides.',
         'Il servizio in background imposta ancora BRIGLIA_EXPERIMENTAL_PHONE=1. Esegui briglia service install perché decida questo interruttore.') }));
@@ -436,14 +456,15 @@
     var title = h('h2', { class: 'section', text: T('Phone app', 'App per il telefono') });
     if (P.child) {
       return h('div', { class: 'assistants', id: 'phone-section' }, [title,
-        h('p', { class: 'small', id: 'phone-child', text: T('To pair a phone with this assistant, open its own menu: ', 'Per abbinare un telefono a questo assistente, apri il suo menu: ') + 'briglia --profile ' + P.profile + ' menu' })]);
+        h('p', { class: 'small', id: 'phone-child', text: T('A phone connected in your first assistant’s menu shows this assistant too. An earlier version of the app needs a code of its own for each assistant: ',
+          'Un telefono collegato nel menu del tuo primo assistente mostra anche questo. Una versione precedente dell’app richiede un codice per ogni assistente: ') + 'briglia --profile ' + P.profile + ' menu' })]);
     }
     var lead = h('p', { class: 'small', text: T('Talk to Briglia from the Briglia app on your phone. You pair a phone here: it scans a code shown on this screen.',
       'Parla con Briglia dall’app Briglia sul telefono. Il telefono si abbina qui: inquadra un codice mostrato su questo schermo.') });
     if (!P.running) {
       return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead, notice('phone')].concat(phoneSwitchRow(P), [
         h('div', { class: 'notice info' }, [T('Briglia is not running. Start it (top right) to pair a phone or to see your phones.',
-          'Briglia non è in funzione. Avviala (in alto a destra) per abbinare un telefono o vedere i tuoi telefoni.')])]));
+          'Briglia non è in funzione. Avvialo (in alto a destra) per abbinare un telefono o vedere i tuoi telefoni.')])]));
     }
     if (!(P.switch_running && P.switch_running.on)) {
       return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead, notice('phone')].concat(phoneSwitchRow(P), [
@@ -455,7 +476,7 @@
       ? T('Briglia is updating; phones can be changed again in a moment.', 'Briglia si sta aggiornando; tra un momento potrai di nuovo modificare i telefoni.')
       : T('Briglia is replacing its memory right now; phones can be changed again in a moment.', 'Briglia sta sostituendo la sua memoria; tra un momento potrai di nuovo modificare i telefoni.')]) : null;
     var unknown = P.known === false ? h('div', { class: 'notice warn' }, [T('The list of phones cannot be read right now. It is tried again by itself.',
-      'L’elenco dei telefoni non si può leggere in questo momento. Riprovo da sola.')]) : null;
+      'L’elenco dei telefoni non si può leggere in questo momento. Briglia riprova da solo.')]) : null;
     var kids = [title, lead, notice('phone'), held, unknown].concat(phoneSwitchRow(P));
     if (P.just_paired) {
       var who = phones.filter(function (p) { return p.id === P.just_paired; })[0];
@@ -494,14 +515,15 @@
     if (phones.length) {
       kids.push(h('div', { class: 'acards', id: 'phone-list' }, phones.map(function (p) {
         var confirming = phoneConfirm && phoneConfirm.pairing === p.pairing;
+        var namesake = phones.some(function (q) { return q !== p && q.name === p.name; });
         var body = [h('div', { class: 'top' }, [h('span', { class: 'ttl', text: p.name }), h('span', { class: 'badge ok', text: T('Paired', 'Abbinato') })]),
-          h('div', { class: 'val', text: T('Since ', 'Dal ') + phoneDate(p.paired_at) + ' · id ' + p.id })];
+          h('div', { class: 'val', text: T('Since ', 'Dal ') + phoneDate(p.paired_at) + (namesake ? ' · id ' + p.id : '') })];
         if (confirming) {
           body.push(h('div', { class: 'small', text: phoneConfirm.kind === 'erase'
-            ? T('Remove this phone and tell it to erase its chat? For a lost phone: when that phone is next online, Briglia tells it to erase the chat. Briglia keeps trying for 30 days; resetting the phone link ends that.',
-                'Rimuovere questo telefono e dirgli di cancellare la chat? Per un telefono smarrito: quando quel telefono tornerà online, Briglia gli dirà di cancellare la chat. Briglia continua a provarci per 30 giorni; azzerare il collegamento con i telefoni interrompe i tentativi.')
-            : T('Remove this phone? It stops receiving messages. Its chat stays readable on that phone.',
-                'Rimuovere questo telefono? Non riceverà più messaggi. La sua chat resta leggibile su quel telefono.') }));
+            ? T('Remove this phone and tell it to erase its messages? For a lost phone: when it is next online, Briglia tells it to do that. Briglia keeps trying for 30 days; resetting the phone link ends that.',
+                'Rimuovere questo telefono e dirgli di cancellare i suoi messaggi? Per un telefono smarrito: quando tornerà online, Briglia glielo dirà. Briglia continua a provarci per 30 giorni; azzerare il collegamento con i telefoni interrompe i tentativi.')
+            : T('Remove this phone? It stops receiving messages. What it has received stays readable on that phone.',
+                'Rimuovere questo telefono? Non riceverà più messaggi. Ciò che ha ricevuto resta leggibile su quel telefono.') }));
           body.push(h('div', { class: 'acts' }, [
             h('button', { class: 'btn danger small', type: 'button', id: 'phone-confirm-' + p.pairing, disabled: inflight > 0, onclick: function () {
               var erase = phoneConfirm.kind === 'erase'; phoneConfirm = null;
@@ -567,8 +589,11 @@
     }
     if (phoneConfirm && phoneConfirm.kind === 'reset') {
       kids.push(h('div', { class: 'notice warn', id: 'phone-reset-confirm' }, [h('div', {}, [
-        h('div', { text: T('Reset the phone link? Every phone is removed and has to be paired again, and each starts an empty chat. Use this if you are not sure who can reach your assistant.',
-          'Azzerare il collegamento con i telefoni? Tutti i telefoni vengono rimossi e vanno abbinati di nuovo, e ciascuno riparte da una chat vuota. Usalo se non sei sicuro di chi può raggiungere il tuo assistente.')
+        // (Only the first assistant's reset is for the whole computer.)
+        h('div', { text: (P.pair_warning ? T('Reset the phone link?', 'Azzerare il collegamento con i telefoni?')
+          : T('Reset the phone link for all assistants on this computer?', 'Azzerare il collegamento con i telefoni per tutti gli assistenti su questo computer?'))
+          + T(' Every phone is removed and has to be paired again, and each starts an empty chat. Use this if you are not sure who can reach your assistant.',
+          ' Tutti i telefoni vengono rimossi e vanno abbinati di nuovo, e ciascuno riparte da una chat vuota. Usalo se non sei sicuro di chi può raggiungere il tuo assistente.')
           + (P.erase_owed ? T(' A removed phone that has not been told to erase its chat yet will not be told after the reset.',
             ' Dopo l’azzeramento, a un telefono rimosso che non ha ancora ricevuto l’ordine di cancellare la chat non verrà più detto di farlo.') : '') }),
         h('div', { class: 'acts' }, [
@@ -583,21 +608,47 @@
   }
 
   // ---------- Assistants (several assistants, MULTI_ASSISTANT_PLAN §28.3) ----------
-  var renaming = null;          // profile whose card shows the rename field
+  var renaming = null;          // profile whose name and character are being edited
   var renameValue = '';
-  var addForm = { name: '', profile: '', profileTouched: false, template: '', copy: true, token: '' };
+  var renameCharacter = null;   // the character picked there, null: not touched
+  var deleting = null;          // profile whose card asks to confirm deletion
+  var addForm = null;
 
   // A settings page opened for another assistant from the Assistants page.
   function childNote() {
     if (!S.menu_child) return null;
     return h('div', { class: 'notice info' }, [T('These are the settings of the assistant ‘', 'Queste sono le impostazioni dell’assistente ‘') + (S.assistant_name || '') +
-      T('’. Start and stop it from your first assistant’s menu.', '’. Avvialo e fermalo dal menu del tuo primo assistente.')]);
+      T('’. Turn it on and off in your first assistant’s menu.', '’. Accendilo e spegnilo nel menu del tuo primo assistente.')]);
   }
 
   function slugify(name) {
     var t = (name || '').normalize ? name.normalize('NFD').replace(/[̀-ͯ]/g, '') : (name || '');
     t = t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20).replace(/-+$/, '');
     return t || 'assistant';
+  }
+
+  function renameButton(c, A, label) {
+    return h('button', { class: 'btn ghost small', type: 'button', id: 'edit-' + c.profile, disabled: inflight > 0 || A.gate,
+      onclick: function () { renaming = c.profile; renameValue = c.name; renameCharacter = null; deleting = null; render(); } }, [label || T('Name and character', 'Nome e personaggio')]);
+  }
+
+  function renameRow(c, A) {
+    var free = A.free_characters || [];
+    var choices = c.character && free.length ? Object.keys(characterLabels()).filter(function (id) {
+      return id === c.character || free.indexOf(id) !== -1;
+    }) : [];
+    var input = h('input', { type: 'text', id: 'rename-' + c.profile, value: renameValue, maxlength: '40', autocomplete: 'off', 'aria-label': T('Name', 'Nome') });
+    input.addEventListener('input', function () { renameValue = input.value; });
+    return h('div', { class: 'edit' }, [
+      h('div', { class: 'input-row' }, [input]),
+      choices.length ? characterChips(choices, 'rename-character-', renameCharacter || c.character, function (id) { renameCharacter = id; render(); }) : null,
+      h('div', { class: 'acts' }, [
+        h('button', { class: 'btn primary small', type: 'button', id: 'rename-save', disabled: inflight > 0, onclick: function () {
+          var body = { profile: c.profile, name: renameValue };
+          if (renameCharacter && renameCharacter !== c.character) body.character = renameCharacter;
+          act('assistant_rename', body, 'assistants').then(function (j) { if (j.ok) { renaming = null; render(); } });
+        } }, [T('Save', 'Salva')]),
+        h('button', { class: 'btn ghost small', type: 'button', onclick: function () { renaming = null; render(); } }, [T('Cancel', 'Annulla')])])]);
   }
 
   function assistantsSection() {
@@ -607,37 +658,54 @@
     var gate = A.gate ? h('div', { class: 'notice warn' }, [T('Briglia is replacing its memory right now (a wipe or a memory import); the assistants can be changed again in a moment.',
       'Briglia sta sostituendo la sua memoria (cancellazione o importazione); tra un momento potrai di nuovo modificare gli assistenti.')]) : null;
     var addBtn = h('button', { class: 'btn secondary', type: 'button', id: 'assistant-add', disabled: inflight > 0 || A.gate || cards.length >= A.max,
-      onclick: function () { addForm = { name: '', profile: '', profileTouched: false, template: '', copy: true, token: '' }; local.assistants = { notice: null }; view = { kind: 'addassistant' }; render(); window.scrollTo(0, 0); } },
-      ['+ ' + T('Add assistant', 'Aggiungi assistente')]);
+      onclick: function () { addForm = { name: '', profile: '', profileTouched: false, template: '', copy: true, token: '', character: null }; local.assistants = { notice: null }; view = { kind: 'addassistant' }; render(); window.scrollTo(0, 0); } },
+      ['+ ' + T('New assistant', 'Nuovo assistente')]);
     if (cards.length < 2) {
-      return h('div', { class: 'assistants single' }, [notice('assistants'), gate, h('div', { class: 'actions' }, [addBtn])]);
+      var first = S.assistant || {};
+      var only = first.name && !first.is_new ? { profile: 'default', name: first.name, character: first.character } : null;
+      return h('div', { class: 'assistants single' }, [h('h2', { class: 'section', text: T('Assistants', 'Assistenti') }), notice('assistants'), gate,
+        only && renaming === 'default' ? renameRow(only, A) : null,
+        h('div', { class: 'actions' }, [addBtn, only && renaming !== 'default' ? renameButton(only, A, T(only.name + '’s name and character', 'Nome e personaggio di ' + only.name)) : null])]);
     }
     var grid = h('div', { class: 'acards' }, cards.map(function (c) {
+      // On its way: neither button until it is on, off or didn't start.
+      var moving = c.starting || c.stopping;
       var state = c.state !== 'active' ? (c.state === 'adding' ? T('Being set up', 'In preparazione') : T('Being removed', 'In rimozione'))
-        : c.running ? T('Running', 'In funzione') : T('Stopped', 'Fermo');
+        : c.stopping ? T('Turning off…', 'Spegnimento…') : c.running ? T('On', 'Acceso')
+        : c.starting ? T('Starting…', 'Avvio…') : c.failed ? T('Didn’t start', 'Non si è avviato') : T('Off', 'Spento');
       var buttons = [];
       if (!c.is_default && c.state === 'active') {
         buttons.push(h('button', { class: 'btn secondary small', type: 'button', disabled: inflight > 0 || A.gate,
           onclick: function () { act('assistant_settings', { profile: c.profile }, 'assistants'); } }, [T('Settings', 'Impostazioni')]));
-        if (!c.running) buttons.push(h('button', { class: 'btn primary small', type: 'button', id: 'start-' + c.profile, disabled: inflight > 0 || A.gate,
-          onclick: function () { act('assistant_start', { profile: c.profile }, 'assistants'); } }, ['▶ ' + T('Start', 'Avvia')]));
-        else buttons.push(h('button', { class: 'btn danger small', type: 'button', id: 'stop-' + c.profile, disabled: inflight > 0 || A.gate,
-          onclick: function () { act('assistant_stop', { profile: c.profile }, 'assistants'); } }, ['■ ' + T('Stop', 'Ferma')]));
+        if (!moving && !c.running) buttons.push(h('button', { class: 'btn primary small', type: 'button', id: 'start-' + c.profile, disabled: inflight > 0 || A.gate,
+          onclick: function () { c.starting = true; act('assistant_start', { profile: c.profile }, 'assistants'); } }, ['▶ ' + T('Turn on', 'Accendi')]));
+        if (!moving && c.running) buttons.push(h('button', { class: 'btn danger small', type: 'button', id: 'stop-' + c.profile, disabled: inflight > 0 || A.gate,
+          onclick: function () { c.stopping = true; act('assistant_stop', { profile: c.profile }, 'assistants'); } }, ['■ ' + T('Turn off', 'Spegni')]));
       }
-      if (c.state === 'active') buttons.push(h('button', { class: 'btn ghost small', type: 'button', disabled: inflight > 0 || A.gate,
-        onclick: function () { renaming = c.profile; renameValue = c.name; render(); } }, [T('Rename', 'Rinomina')]));
+      if (c.state === 'active') buttons.push(renameButton(c, A));
+      // Also on a card left half-way by a crash: deleting finishes it.
+      if (!c.is_default) buttons.push(h('button', { class: 'btn ghost small', type: 'button', id: 'delete-' + c.profile, disabled: inflight > 0 || A.gate,
+        onclick: function () { deleting = c.profile; renaming = null; render(); } }, [T('Delete…', 'Elimina…')]));
       var body = [h('div', { class: 'top' }, [h('span', { class: 'ttl', text: c.name }),
-        h('span', { class: 'badge ' + (c.running ? 'ok' : 'opt'), text: state })]),
+        h('span', { class: 'badge ' + (moving ? 'opt' : c.running ? 'ok' : c.failed ? 'todo' : 'opt'), text: state })]),
         h('div', { class: 'val', text: [c.bot || (c.has_bot ? T('bot set', 'bot impostato') : T('no Telegram bot yet', 'nessun bot Telegram')), c.model || ''].filter(Boolean).join(' · ') }),
-        c.is_default ? h('div', { class: 'small', text: T('Your first assistant (this menu).', 'Il tuo primo assistente (questo menu).') }) : null];
+        c.is_default ? h('div', { class: 'small', text: T('Your first assistant (this menu).', 'Il tuo primo assistente (questo menu).') })
+          : c.older && !c.stopping ? h('div', { class: 'small', id: 'older-' + c.profile, text: T('Still runs the previous version of Briglia. Turn it off and on again.',
+            'Usa ancora la versione precedente di Briglia. Spegnilo e riaccendilo.') }) : null];
       if (renaming === c.profile) {
-        var input = h('input', { type: 'text', id: 'rename-' + c.profile, value: renameValue, maxlength: '40', autocomplete: 'off' });
-        input.addEventListener('input', function () { renameValue = input.value; });
-        body.push(h('div', { class: 'input-row' }, [input,
-          h('button', { class: 'btn primary small', type: 'button', disabled: inflight > 0, onclick: function () {
-            act('assistant_rename', { profile: c.profile, name: renameValue }, 'assistants').then(function (j) { if (j.ok) { renaming = null; render(); } });
-          } }, [T('Save', 'Salva')]),
-          h('button', { class: 'btn ghost small', type: 'button', onclick: function () { renaming = null; render(); } }, [T('Cancel', 'Annulla')])]));
+        body.push(renameRow(c, A));
+      } else if (deleting === c.profile && !c.is_default) {
+        body.push(h('div', { class: 'notice warn', id: 'delete-confirm-' + c.profile }, [h('div', {}, [
+          h('div', {}, [h('b', { text: T('Delete ', 'Eliminare ') + c.name + '?' })]),
+          h('p', { text: T('Deleting this assistant stops its current task and permanently deletes its private memory, reminders, automations and settings from this computer. You can’t undo this.',
+            'L’eliminazione interrompe il lavoro in corso e cancella definitivamente da questo computer la memoria privata, i promemoria, le automazioni e le impostazioni dell’assistente. Non puoi annullare questa operazione.') }),
+          h('p', { text: T('What it wrote to your other assistants stays, and so do your files, accounts and the chats on your phones.',
+            'Quello che ha scritto agli altri assistenti resta, e restano anche i tuoi file, gli account e le chat sui tuoi telefoni.') }),
+          h('div', { class: 'acts' }, [
+            h('button', { class: 'btn danger small', type: 'button', id: 'delete-yes-' + c.profile, disabled: inflight > 0 || A.gate, onclick: function () {
+              deleting = null; act('assistant_delete', { profile: c.profile, name: c.name }, 'assistants');
+            } }, [T('Delete ', 'Elimina ') + c.name]),
+            h('button', { class: 'btn ghost small', type: 'button', onclick: function () { deleting = null; render(); } }, [T('Cancel', 'Annulla')])])])]));
       } else {
         body.push(h('div', { class: 'acts' }, buttons));
       }
@@ -650,36 +718,98 @@
     ]);
   }
 
+  function characterLabels() {
+    return {
+      bree: ['Bree', T('pony', 'pony')], ginger: ['Ginger', T('fox', 'volpe')],
+      tofu: ['Tofu', T('rabbit', 'coniglio')], domino: ['Domino', T('panda', 'panda')],
+      rigatoni: ['Rigatoni', T('kitten', 'gattino')], hugo: ['Hugo', T('elephant', 'elefante')],
+      mango: ['Mango', T('duckling', 'anatroccolo')], verdi: ['Verdi', T('turtle', 'tartaruga')]
+    };
+  }
+
+  function characterChips(ids, prefix, chosen, pick) {
+    var labels = characterLabels();
+    return h('div', { class: 'chips', role: 'group', 'aria-label': T('Character', 'Personaggio') }, ids.map(function (id) {
+      var on = id === chosen;
+      return h('button', { type: 'button', id: prefix + id, class: 'chip' + (on ? ' on' : ''), 'aria-pressed': on ? 'true' : 'false',
+        onclick: function () { pick(id); } }, [labels[id][0] + ' (' + labels[id][1] + ')']);
+    }));
+  }
+
+  function characterPicker(A, f, setName) {
+    var labels = characterLabels();
+    var free = Object.keys(labels).filter(function (id) {
+      return Array.isArray(A.free_characters) && A.free_characters.indexOf(id) !== -1;
+    });
+    var picked = f.character;
+    if (!free.length && !picked) return null;
+    // Keep an invalidated selection blocked even if a later poll restores
+    // the old list. Only a deliberate pick or reset can release it.
+    if (picked && (free.indexOf(picked.id) === -1 || picked.basis !== A.character_basis)) picked.stale = true;
+    var stale = picked && picked.stale;
+    function option(id, label, active) {
+      return h('button', { type: 'button', id: 'assistant-character-' + (id || 'auto'),
+        class: 'chip' + (active ? ' on' : ''), 'aria-pressed': active ? 'true' : 'false',
+        disabled: inflight > 0 || A.gate, onclick: function () {
+          f.character = id ? { id: id, basis: A.character_basis, stale: false } : null;
+          if (id) setName(labels[id][0]);
+          local.assistants.notice = null;
+          render();
+        } }, [label]);
+    }
+    var options = [option('', T('Assign automatically', 'Assegna automaticamente'), !picked)];
+    free.forEach(function (id) {
+      options.push(option(id, labels[id][0] + ' (' + labels[id][1] + ')', picked && !stale && picked.id === id));
+    });
+    return h('div', { class: 'input-wrap', role: 'group', 'aria-labelledby': 'assistant-character-label' }, [
+      h('div', { class: 'label', id: 'assistant-character-label', text: T('Character (optional)', 'Personaggio (facoltativo)') }),
+      stale ? h('div', { class: 'notice warn', role: 'alert', id: 'assistant-character-stale' }, [
+        T('The list changed. Choose a character again or select “Assign automatically”.',
+          'L’elenco è cambiato. Scegli di nuovo un personaggio o seleziona “Assegna automaticamente”.')]) : null,
+      h('div', { class: 'chips' }, options)
+    ]);
+  }
+
   function addAssistantView() {
     var A = S.assistants || { templates: [] };
     var f = addForm;
     var nameIn = h('input', { type: 'text', id: 'assistant-name', value: f.name, maxlength: '40', autocomplete: 'off', placeholder: T('e.g. Work', 'es. Lavoro') });
-    nameIn.addEventListener('input', function () { f.name = nameIn.value; if (!f.profileTouched) { f.profile = slugify(f.name); var p = $('assistant-profile'); if (p) p.value = f.profile; } });
+    function setName(name) {
+      f.name = name;
+      if (!f.profileTouched) { f.profile = slugify(name); idIn.value = f.profile; }
+    }
+    nameIn.addEventListener('input', function () { setName(nameIn.value); });
     var idIn = h('input', { type: 'text', id: 'assistant-profile', value: f.profile, maxlength: '24', autocomplete: 'off' });
     idIn.addEventListener('input', function () { f.profile = idIn.value; f.profileTouched = true; });
-    var tokIn = h('input', { type: 'password', id: 'assistant-token', value: f.token, autocomplete: 'off', placeholder: '123456789:AA…' });
+    var tokIn = h('input', { type: 'password', id: 'assistant-token', autocomplete: 'off', placeholder: '123456789:AA…' });
+    tokIn.value = f.token;
     tokIn.addEventListener('input', function () { f.token = tokIn.value; });
     var templates = h('div', { class: 'chips' }, (A.templates || []).map(function (t) {
       return h('button', { class: 'chip' + (f.template === t.id ? ' on' : ''), type: 'button', onclick: function () {
         f.template = f.template === t.id ? '' : t.id;
-        if (f.template) { f.name = t.name; if (!f.profileTouched) f.profile = slugify(t.name); }
+        if (f.template) setName(t.name);
         render();
       } }, [t.name]);
     }));
     var copy = h('input', { type: 'checkbox', id: 'assistant-copy' });
     copy.checked = f.copy;
     copy.addEventListener('change', function () { f.copy = copy.checked; });
+    var picker = characterPicker(A, f, setName);
+    function blocked() {
+      return inflight > 0 || !S.assistants || S.assistants.gate || (f.character && f.character.stale);
+    }
     return [
       h('div', { class: 'eyebrow', text: T('Assistants', 'Assistenti') }),
-      h('h1', { text: T('Add an assistant', 'Aggiungi un assistente') }),
-      h('p', { class: 'lead', text: T('Each assistant is a separate Briglia with its own Telegram bot, memory, reminders and settings. They all run at the same time.',
-        'Ogni assistente è un Briglia a sé, con il suo bot Telegram, la sua memoria, i suoi promemoria e le sue impostazioni. Funzionano tutti insieme.') }),
-      h('p', { class: 'small', text: T('Assistants on this computer can write to each other in a shared room. Each assistant can read every message in the room, including those addressed to other assistants.',
-        'Gli assistenti su questo computer possono scriversi in una stanza condivisa. Ogni assistente può leggere tutti i messaggi nella stanza, compresi quelli indirizzati ad altri assistenti.') }),
+      h('h1', { text: T('New assistant', 'Nuovo assistente') }),
+      h('p', { class: 'lead', text: T('Give each assistant its own area, such as work, health or personal matters. Each has its own memory and settings, and they all run at the same time.',
+        'Dai a ogni assistente un ambito diverso, come lavoro, salute o questioni personali. Ognuno ha la sua memoria e le sue impostazioni, e funzionano tutti insieme.') }),
+      h('p', { class: 'small', text: T('They can write to each other. Each can read all of these messages, and the others’ files on this computer. If two of them work on the same files, one can undo the other’s changes.',
+        'Possono scriversi. Ognuno può leggere tutti questi messaggi e i file degli altri su questo computer. Se due lavorano sugli stessi file, uno può annullare le modifiche dell’altro.') }),
       notice('assistants'),
+      picker,
       h('div', { class: 'input-wrap' }, [h('label', { text: T('A starting point (optional)', 'Un punto di partenza (facoltativo)') }), templates]),
       h('div', { class: 'input-wrap' }, [h('label', { for: 'assistant-name', text: T('Its name', 'Il suo nome') }), h('div', { class: 'input-row' }, [nameIn])]),
-      h('div', { class: 'input-wrap' }, [h('label', { for: 'assistant-profile', text: T('Short id (for commands; can’t be changed later)', 'Id breve (per i comandi; non si può cambiare dopo)') }), h('div', { class: 'input-row' }, [idIn])]),
+      h('div', { class: 'input-wrap' }, [h('label', { for: 'assistant-profile', text: T('Short name for commands (can’t be changed later)', 'Nome breve per i comandi (non si può cambiare dopo)') }), h('div', { class: 'input-row' }, [idIn])]),
       h('label', { class: 'check', for: 'assistant-copy' }, [copy, ' ' + T('Use the same API keys and AI as your first assistant', 'Usa le stesse chiavi API e la stessa AI del tuo primo assistente')]),
       h('h2', { class: 'section', text: T('Its own Telegram bot', 'Il suo bot Telegram') }),
       h('ol', { class: 'howto' }, [
@@ -688,15 +818,24 @@
         h('li', {}, [T('Paste the token it gives you here.', 'Incolla qui il token che ti dà.')]),
       ]),
       h('div', { class: 'input-wrap' }, [h('label', { for: 'assistant-token', text: T('Bot token (you can also add it later)', 'Token del bot (puoi anche aggiungerlo dopo)') }), h('div', { class: 'input-row' }, [tokIn])]),
-      h('p', { class: 'small', text: T('All assistants run as you on this computer: each can read the others’ files, and Briglia only stops its own edit tools from clashing. Use a separate computer user for a hard wall.',
-        'Tutti gli assistenti funzionano come te su questo computer: ognuno può leggere i file degli altri, e Briglia evita solo che i suoi strumenti di modifica si scontrino. Per una separazione netta usa un altro utente del computer.') }),
       h('div', { class: 'actions' }, [
-        h('button', { class: 'btn primary', type: 'button', id: 'assistant-create', disabled: inflight > 0 || (S.assistants && S.assistants.gate), onclick: function () {
-          act('assistant_add', { name: f.name, profile: f.profile, template: f.template, copy_keys: f.copy, token: f.token.trim() }, 'assistants').then(function (j) {
-            if (j.ok) { local.assistants = { notice: { kind: 'ok', text: j.message } }; backToDashboard(); }
+        h('button', { class: 'btn primary', type: 'button', id: 'assistant-create', disabled: blocked(), onclick: function () {
+          if (blocked()) return;
+          var body = { name: f.name, profile: f.profile, template: f.template, copy_keys: f.copy, token: f.token.trim() };
+          if (f.character) {
+            body.character = f.character.id;
+            body.character_basis = f.character.basis;
+          }
+          act('assistant_add', body, 'assistants').then(function (j) {
+            if (!j.ok) return;
+            f.token = '';
+            // Green only if it is on or starting.
+            var off = ((S.assistants || {}).cards || []).some(function (c) { return c.name === body.name.trim() && !c.running && !c.starting; });
+            local.assistants = { notice: { kind: off ? 'info' : 'ok', text: j.message } };
+            backToDashboard();
           });
         } }, [inflight > 0 ? T('Setting it up…', 'Lo preparo…') : T('Create assistant', 'Crea assistente')]),
-        h('button', { class: 'btn ghost', type: 'button', onclick: function () { backToDashboard(); } }, [T('Cancel', 'Annulla')]),
+        h('button', { class: 'btn ghost', type: 'button', onclick: function () { f.token = ''; backToDashboard(); } }, [T('Cancel', 'Annulla')]),
       ]),
     ];
   }
@@ -735,11 +874,12 @@
     return [
       usingBar(),
       h('div', { class: 'eyebrow', text: T('Settings', 'Impostazioni') }),
-      h('h1', { text: T('Briglia', 'Briglia') }),
+      h('h1', { text: S.menu_child && S.assistant_name ? S.assistant_name : 'Briglia' }),
       h('div', { class: 'runstate on' }, [h('span', { class: 'pausedot' }), h('span', {}, [h('b', { text: T('Briglia is running', 'Briglia è in funzione') }),
         ' · ' + T('changes apply right away, between messages.', 'le modifiche valgono subito, tra un messaggio e l’altro.')])]),
       missing.length ? h('div', { class: 'notice warn' }, [T('Still needed: ', 'Mancano ancora: ') + missing.map(function (s) { return s.title; }).join(', ') + '.']) : null,
       notice('dashboard'),
+      childNote(),
       assistantsSection(),
       phoneSection(),
       securityNote(),
@@ -749,7 +889,7 @@
       h('div', { class: 'actions' }, [
         h('button', { class: 'btn ghost', type: 'button', onclick: function () { finish('quit'); } }, [T('Close this page', 'Chiudi questa pagina')]),
       ]),
-      h('p', { class: 'small', text: S.run_mode === 'app'
+      S.menu_child ? null : h('p', { class: 'small', text: S.run_mode === 'app'
         ? T('Stop (top right) turns Briglia off. To start it again, open the Briglia app and turn it on.', 'Ferma (in alto a destra) spegne Briglia. Per riavviarlo, apri l\u2019app Briglia e accendilo.')
         : service
         ? T('Stop (top right) turns Briglia off, also after a restart of this computer. To start it again, type briglia menu.', 'Ferma (in alto a destra) spegne Briglia, anche dopo un riavvio del computer. Per riavviarlo, scrivi briglia menu.')
@@ -774,6 +914,20 @@
         ]),
       ];
     }
+    // Another assistant: the first one's page turns it on.
+    if (S.menu_child) {
+      return [
+        h('div', { class: 'celebrate' }, [svg(CHECK, { width: '3' })]),
+        h('h1', { text: T('Everything’s ready!', 'È tutto pronto!') }),
+        h('p', { class: 'lead', text: S.running ? T('This assistant is on. You can close this page.', 'Questo assistente è acceso. Puoi chiudere questa pagina.')
+          : T('Now turn it on in your first assistant’s menu: type briglia menu in a terminal and find it under Assistants.', 'Ora accendilo nel menu del tuo primo assistente: scrivi briglia menu in un terminale e cercalo in Assistenti.') }),
+        notice('finish'),
+        h('div', { class: 'actions' }, [
+          h('button', { class: 'btn primary', type: 'button', onclick: function () { finish('quit'); } }, [T('Close', 'Chiudi')]),
+          h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [T('See all settings', 'Vedi tutte le impostazioni')]),
+        ]),
+      ];
+    }
     return [
       h('div', { class: 'celebrate' }, [svg(CHECK, { width: '3' })]),
       h('h1', { text: T('Everything’s ready!', 'È tutto pronto!') }),
@@ -790,6 +944,8 @@
   }
 
   function closingView() {
+    var stays = S.assistants && S.assistants.stays_on;
+    stays = stays ? h('p', { class: 'lead', id: 'stays-on', text: plain(stays) }) : null;
     var start = S.closing === 'start';
     var mac = S.platform !== 'linux';
     if (S.closing === 'stop' && S.running) {
@@ -797,14 +953,14 @@
         h('h1', { text: T('Stopping Briglia', 'Fermo Briglia') }),
         h('p', { class: 'lead', text: hostedApp()
           ? T('Briglia is shutting down. Everything is saved; you can close this page. To start it again, open the Briglia app and turn it on.', 'Briglia si sta spegnendo. È tutto salvato; puoi chiudere questa pagina. Per riavviarlo, apri l’app Briglia e accendilo.')
-          : T('Briglia is shutting down. Everything is saved; you can close this page. To start it again, type briglia menu.', 'Briglia si sta spegnendo. È tutto salvato; puoi chiudere questa pagina. Per riavviarlo, scrivi briglia menu.') }),
+          : T('Briglia is shutting down. Everything is saved; you can close this page. To start it again, type briglia menu.', 'Briglia si sta spegnendo. È tutto salvato; puoi chiudere questa pagina. Per riavviarlo, scrivi briglia menu.') }), stays,
       ]);
     }
     if (S.closing === 'stop') {
       return h('div', { class: 'gone' }, [
         h('h1', { text: T('Briglia is stopped', 'Briglia è fermo') }),
         h('p', { class: 'lead', text: mac ? T('Everything is saved. You can close this page. To start Briglia again, type briglia menu and press Start.', 'È tutto salvato. Puoi chiudere questa pagina. Per riavviare Briglia, scrivi briglia menu e premi Avvia.')
-          : T('Everything is saved, and Briglia won’t start by itself when this computer turns on. To start it again, type briglia menu and press Start.', 'È tutto salvato, e Briglia non partirà da solo all’accensione del computer. Per riavviarlo, scrivi briglia menu e premi Avvia.') }),
+          : T('Everything is saved, and Briglia won’t start by itself when this computer turns on. To start it again, type briglia menu and press Start.', 'È tutto salvato, e Briglia non partirà da solo all’accensione del computer. Per riavviarlo, scrivi briglia menu e premi Avvia.') }), stays,
       ]);
     }
     return h('div', { class: 'gone' }, [
@@ -842,7 +998,7 @@
   }
 
   function stepHeader(id, eyebrow, title, lead) {
-    if (!eyebrow && id === 'ai' && !guided) eyebrow = T('AI lane', 'Fornitore AI');
+    if (!eyebrow && id === 'ai' && !guided) eyebrow = T('AI provider', 'Fornitore AI');
     return [h('div', { class: 'eyebrow', text: eyebrow || (stepInfo(id).required ? T('Step ', 'Passo ') + (ORDER.indexOf(id) + 1) : T('Optional', 'Facoltativo')) }),
       h('h1', { text: title }), lead ? h('p', { class: 'lead', text: lead }) : null];
   }
@@ -855,7 +1011,7 @@
       (guided && done) ? h('button', { class: 'btn primary', type: 'button', onclick: function () { next(id); } }, [T('Continue →', 'Continua →')]) : null,
       (guided && !done && optional) ? h('button', { class: 'btn secondary', type: 'button', onclick: function () { next(id); } }, [T('Skip for now', 'Salta per ora')]) : null,
       h('span', { class: 'spacer' }),
-      h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [guided ? T('See all settings', 'Vedi tutte le impostazioni') : (id === 'ai' ? T('← Your AI lanes', '← I tuoi fornitori AI') : T('← Back', '← Indietro'))]),
+      h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [guided ? T('See all settings', 'Vedi tutte le impostazioni') : (id === 'ai' ? T('← Your AI providers', '← I tuoi fornitori AI') : T('← Back', '← Indietro'))]),
     ]);
   }
 
@@ -993,16 +1149,35 @@
     return [h('p', { text: '?' })];
   }
 
+  // A new installation also chooses its first assistant here. Bree is already picked.
+  function firstAssistantPicker(first) {
+    var labels = characterLabels();
+    var name = h('input', { type: 'text', id: 'first-name', value: first.name, maxlength: '40', autocomplete: 'off' });
+    name.addEventListener('input', function () { first.name = name.value; });
+    return h('div', {}, [
+      characterChips(Object.keys(labels), 'first-', first.character, function (id) { first.character = id; first.name = labels[id][0]; render(); }),
+      h('div', { class: 'input-wrap' }, [h('label', { for: 'first-name', text: T('Your assistant’s name', 'Il nome del tuo assistente') }), h('div', { class: 'input-row' }, [name])]),
+    ]);
+  }
+
   function nameView(st) {
-    var out = stepHeader('name', null, T('What should Bree call you?', 'Come deve chiamarti Bree?'), T('Bree is the name of your assistant. You can change it later by asking Bree.', 'Bree è il nome del tuo assistente. Puoi cambiarlo in seguito chiedendolo a Bree.'));
+    var A = S.assistant || { name: 'Bree' };
+    // The user's name can already be saved while the assistant is still open: both are then shown together.
+    if (A.is_new && !st.first) { st.first = { character: 'bree', name: 'Bree' }; st.value = st.value || S.name || ''; }
+    var first = A.is_new ? st.first : null;
+    var out = first ? stepHeader('name', null, T('Choose your assistant', 'Scegli il tuo assistente'), T('Pick a character and a name. You can change both later.', 'Scegli un personaggio e un nome. Puoi cambiarli in seguito.'))
+      : stepHeader('name', null, T('What should ' + A.name + ' call you?', 'Come deve chiamarti ' + A.name + '?'), T(A.name + ' is the name of your assistant. You can change it later by asking ' + A.name + '.', A.name + ' è il nome del tuo assistente. Puoi cambiarlo in seguito chiedendolo a ' + A.name + '.'));
     out.push(notice('name'));
-    if (S.name && !st.editing) {
+    if (S.name && !st.editing && !first) {
       out.push(savedBox(S.name));
       out.push(navButtons('name', h('button', { class: 'btn secondary', type: 'button', onclick: function () { st.editing = true; st.value = S.name; render(); } }, [T('Change', 'Cambia')])));
       return out;
     }
+    if (first) out.push(firstAssistantPicker(first));
     out.push(field('name', { label: T('Your first name', 'Il tuo nome'), placeholder: T('e.g. Sofia', 'es. Sofia'), auto: false, button: T('Save', 'Salva'), onSubmit: function (v, current) {
-      return act('name', { name: v }, 'name', current).then(function (j) { if (j.ok && !j.stale && guided) next('name'); return j; });
+      var body = { name: v };
+      if (first) { body.character = first.character; body.assistant_name = first.name.trim() || characterLabels()[first.character][0]; }
+      return act('name', body, 'name', current).then(function (j) { if (j.ok && !j.stale && guided) next('name'); return j; });
     } }));
     out.push(navButtons('name'));
     return out;
@@ -1182,7 +1357,7 @@
     var confirming = confirmRemove === l.key;
     var editIt = function () {
       if (l.kind === 'openai') { local.dashboard = local.dashboard || {}; local.dashboard.notice = { kind: 'info', text: hostedApp()
-        ? T('The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI lane and switch to it.', 'L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.')
+        ? T('The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI provider and switch to it.', 'L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.')
         : T('The OpenAI API was set up with briglia setup in the terminal: change it there.', 'L’API di OpenAI è stata configurata con briglia setup nel terminale: modificala da lì.') }; render(); return; }
       edit = { lane: l.kind === 'server' ? 'local' : l.kind, id: l.id || null };
       delete local.srv; delete local['srv-url']; delete local['local-key'];
@@ -1221,7 +1396,7 @@
     var btn = h('button', { class: 'usingbtn' + (selOpen ? ' open' : ''), type: 'button', id: 'lane-select', 'aria-haspopup': 'listbox', 'aria-expanded': selOpen ? 'true' : 'false', disabled: inflight > 0,
       onclick: function (e) { e.stopPropagation(); selOpen = !selOpen; render(); } }, [
       h('span', { class: 'ulabel', text: T('Briglia is using', 'Briglia sta usando') }),
-      h('span', { class: 'uvalue' }, [h('span', { class: 'uname', text: cur ? cur.name : T('Choose a lane', 'Scegli un fornitore') }),
+      h('span', { class: 'uvalue' }, [h('span', { class: 'uname', text: cur ? cur.name : T('Choose a provider', 'Scegli un fornitore') }),
         cur && cur.model ? h('span', { class: 'umodel', text: cur.model }) : null]),
       h('span', { class: 'caret', text: '▾' })]);
     var panel = null;
@@ -1235,7 +1410,7 @@
           [h('span', { class: 'tick', text: l.active ? '✓' : '' }), h('span', { class: 'otext' }, [h('span', { class: 'oname', text: l.name }), sub ? h('span', { class: 'osub', text: sub }) : null])]);
       }));
     }
-    var hint = blocked.length ? h('p', { class: 'small usinghint' }, [T('Lanes marked “Needs an OpenAI API key” can be chosen once the key is saved. ', 'I fornitori con “Serve una chiave API di OpenAI” si possono scegliere dopo aver salvato la chiave. '),
+    var hint = blocked.length ? h('p', { class: 'small usinghint' }, [T('Providers marked “Needs an OpenAI API key” can be chosen once the key is saved. ', 'I fornitori con “Serve una chiave API di OpenAI” si possono scegliere dopo aver salvato la chiave. '),
       h('button', { class: 'btn ghost small', type: 'button', id: 'using-add-key', onclick: function () { selOpen = false; openStep('openai', false); } }, [T('Add the OpenAI key', 'Aggiungi la chiave OpenAI')])]) : null;
     return h('div', { class: 'usingbar', id: 'usingbar' }, [btn, panel, hint]);
   }
@@ -1244,7 +1419,7 @@
     var a = S.ai || {};
     var full = (a.servers || []).length >= (a.max_servers || 20);
     return h('div', { class: 'lanehome' }, [
-      h('h2', { class: 'section', text: T('Your AI lanes', 'I tuoi fornitori AI') }),
+      h('h2', { class: 'section', text: T('Your AI providers', 'I tuoi fornitori AI') }),
       h('p', { class: 'small', text: list.length > 1 ? T('Briglia thinks with the one marked In use. Switch with “Briglia is using” at the top; the others stay saved.', 'Briglia ragiona con quello segnato In uso. Cambia con “Briglia sta usando” in alto; gli altri restano salvati.')
         : T('Add more to switch between them any time.', 'Aggiungine altri per passare dall’uno all’altro quando vuoi.') }),
       a.servers_damaged ? h('div', { class: 'notice bad' }, [hostedApp()
@@ -1255,7 +1430,7 @@
         : T('Right now Briglia uses ' + a.other + ' (set up with briglia setup).', 'Adesso Briglia usa ' + a.other + ' (configurato con briglia setup).')]) : null,
       list.length ? h('div', { class: 'lanegrid' }, list.map(laneHomeCard)) : h('p', { class: 'lead', text: T('No AI set up yet.', 'Nessuna AI configurata.') }),
       h('button', { class: 'addlane', type: 'button', id: 'add-lane', disabled: inflight > 0, onclick: function () { cancelTimers(); confirmRemove = null; view = { kind: 'addlane' }; render(); window.scrollTo(0, 0); } },
-        ['+ ' + T('Add a lane', 'Aggiungi un fornitore')]),
+        ['+ ' + T('Add a provider', 'Aggiungi un fornitore')]),
     ]);
   }
   // "+ Add a lane": the four kinds. ChatGPT, OpenCode Go and OpenRouter are
@@ -1266,8 +1441,8 @@
     var added = { chatgpt: c.state === 'signed_in', opencode: !!(prov.opencode || {}).configured, openrouter: !!(prov.openrouter || {}).configured };
     var servers = (a.servers || []).length, full = servers >= (a.max_servers || 20);
     return [
-      h('div', { class: 'eyebrow', text: T('AI lanes', 'Fornitori AI') }),
-      h('h1', { text: T('Add a lane', 'Aggiungi un fornitore') }),
+      h('div', { class: 'eyebrow', text: T('AI providers', 'Fornitori AI') }),
+      h('h1', { text: T('Add a provider', 'Aggiungi un fornitore') }),
       h('p', { class: 'lead', text: T('Pick what Briglia should think with. Everything you add stays saved, so you can switch any time.', 'Scegli con cosa deve ragionare Briglia. Tutto quello che aggiungi resta salvato, così puoi cambiare quando vuoi.') }),
       notice('addlane'),
       h('div', { class: 'lanes' }, LANES().map(function (l) {
@@ -1283,7 +1458,7 @@
         } }, [h('div', { class: 'top' }, [h('span', { class: 'n', text: l.name }), badge]), h('div', { class: 's', text: done ? T('Already added: edit it from its card.', 'Già aggiunto: modificalo dalla sua scheda.') : l.text })]);
       })),
       h('p', { class: 'small', text: T('OpenCode Go and servers also need an OpenAI API key, for reading web pages. ChatGPT and OpenRouter don’t.', 'OpenCode Go e i server richiedono anche una chiave API di OpenAI, per leggere le pagine web. ChatGPT e OpenRouter no.') }),
-      h('div', { class: 'actions' }, [h('span', { class: 'spacer' }), h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [T('← Your AI lanes', '← I tuoi fornitori AI')])]),
+      h('div', { class: 'actions' }, [h('span', { class: 'spacer' }), h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [T('← Your AI providers', '← I tuoi fornitori AI')])]),
     ];
   }
   // In the guided first run, "Choose a different AI" goes back to the picker.
@@ -1336,8 +1511,8 @@
     if (kind !== 'opencode' && kind !== 'local') return null;
     if (S.ai && S.ai.openai_key) return h('p', { class: 'small keyline', id: 'openai-inline-saved', text: T('Uses your saved OpenAI key', 'Usa la tua chiave OpenAI salvata') + (S.keys.openai ? ' (' + S.keys.openai + ')' : '') + '.' });
     return h('div', { class: 'inlinekey', id: 'openai-inline' }, [
-      h('div', { class: 'ititle', text: T('OpenAI key (needed for this lane)', 'Chiave OpenAI (serve per questo fornitore)') }),
-      h('p', { class: 'small' }, [T('Briglia reads web pages with OpenAI on this lane, so it can’t be used without the key. Get one at ', 'Con questo fornitore Briglia legge le pagine web con OpenAI, quindi senza la chiave non si può usare. La trovi su '),
+      h('div', { class: 'ititle', text: T('OpenAI key (needed for this provider)', 'Chiave OpenAI (serve per questo fornitore)') }),
+      h('p', { class: 'small' }, [T('With this provider Briglia reads web pages with OpenAI, so it can’t be used without the key. Get one at ', 'Con questo fornitore Briglia legge le pagine web con OpenAI, quindi senza la chiave non si può usare. La trovi su '),
         link('https://platform.openai.com/api-keys', 'platform.openai.com/api-keys'), T(' (add a few dollars of credit).', ' (aggiungi qualche dollaro di credito).')]),
       field('ai-openai', { secret: true, placeholder: 'sk-…', label: null, checkingText: T('Checking your key…', 'Controllo la chiave…'), onSubmit: function (v, current) {
         return act('key', { kind: 'openai', key: v }, 'ai', current).then(afterSave);
@@ -1575,14 +1750,14 @@
     var sv = id ? (S.ai.servers || []).filter(function (x) { return x.id === id; })[0] : null;
     if (id && !sv) {
       return [h('h1', { text: T('This server was removed', 'Questo server è stato rimosso') }), notice('ai'),
-        h('div', { class: 'actions' }, [h('button', { class: 'btn primary', type: 'button', onclick: backToDashboard }, [T('← Your AI lanes', '← I tuoi fornitori AI')])])];
+        h('div', { class: 'actions' }, [h('button', { class: 'btn primary', type: 'button', onclick: backToDashboard }, [T('← Your AI providers', '← I tuoi fornitori AI')])])];
     }
     var tag = id || 'new';
     var f = local.srv && local.srv.tag === tag ? local.srv : (local.srv = { tag: tag, name: sv ? sv.name : '', model: sv ? sv.model : '', textOnly: sv ? !!sv.text_only : false });
     var l = S.ai.local;
     var mine = l && (l.server_id || null) === (id || null) ? l : null;
     var listed = mine && mine.state === 'ok' ? mine : null;
-    var out = stepHeader('ai', sv ? T('Server', 'Server') : (guided ? null : T('New lane', 'Nuovo fornitore')), sv ? sv.name : T('Add a server', 'Aggiungi un server'),
+    var out = stepHeader('ai', sv ? T('Server', 'Server') : (guided ? null : T('New provider', 'Nuovo fornitore')), sv ? sv.name : T('Add a server', 'Aggiungi un server'),
       sv ? null : T('A model running on this computer or your network — LM Studio, Ollama, vLLM and similar (it needs a powerful computer) — or any online provider that works like OpenAI’s API. Give it a name you’ll recognize.', 'Un modello in esecuzione su questo computer o nella tua rete (LM Studio, Ollama, vLLM e simili: serve un computer potente), oppure un fornitore online che funziona come l’API di OpenAI. Dagli un nome che riconosci.'));
     if (!sv) out.push(keepCurrent());
     out.push(notice('ai'));
@@ -1650,14 +1825,80 @@
   // ---------- Sign in with ChatGPT (SIWC plan §2.1, §3.2, §3.10, §5.1) ----------
   // method: 'legacy' = the legacy method is shown while Sign in with
   // ChatGPT is still the route (nothing switches until the user does).
-  var siwcUI = { selector: false, firstUseSeen: false, paste: '', method: null };
+  var siwcRevision = 0;
+  var siwcUI = { selector: false, firstUseSeen: false, paste: '', method: null, account: null };
+  function siwcAttempt() {
+    var f = ((S.chatgpt || {}).siwc || {}).flow || {};
+    return f.state + '/' + (f.pending || '');
+  }
+
+  // Only while the computer's official card is visible. This result never
+  // enters S, settings, notices or storage. A late reply cannot restore a
+  // panel that has been closed or replaced.
+  function siwcAccount(sw) {
+    var previous = siwcUI.account;
+    if (previous && (previous.view !== view || previous.sw.login !== sw.login)) previous = null;
+    if (previous && previous.sw === sw) return previous;
+    // Keep an unchanged review in place during polling, with approval
+    // disabled until the current reply has been compared.
+    var panel = { sw: sw, view: view, loading: true, data: previous && previous.data, review: previous && previous.review };
+    siwcUI.account = panel;
+    function received(data) {
+      if (gone || redirected || siwcUI.account !== panel) return;
+      panel.loading = false;
+      if (!data || data.login !== sw.login || typeof data.basis !== 'string' || !data.basis.trim() ||
+          typeof data.switch_required !== 'boolean') data = null;
+      if (!data || JSON.stringify(panel.data) !== JSON.stringify(data)) panel.review = false;
+      panel.data = data;
+      render();
+    }
+    api('POST', '/api/menu', { action: 'siwc_account' }).then(function (r) {
+      received(r.status === 200 && r.json.ok === true && r.json.siwc_account);
+    }, function () { received(null); });
+    return panel;
+  }
+  function siwcProposal(data) {
+    return data && data.switch_required === true &&
+      typeof data.switch_confirmation === 'string' && data.switch_confirmation.trim() !== '' &&
+      Array.isArray(data.names) && data.names.length > 0 && data.names.length === data.name_count &&
+      data.names.every(function (name, i) {
+        return typeof name === 'string' && name.trim() !== '' && data.names.indexOf(name) === i;
+      });
+  }
+  function siwcConfirmation(panel) {
+    var data = panel.data;
+    return h('div', { id: 'siwc-review', role: 'group', tabindex: '-1', 'aria-labelledby': 'siwc-question' }, [
+      h('p', { id: 'siwc-question', text: T('Switch the ChatGPT account for these assistants?', 'Cambiare l’account ChatGPT per questi assistenti?') }),
+      h('ul', {}, data.names.map(function (name) {
+        return h('li', {}, [h('pre', {}, [h('bdi', { text: name })])]);
+      })),
+      h('p', { text: T('New work uses the new account. Each assistant keeps its own model and thinking effort.',
+        'I nuovi lavori useranno il nuovo account. Ogni assistente mantiene il proprio modello e il proprio impegno di ragionamento.') }),
+      h('div', { class: 'actions' }, [
+        h('button', { type: 'button', class: 'btn secondary', id: 'siwc-back', onclick: function () {
+          if (siwcUI.account === panel) { panel.review = false; render(); }
+        } }, [T('Cancel', 'Annulla')]),
+        h('button', { type: 'button', class: 'btn primary', id: 'siwc-confirm', disabled: inflight > 0 || panel.loading, onclick: function (e) {
+          if (e.detail > 1 || e.target !== $('siwc-confirm') || siwcUI.account !== panel || panel.loading || !panel.review || !siwcProposal(data)) return;
+          siwcOpen({ 'new': true, switch_confirmation: data.switch_confirmation, account_basis: data.basis });
+        } }, [T('Switch account', 'Cambia account')]),
+      ]),
+    ]);
+  }
   function siwcOpen(extra) {
+    if (inflight || gone || redirected || S.closing) return;
+    var here = view;
     // Open the tab inside the click (popup blockers), point it once the
     // server has the link; with no tab the link is shown on the page.
     var tab = (S.browser_likely !== false && !(extra && extra.mode === 'paste')) ? window.open('', '_blank') : null;
     act('siwc_continue', extra || {}, 'ai').then(function (j) {
-      var f = (((j.status || S).chatgpt || {}).siwc || {}).flow || {};
-      if (tab) { if (j.ok && f.url) { try { tab.location = f.url; } catch (e) {} } else { try { tab.close(); } catch (e) {} } }
+      if (!tab) return;
+      var f = (((j.status || {}).chatgpt || {}).siwc || {}).flow || {};
+      if (j.ok && !j.stale && j.status === S && view === here && !gone && !redirected && !S.closing &&
+          $('siwc-paste') && f.state === 'waiting' && f.mode === 'browser' && f.pending && f.pending === j.siwc_started && f.url) {
+        try { tab.location = f.url; return; } catch (e) {}
+      }
+      try { tab.close(); } catch (e) {}
     });
   }
   function methodSelector() {
@@ -1693,9 +1934,9 @@
       oninput: function (e) { siwcUI.paste = e.target.value; } });
     out.push(h('div', { class: 'input-wrap' }, [h('div', { class: 'input-row' }, [box])]));
     out.push(h('div', { class: 'actions' }, [
-      h('button', { class: 'btn primary', type: 'button', id: 'siwc-paste-go', disabled: inflight > 0, onclick: function () { var t = siwcUI.paste; siwcUI.paste = ''; act('siwc_paste', { text: t }, 'ai'); } }, [T('Finish sign-in', 'Completa l’accesso')]),
-      h('button', { class: 'btn secondary', type: 'button', id: 'siwc-failed', onclick: function () { act('siwc_failed', {}, 'ai'); } }, [T('Sign-in failed in the browser', 'L’accesso non è riuscito nel browser')]),
-      h('button', { class: 'btn ghost', type: 'button', onclick: function () { act('siwc_cancel', {}, 'ai'); } }, [T('Cancel', 'Annulla')]),
+      h('button', { class: 'btn primary', type: 'button', id: 'siwc-paste-go', disabled: inflight > 0, onclick: function () { var t = siwcUI.paste; siwcUI.paste = ''; act('siwc_paste', { text: t, pending: f.pending }, 'ai'); } }, [T('Finish sign-in', 'Completa l’accesso')]),
+      h('button', { class: 'btn secondary', type: 'button', id: 'siwc-failed', onclick: function () { act('siwc_failed', { pending: f.pending }, 'ai'); } }, [T('Sign-in failed in the browser', 'L’accesso non è riuscito nel browser')]),
+      h('button', { class: 'btn ghost', type: 'button', onclick: function () { act('siwc_cancel', { pending: f.pending }, 'ai'); } }, [T('Cancel', 'Annulla')]),
     ]));
     return out;
   }
@@ -1704,7 +1945,14 @@
     var f = sw.flow || {};
     out.push(h('div', { class: 'eyebrow', id: 'siwc-route', text: T('ChatGPT (Sign in with ChatGPT)', 'ChatGPT (Accedi con ChatGPT)') + (sw.scope ? ' · ' + sw.scope : '') }));
     if (siwcUI.selector) { out.push(methodSelector()); return out; }
-    if (f.state === 'waiting' || f.state === 'finishing') { siwcWaiting(sw, f).forEach(function (n) { out.push(n); }); return out; }
+    if (f.state === 'starting' || f.state === 'cancelling') {
+      out.push(h('div', { class: 'waiting' }, [h('span', { class: 'spinner' }), T('One moment…', 'Un momento…')]));
+      return out;
+    }
+    if (f.state === 'waiting' || f.state === 'finishing') {
+      if (siwcUI.pending !== f.pending) { siwcUI.pending = f.pending; siwcUI.paste = ''; }
+      siwcWaiting(sw, f).forEach(function (n) { out.push(n); }); return out;
+    }
     if (sw.notice) out.push(h('div', { class: 'notice warn' }, [sw.notice]));
     // The flow's own outcome (a browser callback error, the timeout, saved
     // but not switched): shown after polling, not only after a button.
@@ -1724,7 +1972,43 @@
       out.push(h('div', { class: ok ? 'small siwc-plan' : 'notice warn', id: 'siwc-plan' }, [sw.plan_text, ' ', link(sw.manage_usage, T('Manage usage', 'Gestisci utilizzo'))]));
     }
     if (sw.two_entries) out.push(h('p', { class: 'small', text: sw.two_entries }));
-    var cont = function (label, extra, cls) { return h('button', { class: 'btn ' + (cls || 'dark'), type: 'button', id: 'siwc-continue', disabled: inflight > 0, onclick: function () { siwcOpen(extra); } }, [label]); };
+    var renew = sw.login === 'signed_out' || sw.login === 'sign_in_required';
+    var individual = S.menu_child || sw.individual;
+    var needsCard = !individual && (renew || sw.login === 'invalid_client' || sw.login === 'plan_usage_off' ||
+      (sw.login === 'signed_in' && sw.selected));
+    var panel = needsCard && !inflight ? siwcAccount(sw) : null;
+    var data = panel && panel.data;
+    var canSwitch = data && (data.switch_required ? siwcProposal(data) :
+      data.switch_confirmation == null && data.names == null && data.name_count == null);
+    if (panel) {
+      var details = h('div', { id: 'siwc-account' });
+      if (renew && data && typeof data.email === 'string' && data.email) {
+        details.appendChild(h('p', {}, [T('Saved account', 'Account salvato') + ' ', h('bdi', { text: data.email })]));
+      }
+      if (panel.loading && !data) details.appendChild(h('p', { class: 'small', text: T('Checking account…', 'Controllo dell’account…') }));
+      else if (!canSwitch) details.appendChild(h('p', { class: 'notice warn', text: T('Couldn’t verify the account and assistants. Check them before switching.',
+        'Non è stato possibile verificare l’account e gli assistenti. Controllali prima di cambiare account.') }));
+      out.push(details);
+    }
+    function cont(label, extra, cls, id) {
+      id = id || 'siwc-continue';
+      var disabled = inflight > 0 || (needsCard && !data) || (extra.new && !canSwitch) || (panel && (panel.loading || panel.review));
+      return h('button', { class: 'btn ' + (cls || 'dark'), type: 'button', id: id, disabled: !!disabled, onclick: function (e) {
+        if (disabled || inflight || e.target !== $(id) || (panel && siwcUI.account !== panel)) return;
+        if (extra.new && data.switch_required) {
+          panel.review = true;
+          render();
+          var review = $('siwc-review');
+          if (review && review.focus) review.focus();
+          return;
+        }
+        if (data) extra.account_basis = data.basis;
+        siwcOpen(extra);
+      } }, [label]);
+    }
+    function different() {
+      return individual ? null : cont(T('Use a different account', 'Usa un altro account'), { 'new': true }, 'secondary', 'siwc-different');
+    }
     var continueLabel = T('Continue with ChatGPT', 'Continua con ChatGPT');
     if (sw.login === 'signed_in' && sw.selected) {
       var c0 = S.chatgpt || {};
@@ -1738,7 +2022,7 @@
         out.push(effortRow('chatgpt'));
       }
       out.push(h('div', { class: 'actions' }, [
-        h('button', { class: 'btn secondary', type: 'button', onclick: function () { siwcOpen({ 'new': true }); } }, [T('Use a different account', 'Usa un altro account')]),
+        different(),
         h('button', { class: 'btn danger', type: 'button', id: 'siwc-logout', onclick: function () { act('siwc_logout', {}, 'ai'); } }, [T('Sign out', 'Esci')]),
       ]));
       if (sw.legacy_login) out.push(h('p', { class: 'small' }, [T('Your legacy ChatGPT login is still saved on this computer. ', 'Il tuo accesso ChatGPT precedente è ancora salvato su questo computer. '),
@@ -1752,13 +2036,16 @@
       out.push(h('div', { class: 'actions' }, [cont(T('Allow plan usage', 'Consenti l’uso del piano'), { consent: true })]));
     } else if (sw.login === 'invalid_client') {
       out.push(h('div', { class: 'notice warn' }, [T('This ChatGPT sign-in’s app registration is broken. Register Briglia again; nothing is replaced until you do.', 'La registrazione di questa app in ChatGPT non funziona. Registra di nuovo Briglia; nulla viene sostituito finché non lo fai.')]));
-      out.push(h('div', { class: 'actions' }, [cont(T('Register Briglia again', 'Registra di nuovo Briglia'), { 'new': true })]));
+      if (!individual) out.push(h('div', { class: 'actions' }, [cont(T('Register Briglia again', 'Registra di nuovo Briglia'), { 'new': true })]));
     } else {
       if (sw.invitation) out.push(h('div', { class: 'notice info' }, [T('Use your ChatGPT plan in this app · Continue with ChatGPT', 'Usa il tuo piano ChatGPT in questa app · Continua con ChatGPT')]));
       if (sw.login === 'sign_in_required') out.push(h('div', { class: 'notice warn' }, [T('Your ChatGPT sign-in for Briglia has expired or was revoked. Sign in again.', 'L’accesso a ChatGPT per Briglia è scaduto o è stato revocato. Accedi di nuovo.')]));
       out.push(h('p', { class: 'small', text: T('Briglia uses your ChatGPT plan through OpenAI’s official sign-in. Tested on a personal plan; some workspaces may not allow it.', 'Briglia usa il tuo piano ChatGPT tramite l’accesso ufficiale di OpenAI. Provato su un piano personale; alcuni spazi di lavoro potrebbero non consentirlo.') }));
-      out.push(h('div', { class: 'actions' }, [cont(continueLabel, {}), h('button', { class: 'btn secondary', type: 'button', onclick: function () { siwcOpen({ mode: 'paste' }); } }, [T('Sign in on another device', 'Accedi da un altro dispositivo')])]));
+      out.push(h('div', { class: 'actions' }, [cont(continueLabel, {}),
+        cont(T('Sign in on another device', 'Accedi da un altro dispositivo'), { mode: 'paste' }, 'secondary', 'siwc-other-device'),
+        renew ? different() : null]));
     }
+    if (panel && panel.review && siwcProposal(data)) out.push(siwcConfirmation(panel));
     out.push(h('div', { class: 'actions' }, [chooseMethodButton()]));
     return out;
   }
@@ -1877,7 +2164,7 @@
       out.push(h('div', { class: 'actions' }, [h('a', { class: 'btn primary', href: 'https://t.me/' + p.bot, target: '_blank', rel: 'noopener noreferrer' }, [T('Open @' + p.bot + ' in Telegram ↗', 'Apri @' + p.bot + ' su Telegram ↗')])]));
       out.push(h('div', { class: 'waiting' }, [h('span', { class: 'spinner' }), T('Waiting for your message…', 'Aspetto il tuo messaggio…')]));
       out.push(h('p', { class: 'small', text: T('Briglia will answer that message once it’s running.', 'Briglia risponderà a quel messaggio quando sarà in funzione.') }));
-      if (S.pairing_holds_off) out.push(h('p', { class: 'small', text: T('Briglia stays off while you connect Telegram: it can start again as soon as this step is finished or cancelled.', 'Briglia resta spenta mentre colleghi Telegram: può ripartire appena questo passaggio è finito o annullato.') }));
+      if (S.pairing_holds_off) out.push(h('p', { class: 'small', text: T('Briglia stays off while you connect Telegram: it can start again as soon as this step is finished or cancelled.', 'Briglia resta spento mentre colleghi Telegram: può ripartire appena questo passaggio è finito o annullato.') }));
       out.push(h('div', { class: 'links' }, [
         h('button', { class: 'btn ghost small', type: 'button', onclick: function () { act('telegram_manual', {}, 'telegram'); } }, [T('Type my Telegram ID instead', 'Scrivo io il mio ID Telegram')]),
         h('button', { class: 'btn ghost small', type: 'button', onclick: function () { act('telegram_reset', {}, 'telegram'); } }, [T('Use another bot', 'Usa un altro bot')])]));
@@ -1974,7 +2261,8 @@
     // Don't redraw under the user's typing.
     var typing = document.activeElement && document.activeElement.tagName === 'INPUT';
     if (!typing || fast) refresh();
-    setTimeout(tick, fast ? 1500 : 5000);
+    var moving = S && S.assistants && (S.assistants.cards || []).some(function (c) { return c.starting || c.stopping; });
+    setTimeout(tick, fast || moving ? 1500 : 5000);
   }
   document.addEventListener('click', function (e) {
     if (selOpen && !(e.target && e.target.closest && e.target.closest('#usingbar'))) { selOpen = false; render(); }

@@ -32,6 +32,10 @@ extension ProfileHarness {
         guard ensureExtra("wa", display: "Wa"), ensureExtra("wb", display: "Wb") else { check("WL: extras", false); return }
         func flag(_ o: [String: Any], _ key: String) -> Bool? { (o[key] as? NSNumber)?.boolValue ?? o[key] as? Bool }
         let shareLock = URL(fileURLWithPath: machineDir + "/chatgpt-share.lock")
+        // The line names the settings command of the assistant it is about.
+        func line(_ text: String, of name: String) -> String {
+            text.replacingOccurrences(of: "`briglia menu`", with: "`briglia --profile \(name) menu`")
+        }
 
         // A shared extra, active on the shared login: its selection is
         // cleared, the login stays for the others (kind a, line 2).
@@ -43,7 +47,7 @@ extension ProfileHarness {
         let wa = sharedProbe("wa", "wipe")
         check("WL8 shared extra: selection cleared, login kept → line 2; not ready after (setup mode at the next start)",
               flag(wa, "legacySelectionCleared") == true && flag(wa, "legacySignedOut") == false
-              && wa["line"] as? String == SetupModeText.wipeSelectionCleared && flag(wa, "readyAfter") == false
+              && wa["line"] as? String == line(SetupModeText.wipeSelectionCleared, of: "wa") && flag(wa, "readyAfter") == false
               && wa["storeSignedIn"] as? Bool == true, "\(wa)")
 
         // The sharing lock unavailable, shared scope: the binding is cleared
@@ -54,7 +58,7 @@ extension ProfileHarness {
             held.release()
             check("WL9 lock unavailable, shared scope: selection cleared, no sign-out, no failure → line 2",
                   flag(wb, "legacySelectionCleared") == true && flag(wb, "legacySignedOut") == false
-                  && flag(wb, "outcomeFailed") == false && wb["line"] as? String == SetupModeText.wipeSelectionCleared
+                  && flag(wb, "outcomeFailed") == false && wb["line"] as? String == line(SetupModeText.wipeSelectionCleared, of: "wb")
                   && wb["storeSignedIn"] as? Bool == true, "\(wb)")
         } else {
             check("WL9 lock unavailable, shared scope (the test could not take the sharing lock)", false)
@@ -84,7 +88,7 @@ extension ProfileHarness {
         let wbOwn = sharedProbe("wb", "wipe")
         check("WL11 own-login extra: signed out and selection cleared → line 3",
               flag(wbOwn, "legacySignedOut") == true && flag(wbOwn, "legacySelectionCleared") == true
-              && wbOwn["line"] as? String == SetupModeText.wipeSignedOutAndCleared && flag(wbOwn, "readyAfter") == false
+              && wbOwn["line"] as? String == line(SetupModeText.wipeSignedOutAndCleared, of: "wb") && flag(wbOwn, "readyAfter") == false
               && wbOwn["ownSignedIn"] as? Bool == false, "\(wbOwn)")
 
         // Codex R2-2, provenance: an own-scope extra whose own login is

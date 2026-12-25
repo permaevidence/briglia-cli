@@ -158,6 +158,17 @@ extension UpgradeCoordinator {
         case .notKnown: throw UpgradeRefusal.unreadable
         }
     }
+
+    /// The lock and the admission of an update just asked for, as one step
+    /// to be tried again while either is busy: between two tries it holds
+    /// nothing. Nil when an update already runs.
+    static func ordinaryStart(now: Int, capture: (UpgradeGeneration) -> Void = { _ in }) throws -> ProfileFileLock? {
+        let lock = try acquire().get()
+        var admitted = false
+        defer { if !admitted { lock.release() } }
+        admitted = try ordinaryAdmission(now: now, capture: capture)
+        return admitted ? lock : nil
+    }
 }
 
 extension MemberEntry {
@@ -208,7 +219,7 @@ extension UpgradeCoordinator {
     /// Explicit repair after reinstall. Never use a journal as the source
     /// of the replacement's identity or of a path to remove in this mode.
     static func acceptReinstall() async throws {
-        let lock = try acquire().get()
+        let lock = try acquire(waitSeconds: 2).get()
         defer { lock.release() }
         let manifest = try await UpgradeService.fetchVerifiedManifest()
         guard let platform = UpgradeService.platformKey, let artifact = manifest.platforms[platform],

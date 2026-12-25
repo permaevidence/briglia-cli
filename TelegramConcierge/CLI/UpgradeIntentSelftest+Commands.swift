@@ -64,6 +64,7 @@ extension UpgradeIntentSelftest {
                   joined.contains("waiting") && get.contains(id) && status.contains(id) && full.contains(id)
                     && fetches == 1 && installs == 0)
         try surfaceChecks(log, now: now, id: id, token: token)
+        try othersChecks(log, manager, now: now)
         try await contendedCheck(log, manager, now: now)
         HostDir.failReplaceFlushForTesting = { $0 == id + ".json" }
         let uncertain = await command("/upgrade")
@@ -144,6 +145,29 @@ extension UpgradeIntentSelftest {
         log.check("brief contention refreshes the projected release in one fetch",
                   fetches == 2 && refreshed.contains("9.9.22") && !refreshed.contains("couldn't refresh")
                     && displayed() == "9.9.22")
+    }
+
+    /// Ready to install, the update still waits until the other assistants have finished. The Mac and the phone say so,
+    /// and offer Cancel exactly until it is decided. No suspension: the worker must not see these states.
+    @MainActor private func othersChecks(_ log: HostCheckLog, _ manager: ConversationManager, now: Int) throws {
+        let store = UpgradeIntentStore.live
+        guard let before = store.read(now: now).value?.active else { throw ExitCode(1) }
+        defer { manager.upgradeWaitingFor = [] }
+        var found: [[String]] = []
+        for (state, names) in [(.accepted, []), (.accepted, ["Work"]), (.deciding, ["Work"])] as [(UpgradeIntent.State, [String])] {
+            var record = before
+            record.steps[0].state = state
+            try store.withFiles { try $0.save(record) }
+            manager.upgradeWaitingFor = names
+            let host = (HostStatus.reply(manager: manager)["updates"] as? [String: Any])?["active"] as? [String: Any]
+            let card = UpgradeStatus(manager).phone
+            found.append([host?["waiting_for"] as? String ?? "-",
+                          card?.member("active")?.member("waiting_for")?.stringValue ?? "-",
+                          card?.member("can_cancel") == .bool(true) ? "cancel" : "-"])
+        }
+        try store.withFiles { try $0.save(before) }
+        log.check("a ready update says that it waits for the other assistants, and can be cancelled until it is decided",
+                  found == [["-", "-", "cancel"], ["free", "free", "cancel"], ["-", "-", "-"]], "\(found)")
     }
 
     func surfaceChecks(_ log: HostCheckLog, now: Int, id: String, token: String) throws {

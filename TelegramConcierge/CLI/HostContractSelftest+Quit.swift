@@ -161,7 +161,7 @@ enum HostContractUnits {
         let appOnly = [
             "? T('. Details: send /status to Briglia.', '. Dettagli: invia /status a Briglia.')",
             "? T('🛡️ Security: the local checks found nothing to fix. Details: send /status to Briglia.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: invia /status a Briglia.')",
-            "? T('The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI lane and switch to it.', 'L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.')",
+            "? T('The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI provider and switch to it.', 'L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.')",
         ]
         let kept = [
             ": T('. Details: type briglia doctor in a terminal.', '. Dettagli: scrivi briglia doctor in un terminale.')",

@@ -41,6 +41,11 @@ actor GeminiImageService {
     private var model: String = "gemini-3-pro-image-preview"
     private var pricing = GeminiImagePricing.default
     
+    func configure(settings: [String: String]) {
+        configure(apiKey: settings[KeychainHelper.geminiApiKeyKey] ?? "",
+                  model: settings[KeychainHelper.geminiImageModelKey], pricing: .configured(settings))
+    }
+
     func configure(apiKey: String, model: String? = nil, pricing: GeminiImagePricing? = nil) {
         self.apiKey = apiKey
         if let model {
@@ -69,6 +74,9 @@ actor GeminiImageService {
         sourceMimeType: String? = nil,
         imageSize: String? = nil
     ) async throws -> (data: Data, mimeType: String, spendUSD: Double?) {
+        let settings = try MediaRouting.imageConfiguration(for: .gemini)
+        if let settings { configure(settings: settings) }
+        let operationPricing = pricing
         guard !apiKey.isEmpty else {
             throw GeminiImageError.notConfigured
         }
@@ -116,7 +124,8 @@ actor GeminiImageService {
         let encoder = JSONEncoder()
         request.httpBody = try encoder.encode(requestBody)
         
-        let (data, response) = try await URLSession.shared.data(for: request)
+        try MediaRouting.checkImageConfiguration(settings, for: .gemini)
+        let (data, response) = try await KeyedHTTP.serviceData(for: request)
         
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GeminiImageError.invalidResponse
@@ -135,6 +144,7 @@ actor GeminiImageService {
         let geminiResponse = try JSONDecoder().decode(GeminiImageResponse.self, from: data)
         let spendUSD = estimatedSpendUSD(
             from: geminiResponse.usageMetadata,
+            pricing: operationPricing,
             imageSize: imageSize
         )
         
@@ -155,6 +165,7 @@ actor GeminiImageService {
 
     private func estimatedSpendUSD(
         from usageMetadata: GeminiUsageMetadata?,
+        pricing: GeminiImagePricing,
         imageSize: String?
     ) -> Double? {
         var totalUSD = 0.0
@@ -216,7 +227,7 @@ actor OpenAIImageService {
     /// (another organisation) is never pre-judged. Process memory only.
     private var verificationGateUntil: [String: Date] = [:]
 
-    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
+    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await KeyedHTTP.serviceData(for: $0) },
          now: @escaping @Sendable () -> Date = { Date() }) {
         self.transport = transport
         self.now = now
@@ -225,6 +236,15 @@ actor OpenAIImageService {
     private var quality: String = KeychainHelper.defaultOpenAIImageQuality
     private var outputFormat: String = KeychainHelper.defaultOpenAIImageOutputFormat
     private var moderation: String = KeychainHelper.defaultOpenAIImageModeration
+
+    func configure(settings: [String: String]) {
+        configure(apiKey: settings[KeychainHelper.openAIImageApiKeyKey] ?? "",
+                  model: settings[KeychainHelper.openAIImageModelKey],
+                  preciseModel: settings[KeychainHelper.openAIImagePreciseModelKey],
+                  quality: settings[KeychainHelper.openAIImageQualityKey],
+                  outputFormat: settings[KeychainHelper.openAIImageOutputFormatKey],
+                  moderation: settings[KeychainHelper.openAIImageModerationKey])
+    }
 
     func configure(
         apiKey: String,
@@ -275,6 +295,8 @@ actor OpenAIImageService {
         background: String? = nil,
         moderation: String? = nil
     ) async throws -> OpenAIImageResult {
+        let settings = try MediaRouting.imageConfiguration(for: .openAI)
+        if let settings { configure(settings: settings) }
         guard !apiKey.isEmpty else {
             throw OpenAIImageError.notConfigured
         }
@@ -344,7 +366,7 @@ actor OpenAIImageService {
                     moderation: resolvedModeration
                 )
             }
-            let response = try await perform(request)
+            let response = try await perform(request, settings: settings)
             return try Self.decodeImageResponse(response, options: options)
         }
 
@@ -470,12 +492,13 @@ actor OpenAIImageService {
     /// Timeouts are never retried: the server may still finish and bill the render.
     /// A single provider hiccup no longer loses the whole generation. /stop
     /// (task cancellation) interrupts immediately and is never retried.
-    private func perform(_ request: URLRequest) async throws -> Data {
+    private func perform(_ request: URLRequest, settings: [String: String]?) async throws -> Data {
         let maxAttempts = 4
         var lastError: Error?
 
         for attempt in 1...maxAttempts {
             try Task.checkCancellation()
+            try MediaRouting.checkImageConfiguration(settings, for: .openAI)
             do {
                 let (data, response) = try await transport(request)
 
@@ -874,6 +897,33 @@ struct OpenAIErrorDetail: Codable {
 }
 
 struct GeminiImagePricing {
+    static func configured(_ snapshot: [String: String]) -> GeminiImagePricing {
+        func configuredRate(for key: String, defaultValue: Double) -> Double {
+            guard let rawValue = snapshot[key],
+                  let parsedValue = Double(rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  parsedValue.isFinite,
+                  parsedValue >= 0 else {
+                return defaultValue
+            }
+            return parsedValue
+        }
+
+        return GeminiImagePricing(
+            inputCostPerMillionTokensUSD: configuredRate(
+                for: KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey,
+                defaultValue: GeminiImagePricing.default.inputCostPerMillionTokensUSD
+            ),
+            outputTextCostPerMillionTokensUSD: configuredRate(
+                for: KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey,
+                defaultValue: GeminiImagePricing.default.outputTextCostPerMillionTokensUSD
+            ),
+            outputImageCostPerMillionTokensUSD: configuredRate(
+                for: KeychainHelper.geminiImageOutputImageCostPerMillionTokensUSDKey,
+                defaultValue: GeminiImagePricing.default.outputImageCostPerMillionTokensUSD
+            )
+        )
+    }
+
     static let defaultModel = "gemini-3-pro-image-preview"
     static let `default` = GeminiImagePricing(
         inputCostPerMillionTokensUSD: 2.0,

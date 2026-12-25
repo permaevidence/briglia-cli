@@ -82,6 +82,7 @@ struct TriggerSelftest: AsyncParsableCommand {
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
         setenv("XDG_DATA_HOME", tempRoot.path, 1)
+        setenv("XDG_CONFIG_HOME", tempRoot.appendingPathComponent("config").path, 1)
         setenv("BRIGLIA_TRIGGER_COOLDOWN_SECONDS", "2", 1)
         setenv("BRIGLIA_TRIGGER_SPOOL_CAP", "3", 1)
 
@@ -212,6 +213,7 @@ struct WatcherTriageSelftest: AsyncParsableCommand {
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
         setenv("XDG_DATA_HOME", tempRoot.path, 1)
+        setenv("XDG_CONFIG_HOME", tempRoot.appendingPathComponent("config").path, 1)
         setenv("BRIGLIA_TRIGGER_COOLDOWN_SECONDS", "2", 1)
 
         var failures = 0

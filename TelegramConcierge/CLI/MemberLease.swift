@@ -8,11 +8,12 @@ import Darwin
 /// Whether multi-assistant coordination (member leases, the upgrade barrier,
 /// registry transactions) runs in this process (MULTI_ASSISTANT_PLAN §4.4).
 ///
-/// Stage 2 ships hidden like stage 1: coordination is active only while the
-/// experimental switch is on, or once a registry exists (which only an
-/// experimental `profiles add` can create). A never-multi install without the
-/// switch therefore behaves exactly as today: no lease, no barrier, the old
-/// `/upgrade` path.
+/// Active once a registry exists, which the first added assistant creates.
+/// A computer with one assistant has none and keeps the simple path: no
+/// lease, no barrier, the one-assistant `/upgrade`. Never use this to decide
+/// whether several assistants are offered: they always are. The old
+/// `BRIGLIA_EXPERIMENTAL_PROFILES=1` still switches it on for set-ups that
+/// have it, and is no longer needed.
 enum CoordinationMode {
     /// Evaluated on every use (an lstat): a registry created while this
     /// process runs switches coordination on for it too (Codex stage-2 R1).
@@ -23,13 +24,13 @@ enum CoordinationMode {
 }
 
 /// Exclusion against a Briglia that runs WITHOUT a member lease (Codex
-/// stage-2 R1): one started before the first registry existed, with the
-/// experimental switch off. Its instance lock is held but no assistant lease
-/// of its profile is live. First `profiles add` and the upgrade barrier
-/// refuse while one exists; the user stops (or restarts) it first.
+/// stage-2 R1): one started before the first registry existed. Its instance
+/// lock is held but no assistant lease of its profile is live. First
+/// `profiles add` from another process and the upgrade barrier refuse while
+/// one exists; the running Briglia itself can add one (`LiveEnrollment`).
 enum UnleasedInstances {
     enum LockProbe: Equatable {
-        /// No lock file, or our non-blocking exclusive probe succeeded.
+        /// No lock file, or our non-blocking shared probe succeeded.
         case free
         /// Another process holds it.
         case held
@@ -42,13 +43,22 @@ enum UnleasedInstances {
     /// read-only (flock does not need write access); only ENOENT means absent.
     static func probe(_ dataRoot: URL) -> LockProbe {
         let path = dataRoot.appendingPathComponent("instance.lock").path
+        var named = stat()
+        if lstat(path, &named) == 0, named.st_mode & S_IFMT != S_IFREG || named.st_nlink != 1 {
+            return .unknown("\(path): not a private regular file")
+        }
         let fd = open(path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else {
             let err = errno
             return err == ENOENT ? .free : .unknown("\(path): \(String(cString: strerror(err)))")
         }
         defer { close(fd) }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return .free }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              HostDir.FileIdentity(named) == HostDir.FileIdentity(info) else {
+            return .unknown("\(path): instance lock changed")
+        }
+        if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return .free }
         let err = errno
         return err == EWOULDBLOCK ? .held : .unknown("\(path): \(String(cString: strerror(err)))")
     }
@@ -60,7 +70,7 @@ enum UnleasedInstances {
     /// writes it right after taking the flock). nil when unreadable.
     static func holderPid(_ dataRoot: URL) -> pid_t? {
         let path = dataRoot.appendingPathComponent("instance.lock").path
-        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var buf = [UInt8](repeating: 0, count: 32)
@@ -80,23 +90,28 @@ enum UnleasedInstances {
         return unleased(probe(dataRoot), dataRoot: dataRoot, leases: leases)
     }
 
-    private static func unleased(_ status: LockProbe, dataRoot: URL, leases: URL) -> Bool {
+    private static func unleased(_ status: LockProbe, dataRoot: URL, leases: URL, profile: String? = nil) -> Bool {
         switch status {
         case .free: return false
         case .unknown: return true
         case .held: break
         }
         guard let pid = holderPid(dataRoot), let start = ProcessIdentity.startTime(pid) else { return true }
+        if pid == getpid() {
+            guard dataRoot.standardizedFileURL.path == StoragePaths.dataRoot.standardizedFileURL.path,
+                  InstanceLease.verifiedLocalOwner, let mine = MemberEntry.current, mine.verifiesCurrentProcess(),
+                  mine.directory.standardizedFileURL.path == leases.standardizedFileURL.path else { return true }
+        }
         let owned = MemberLeases.users(leases, assistantsOnly: true).contains { e in
-            guard e.probe == .live, let s = e.sidecar, s.role == "assistant" else { return false }
+            guard e.probe == .live, let s = e.sidecar, s.role == "assistant",
+                  profile == nil || s.profile == profile else { return false }
             return s.pid == pid && s.processStartTime == start
         }
         // Stage 4 (§28.3): the holder is THIS process — the standalone menu,
         // which took the instance lock and entered the protocol with its own
         // member lease of this profile (a session that refuses and closes on
         // a barrier). It is coordinated; only another process can be stray.
-        if !owned, pid == getpid(), let mine = MemberEntry.current,
-           mine.directory.standardizedFileURL.path == leases.standardizedFileURL.path {
+        if !owned, pid == getpid(), MemberEntry.current?.sidecar.role == "session" {
             return false
         }
         return !owned
@@ -115,7 +130,7 @@ enum UnleasedInstances {
     static func finding(profile: String, dataRoot: URL, leases: URL) -> Finding? {
         let status = probe(dataRoot)
         if case .unknown(let why) = status { return Finding(profile: profile, kind: .uncheckable(why)) }
-        return unleased(status, dataRoot: dataRoot, leases: leases) ? Finding(profile: profile, kind: .unleased) : nil
+        return unleased(status, dataRoot: dataRoot, leases: leases, profile: profile) ? Finding(profile: profile, kind: .unleased) : nil
     }
 
     /// The profiles (default + registered extras) that block coordination.
@@ -162,7 +177,7 @@ enum UnleasedInstances {
         return parts.joined(separator: " ")
     }
 
-    static let message = "A Briglia started before assistants were set up is still running without coordination. Stop it (Ctrl-C, or `briglia service uninstall` on Linux), or restart it with BRIGLIA_EXPERIMENTAL_PROFILES=1, then try again. (If no Briglia is running, its instance.lock could not be checked: make it readable by you, e.g. `chmod 600 <data folder>/instance.lock`.)"
+    static let message = "Briglia is already running, so this can't be done from here. To add an assistant, use the running Briglia: `briglia menu` → New assistant, or /newassistant on Telegram. Otherwise stop it first (Ctrl-C in its window, or `systemctl --user stop briglia` on Linux) and try again."
 }
 
 /// Identity of a process, used to validate a recorded PID before signalling
@@ -184,6 +199,22 @@ enum ProcessIdentity {
         guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid else { return nil }
         let t = info.kp_proc.p_starttime
         return "mac:\(t.tv_sec).\(t.tv_usec)"
+        #endif
+    }
+
+    /// Whether `pid` was suspended, like with Ctrl-Z in its window. It keeps
+    /// its locks and reacts to nothing until somebody lets it go on.
+    static func suspended(_ pid: pid_t) -> Bool {
+        #if os(Linux)
+        guard let text = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8),
+              let close = text.lastIndex(of: ")") else { return false }
+        return text[text.index(after: close)...].split(separator: " ").first == "T"
+        #else
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0, info.kp_proc.p_pid == pid else { return false }
+        return Int32(info.kp_proc.p_stat) == SSTOP
         #endif
     }
 
@@ -240,6 +271,19 @@ final class MemberLease: @unchecked Sendable {
 
     var held: Bool { mutex.lock(); defer { mutex.unlock() }; return fd >= 0 }
 
+    func verifiesCurrentProcess() -> Bool {
+        mutex.lock()
+        defer { mutex.unlock() }
+        var file = stat(), named = stat()
+        guard fd >= 0, fstat(fd, &file) == 0, file.st_nlink == 1,
+              lstat(lockURL.path, &named) == 0, HostDir.FileIdentity(file) == HostDir.FileIdentity(named),
+              sidecar.pid == getpid(), sidecar.processStartTime == ProcessIdentity.startTime(getpid()),
+              sidecar.profile == AssistantProfile.selectedName, sidecar.releaseSequence == ReleaseSequence.compiled,
+              sidecar.executable == UpgradeService.executableURL.path,
+              MemberLeases.readSidecar(sidecarURL) == sidecar else { return false }
+        return ProfileFileLock.probe(lockURL) == .live
+    }
+
     struct LeaseError: Error, CustomStringConvertible { let description: String }
 
     /// Create and lock a lease in `directory`, then write its sidecar.
@@ -292,9 +336,12 @@ final class MemberLease: @unchecked Sendable {
     func release() {
         mutex.lock()
         let had = fd >= 0
+        var file = stat(), named = stat()
+        let ours = had && fstat(fd, &file) == 0 && lstat(lockURL.path, &named) == 0
+            && HostDir.FileIdentity(file) == HostDir.FileIdentity(named)
         if had { flock(fd, LOCK_UN); close(fd); fd = -1 }
         mutex.unlock()
-        if had {
+        if ours {
             unlink(lockURL.path)
             unlink(sidecarURL.path)
         }

@@ -170,10 +170,13 @@ extension MidturnHarness {
         if voiceTraceOnly { try await tgVoiceTrace(); return }
         if section("decode") { tgDecodeSection() }
         if section("voice") { try await tgVoiceTrace() }
+        if section("private-log") { try await tgPrivateLogSection() }
         if section("field") { try await tgFieldCase() }
         if section("audio") { try await tgAudioSection() }
         if section("malformed") { try await tgMalformedSection() }
         if section("safety") { try await tgSafetyNetSection() }
+        if section("video") { try await tgVideoSection() }
+        if section("documents") { try await tgDocumentNamesSection() }
     }
 
     /// A manager with the REAL Telegram channel, answered in process.
@@ -324,5 +327,143 @@ extension MidturnHarness {
                 && sentTranscription[0].hasSuffix("). Try again, or type it as text."), "\(sentTranscription)")
         TelegramBotService.transportOverrideForTesting = nil
         OpenAITranscriptionService.overrideForTesting = nil
+    }
+
+    /// The sender chooses a document's file name, and the model reads the
+    /// stored path. Only a plain extension may survive from it.
+    func tgDocumentNamesSection() async throws {
+        let api = TGFakeBotAPI(), transcription = TGFakeTranscription()
+        let manager = await tgManager(api: api, transcription: transcription)
+        defer {
+            TelegramBotService.transportOverrideForTesting = nil
+            OpenAITranscriptionService.overrideForTesting = nil
+        }
+        // nil: any plain extension will do, macOS and Linux split these names differently.
+        let cases: [(String, String?)] = [
+            ("report.pdf", "pdf"), ("Table 2026.XLSX", "XLSX"), ("backup.tar.gz", "gz"), ("settings.properties", "properties"),
+            ("noextension", "bin"), ("a.$(id)", nil), ("b.txt;id", nil), ("c.`id`", nil), ("d.p'\"&|<>*?", nil),
+            ("e.txt\nid", nil), ("f.p d f", nil), ("g.\u{0435}\u{0445}\u{0435}", "bin"), ("h." + String(repeating: "x", count: 200), nil),
+        ]
+        func document(_ id: String, _ name: String) -> [String: Any] {
+            ["document": ["file_id": id, "file_unique_id": "u-" + id, "file_name": name, "file_size": 4]]
+        }
+        func isPlain(_ stored: String, prefix: String) -> Bool {
+            stored.range(of: "\\A" + prefix + "[0-9A-F]{8}\\.[A-Za-z0-9]{1,16}\\z", options: .regularExpression) != nil
+        }
+        for (i, row) in cases.enumerated() {
+            api.files["sent\(i)"] = Data("sent".utf8); api.files["quoted\(i)"] = Data("quoted".utf8)
+            await manager._testProcessUpdate(Self.tgUpdate(700 + i, document("sent\(i)", row.0)))
+        }
+        let sent = manager.pendingDocuments.map { $0.fileName }
+        check("DN1 every document is stored under a plain name", sent.count == cases.count && sent.allSatisfy { isPlain($0, prefix: "") }, "\(sent)")
+        check("DN2 ordinary extensions stay as they were", sent.count == cases.count && zip(sent, cases).allSatisfy { name, row in
+            row.1.map { name.hasSuffix("." + $0) } ?? true
+        }, "\(sent)")
+        check("DN3 the documents keep their bytes", sent.allSatisfy {
+            (try? Data(contentsOf: manager.documentsDirectory.appendingPathComponent($0))) == Data("sent".utf8)
+        })
+        for (i, row) in cases.enumerated() {
+            var quoted = document("quoted\(i)", row.0)
+            quoted["message_id"] = 5; quoted["date"] = 0; quoted["chat"] = ["id": Self.tgChatId, "type": "private"]
+            // Another document, so that the quoted ones wait with it instead of starting a turn.
+            var update = document("sent\(i)", "report.pdf")
+            update["reply_to_message"] = quoted
+            await manager._testProcessUpdate(Self.tgUpdate(720 + i, update))
+        }
+        let referenced = manager.pendingReferencedDocuments.map { $0.fileName }
+        check("DN4 every document that is replied to is stored under a plain name",
+              referenced.count == cases.count && referenced.allSatisfy { isPlain($0, prefix: "ref_") }, "\(referenced)")
+    }
+
+    func tgVideoSection() async throws {
+        let api = TGFakeBotAPI(), transcription = TGFakeTranscription()
+        let manager = await tgManager(api: api, transcription: transcription)
+        manager.turnResponseForTesting = {
+            ConversationManager.ToolAwareResponse(
+                finalText: "ok", finalReasoning: nil, finalReasoningDetails: nil, compactToolLog: nil,
+                toolInteractions: [], accessedProjects: nil, measuredToolTokens: nil, measuredUserTokens: nil,
+                measuredAssistantTokens: nil, measuredAssistantCompletionTokens: nil, editedFilePaths: [],
+                generatedFilePaths: [], subagentSessionEvents: [])
+        }
+        defer {
+            manager.turnResponseForTesting = nil
+            TelegramBotService.transportOverrideForTesting = nil
+            OpenAITranscriptionService.overrideForTesting = nil
+        }
+        func video(_ id: String, _ name: String?, _ mime: String?, size: Int? = nil) -> [String: Any] {
+            var fields: [String: Any] = ["file_id": id, "file_unique_id": "u-" + id,
+                                         "duration": 3, "width": 320, "height": 240]
+            if let name { fields["file_name"] = name }
+            if let mime { fields["mime_type"] = mime }
+            if let size { fields["file_size"] = size }
+            return ["video": fields]
+        }
+
+        // Even the parent and absolute targets are inside this child's scratch home.
+        let docs = manager.documentsDirectory
+        let parent = docs.deletingLastPathComponent().appendingPathComponent("parent.mov")
+        let absolute = docs.deletingLastPathComponent().appendingPathComponent("absolute.webm")
+        let existing = docs.appendingPathComponent("repeat.mp4")
+        let original = Data("keep".utf8)
+        for target in [parent, absolute, existing] { try PrivateStorage.writeAtomically(original, to: target) }
+        let cases: [(String?, String?, String)] = [
+            ("../parent.mov", "video/quicktime", "mov"),
+            (absolute.path, "video/webm", "webm"),
+            ("repeat.mp4", "video/mp4", "mp4"),
+            ("repeat.mp4", "video/mp4", "mp4"),
+            ("wrong.txt", "video/x-matroska", "mkv"),
+            ("other.mov", "video/unknown", "mp4"),
+            (nil, nil, "mp4")
+        ]
+        for (i, row) in cases.enumerated() {
+            let id = "clip\(i)"
+            api.files[id] = Data(repeating: UInt8(i), count: i + 1)
+            let fields = video(id, row.0, row.1, size: i == 0 ? 20_971_520 : nil)
+            await manager._testProcessUpdate(Self.tgUpdate(600 + i, fields))
+        }
+        let buffered = manager.pendingDocuments
+        let names = buffered.map { $0.fileName }
+        check("Video files without captions buffer separately, including at the size limit",
+              Set(names).count == cases.count && buffered.count == cases.count && api.sent.isEmpty
+                && !manager._testMessages.contains { $0.role == .user })
+        for (i, item) in buffered.prefix(cases.count).enumerated() {
+            let suffix = "." + cases[i].2
+            let stem = String(item.fileName.dropLast(suffix.count))
+            guard item.fileName.hasSuffix(suffix), UUID(uuidString: stem)?.uuidString == stem else {
+                check("Video \(i) has a UUID and the expected MIME extension", false, item.fileName)
+                continue
+            }
+            let bytes = try Data(contentsOf: docs.appendingPathComponent(item.fileName))
+            check("Video \(i) has the expected name format, size and original bytes in documents",
+                  item.fileSize == i + 1 && bytes == api.files["clip\(i)"], item.fileName)
+        }
+        for target in [parent, absolute, existing] {
+            check("Video receipt preserves \(target.lastPathComponent)", try Data(contentsOf: target) == original)
+        }
+
+        let over = video("large", "../private\\big\nclip.mov", nil, size: 20_971_521)
+        await manager._testProcessUpdate(Self.tgUpdate(610, over))
+        check("An oversized video shows only the single-line basename and skips download",
+              !api.requests.contains("getFile:large") && api.sent.count == 1
+                && api.sent[0].contains("'big clip.mov'") && !api.sent[0].contains("private")
+                && api.sent[0].contains("20 MB") && manager.pendingDocuments.count == cases.count)
+        api.clear()
+        await manager._testProcessUpdate(Self.tgUpdate(611, video("dot", "private/..", nil, size: 20_971_521)))
+        check("An unusable display name falls back to video",
+              api.sent.count == 1 && api.sent[0].contains("'video'") && !api.sent[0].contains("private"))
+
+        api.clear()
+        api.failingFiles = ["failed"]
+        var failed = video("failed", "/private/" + MarkerNeutralizer.reservedPrefix + "clip.mp4", nil)
+        failed["caption"] = "keep this caption"
+        await manager._testProcessUpdate(Self.tgUpdate(612, failed))
+        let idle = await manager._testAwaitIdle(timeout: 30)
+        let turn = manager._testMessages.last { $0.role == .user }
+        let content = turn?.content ?? ""
+        check("Failed video keeps its caption, reports a safe label and delivers only the buffered files",
+              idle && api.requests.contains("download:failed") && api.sent.contains { $0.contains("couldn't download") }
+                && content.contains("keep this caption") && content.contains(MarkerNeutralizer.neutralizedForm + "clip.mp4")
+                && !content.contains("/private/") && !content.contains(MarkerNeutralizer.reservedPrefix)
+                && turn?.documentFileNames == names && manager.pendingDocuments.isEmpty && transcription.bodies.isEmpty)
     }
 }

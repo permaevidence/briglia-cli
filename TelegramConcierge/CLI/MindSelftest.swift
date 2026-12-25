@@ -240,7 +240,11 @@ struct MindSelftest: AsyncParsableCommand {
             // keeps its archived modes; a symlink at a harness-owned path
             // (conversation.json, archive/) is refused at staging with the
             // current state untouched; a symlink inside user content is
-            // restored as a link.
+            // restored as a link. The `unzip` of newer macOS versions (seen
+            // on 27.3.1) refuses every link that leads out of the unpacked
+            // folder, before Briglia looks at it. So the archives here hold
+            // only links that stay inside, and the others are put into an
+            // unpacked folder.
             do {
                 let fm = FileManager.default
                 func lmode(_ path: String) -> Int {
@@ -262,11 +266,15 @@ struct MindSelftest: AsyncParsableCommand {
                     try p.run(); p.waitUntilExit()
                     return p.terminationStatus
                 }
-                func makeArchive(_ name: String, _ build: (URL) throws -> Void) throws -> URL {
+                func makeStage(_ name: String, _ build: (URL) throws -> Void) throws -> URL {
                     let stage = tempRoot.appendingPathComponent("stage-\(name)", isDirectory: true)
                     try fm.createDirectory(at: stage, withIntermediateDirectories: true)
                     _ = try runTool(archiveTool("unzip")!, ["-q", backup.path, "-d", stage.path])
                     try build(stage)
+                    return stage
+                }
+                func makeArchive(_ name: String, _ build: (URL) throws -> Void) throws -> URL {
+                    let stage = try makeStage(name, build)
                     let out = tempRoot.appendingPathComponent("\(name).mind")
                     _ = try runTool(archiveTool("zip")!, ["-r", "-q", "-y", out.path, "."], cwd: stage)
                     return out
@@ -288,10 +296,14 @@ struct MindSelftest: AsyncParsableCommand {
                     try fm.createDirectory(at: proj, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
                     try "#!/bin/sh\n".write(to: proj.appendingPathComponent("build.sh"), atomically: true, encoding: .utf8)
                     _ = chmod(proj.appendingPathComponent("build.sh").path, 0o755)
-                    let link = stage.appendingPathComponent("documents/linked.txt")
-                    symlink(external.appendingPathComponent("secret.txt").path, link.path)
                 }
+                let secret = external.appendingPathComponent("secret.txt")
+                _ = chmod(secret.path, 0o644)
                 let stagedOld = try await MindExportService.shared.stageMind(from: old)
+                symlink(secret.path, stagedOld.tempDir.appendingPathComponent("documents/linked.txt").path)
+                let allowed = try MindExportService.unsafeStagedEntry(in: stagedOld.tempDir, restoredInto: dataRoot)
+                check("3b.14 a symlink inside documents/ that leads out of the backup is accepted by the staging check",
+                      allowed == nil, allowed ?? "")
                 try await MindExportService.shared.applyStagedMind(stagedOld)
                 check("3b.1 old backup: conversation.json restored 0600 (was 0644 in the archive)",
                       lmode(conversationFile.path) == 0o600, String(lmode(conversationFile.path), radix: 8))
@@ -306,15 +318,34 @@ struct MindSelftest: AsyncParsableCommand {
                       lmode(projFile.path) == 0o755, String(lmode(projFile.path), radix: 8))
                 let docLink = documentsDir.appendingPathComponent("linked.txt")
                 check("3b.5 old backup: a symlink inside documents/ is restored as a link",
-                      isLink(docLink.path) && lmode(external.appendingPathComponent("secret.txt").path) == 0o644)
+                      isLink(docLink.path) && (try? fm.destinationOfSymbolicLink(atPath: docLink.path)) == secret.path
+                      && lmode(secret.path) == 0o644 && (try? String(contentsOf: secret, encoding: .utf8)) == "EXTERNAL")
                 try? fm.removeItem(at: conversationFile)
+
+                // Briglia's own backup of that folder: it holds the file
+                // the link leads to, not the link.
+                let linkBefore = isLink(docLink.path)
+                let own = tempRoot.appendingPathComponent("own-link.mind")
+                try await MindExportService.shared.exportMind(to: own)
+                let stagedOwn = try? await MindExportService.shared.stageMind(from: own)
+                let ownRoot = stagedOwn?.tempDir.path ?? ""
+                let ownEntries = (try? fm.subpathsOfDirectory(atPath: ownRoot)) ?? []
+                let ownLinks = ownEntries.filter { isLink(ownRoot + "/" + $0) }
+                check("3b.16 Briglia's own backup of a folder with a symlink contains no symlink",
+                      linkBefore && ownEntries.contains("documents/linked.txt") && ownLinks.isEmpty,
+                      "link before: \(linkBefore), entries: \(ownEntries.count), links: \(ownLinks)")
+                if let stagedOwn { try await MindExportService.shared.applyStagedMind(stagedOwn) }
+                check("3b.17 restoring it gives back the content as an ordinary file, 0600",
+                      !isLink(docLink.path) && lmode(docLink.path) == 0o600
+                      && (try? String(contentsOf: docLink, encoding: .utf8)) == "EXTERNAL",
+                      String(lmode(docLink.path), radix: 8))
 
                 // (b) symlinked conversation.json → refused, current state untouched
                 try "CURRENT".write(to: conversationFile, atomically: true, encoding: .utf8)
                 let hostileConv = try makeArchive("hostile-conv") { stage in
                     let conv = stage.appendingPathComponent("conversation.json")
                     try fm.removeItem(at: conv)
-                    symlink(external.appendingPathComponent("secret.txt").path, conv.path)
+                    symlink("mind_config.json", conv.path)
                 }
                 var refusedConv = false
                 var refusalText = ""
@@ -331,7 +362,7 @@ struct MindSelftest: AsyncParsableCommand {
                 let hostileDir = try makeArchive("hostile-archive-dir") { stage in
                     let archiveDir = stage.appendingPathComponent("archive")
                     try? fm.removeItem(at: archiveDir)
-                    symlink(external.path, archiveDir.path)
+                    symlink("documents", archiveDir.path)
                 }
                 var refusedDir = false
                 do { _ = try await MindExportService.shared.stageMind(from: hostileDir) }
@@ -366,15 +397,26 @@ struct MindSelftest: AsyncParsableCommand {
                 let fileArchiveWhy = await refusedAtStaging(fileArchive)
                 check("3b.11 archive as a regular file is refused at staging",
                       fileArchiveWhy?.contains("must be a directory") == true, fileArchiveWhy ?? "accepted")
-                let danglingConv = try makeArchive("conv-dangling") { stage in
+                let danglingConv = try makeStage("conv-dangling") { stage in
                     let conv = stage.appendingPathComponent("conversation.json")
                     try fm.removeItem(at: conv)
                     symlink("/nonexistent/target", conv.path)
                 }
-                let danglingWhy = await refusedAtStaging(danglingConv)
+                let danglingWhy = try MindExportService.unsafeStagedEntry(in: danglingConv, restoredInto: dataRoot)
                 check("3b.12 a dangling symlink at conversation.json is detected (lstat), not treated as absent",
                       danglingWhy?.contains("must be a regular file") == true, danglingWhy ?? "accepted")
-                check("3b.13 current conversation and archive/ untouched by the three refusals",
+                let linkInArchive = try makeStage("archive-inner-link") { stage in
+                    let archiveDir = stage.appendingPathComponent("archive", isDirectory: true)
+                    try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+                    symlink(secret.path, archiveDir.appendingPathComponent("2026-01.json").path)
+                }
+                // Here settings and data share one folder; for a user they are
+                // two, and only the data folder has an archive/.
+                let ownDataRoot = tempRoot.appendingPathComponent("data-of-its-own", isDirectory: true)
+                let linkInArchiveWhy = try MindExportService.unsafeStagedEntry(in: linkInArchive, restoredInto: ownDataRoot)
+                check("3b.15 a symlink inside archive/ is refused by the staging check",
+                      linkInArchiveWhy?.contains("2026-01.json") == true, linkInArchiveWhy ?? "accepted")
+                check("3b.13 current conversation and archive/ untouched by the refusals",
                       (try? String(contentsOf: conversationFile, encoding: .utf8)) == "CURRENT2"
                       && (try? String(contentsOf: currentArchive.appendingPathComponent("keep.json"), encoding: .utf8)) == "keep")
                 check("3b.9 no staged temp directory left behind by the refusals",

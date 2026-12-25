@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deliberate breaks for the phone app switch, ON by default (plan
-PHONE_MENU_DEFAULT_ON_PLAN.md v2, PM1-PM21): the stored switch and its
+PHONE_MENU_DEFAULT_ON_PLAN.md v2, PM1-PM21; PM22 to PM24: an assistant's own
+page and service): the stored switch and its
 per-process snapshot, the environment's force, the evidence and setup-text
 rules, the menu card, the owner socket's `phone_switch`, setup-api, `/status`
 and the service installer. Each break is witnessed by the named check of
@@ -96,6 +97,12 @@ BREAKS = [
      "            manager?.phoneSwitchState() ?? PhoneAppSwitch.state()\n", "            PhoneAppSwitch.state([PhoneExperiment.key: \"0\"])\n", SWITCH, None),
     ("PM21 a lock that cannot be examined is taken as not running", "PS10", PHONECMD,
      "        case .unknown: return .unknown\n", "        case .unknown: return .notRunning\n", SWITCH, None),
+    ("PM22 another assistant's own page offers Start and Stop", "own page: another assistant", "TelegramConcierge/CLI/AssistantControl.swift",
+     "    static var ofAnother: Bool { active || AssistantProfile.isExtra }\n", "    static var ofAnother: Bool { active }\n", SERVICE, None),
+    ("PM23 another assistant stops the first one's service", "own service: another assistant's", SERVICE_FILE,
+     "        AssistantProfile.isDefault ? userUnitName : extraUnitName(AssistantProfile.selectedName)\n", "        userUnitName\n", SERVICE, None),
+    ("PM24 another assistant that runs already gets a service too", "own service: an assistant that the first one runs", SERVICE_FILE,
+     "        if let obstacle { return", "        if let obstacle, !obstacle.done { return", SERVICE, None),
 ]
 
 

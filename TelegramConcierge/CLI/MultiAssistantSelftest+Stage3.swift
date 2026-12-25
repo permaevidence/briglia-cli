@@ -606,6 +606,9 @@ extension ProfileHarness {
         check("§10.3 /status: assistant line with others' state", lines.first == "Assistant: Work (profile work) · others: Bree running", "\(lines)")
         check("§25.7 /status: ChatGPT sharing line", lines.contains("ChatGPT: shared login (also used by Bree; usage limits are shared)"))
         check("§10.3 /status: names the default as the sender of computer-wide notices", lines.last?.contains("sent by ‘Bree’ (the default assistant)") == true)
+        let failed = ConversationManager.multiAssistantStatusLines(doc: doc, me: "default", waitingFor: [], barrier: nil, ctx: nil,
+                                                                   chatgptScope: nil, failed: { $0.name == "work" }, running: { $0.name == "default" })
+        check("/status: one that is on but can't be started is not called stopped", failed.first?.hasSuffix("others: Work didn't start") == true, "\(failed)")
         let one = AssistantRegistry.Document(version: 1, records: [AssistantRegistry.newRecord(name: "default", displayName: "Bree")])
         check("§10.3 /status: nothing with one assistant", ConversationManager.multiAssistantStatusLines(doc: one, me: "default", waitingFor: [], barrier: nil, ctx: nil, chatgptScope: nil, running: { _ in true }).isEmpty)
         var addingRec = AssistantRegistry.newRecord(name: "work", displayName: "Work"); addingRec.state = "adding"
@@ -636,8 +639,8 @@ extension ProfileHarness {
         check("§10.4 doctor: nothing without a registry", MultiAssistantDoctor.lines(paths: fx.paths, registryPaths: AssistantRegistry.Paths(root: fx.root.appendingPathComponent("nope"))).isEmpty)
         // Round-4 note: the uncheckable case names path and error.
         let text = UnleasedInstances.describe([.init(profile: "work", kind: .uncheckable("/x/instance.lock: Permission denied"))])
-        check("round-4 note: an uncheckable lock is reported with its path and error, not as 'running without coordination'",
-              text.contains("/x/instance.lock: Permission denied") && !text.contains("without coordination"), text)
+        check("round-4 note: an uncheckable lock is reported with its path and error, not as a running Briglia",
+              text.contains("/x/instance.lock: Permission denied") && !text.contains("can't be done from here"), text)
     }
 
     // MARK: Coordinator cancel (S2-12)

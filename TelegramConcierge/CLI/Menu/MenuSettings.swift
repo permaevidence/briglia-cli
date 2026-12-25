@@ -100,7 +100,10 @@ enum MenuSettings {
         var out: [String] = []
         for (_, slot) in doc.slots.sorted(by: { $0.key < $1.key }) {
             if let a = slot.active { out.append(L("Applying: \(a.change.label)…", "Applico: \(a.change.label)…")) }
-            if let s = slot.staged {
+            if let s = slot.staged, s.heldUp == true {
+                out.append(L("Waiting: \(s.change.label). At the last try another assistant was using its settings. Briglia keeps trying.",
+                             "In attesa: \(s.change.label). All\u{2019}ultimo tentativo un altro assistente stava usando le sue impostazioni. Briglia continua a provare."))
+            } else if let s = slot.staged {
                 out.append(L("Waiting: \(s.change.label) applies when Briglia finishes its current task.",
                              "In attesa: \(s.change.label) si applica quando Briglia finisce il compito in corso."))
             }

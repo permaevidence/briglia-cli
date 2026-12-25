@@ -137,7 +137,8 @@ QUALIFIED_OK = {"SHA256", "SHA384", "SHA512", "HMAC", "HKDF", "SymmetricKey", "A
 # appears in a type annotation.
 TYPE_OK = {
     "Error", "Sendable", "Equatable", "Hashable", "Comparable", "Codable", "Encodable", "Decodable", "CodingKey",
-    "Identifiable", "CustomStringConvertible", "Sequence", "Collection", "RandomAccessCollection",
+    "Identifiable", "CustomStringConvertible", "CustomDebugStringConvertible",
+    "Sequence", "Collection", "RandomAccessCollection",
     "MutableCollection", "BidirectionalCollection", "RangeReplaceableCollection", "IteratorProtocol",
     "ContiguousBytes", "DataProtocol", "FixedWidthInteger", "BinaryInteger", "UnsignedInteger", "RawRepresentable",
     "CaseIterable", "OptionSet", "Never", "Void", "Any", "AnyObject", "AnyHashable", "Optional", "Result",
@@ -268,10 +269,22 @@ def declared_names(toks):
     return names
 
 
+# These two whole directives use the package flag. It is not a type, and
+# the code in every branch still goes through the normal token checks.
+PACKAGE_GUARDS = {"#if SWIFT_PACKAGE", "#if os(macOS) && SWIFT_PACKAGE"}
+
+
+def _is_setter_modifier(toks, k, line):
+    """Match only the modifier in a public internal(set) var declaration."""
+    syntax = ("public", "internal", "(", "set", ")", "var")
+    return k > 0 and toks[k - 1:k + 5] == [(part, line) for part in syntax]
+
+
 def check_source(text, declared=None):
     """[(line number, kind, text)] for one Swift source. `declared` is the
     set of names declared anywhere in BrigliaLink (default: in this source)."""
     toks = tokenize(text)
+    lines = text.split("\n")
     declared = declared_names(toks) if declared is None else declared
     found = []
     for k, (tok, line) in enumerate(toks):
@@ -305,11 +318,13 @@ def check_source(text, declared=None):
             if not (prev == "(" and prev2 in CONTENTS_OF_CALLERS and nxt == ":"):
                 found.append((line, "name", "contentsOf (only append(contentsOf:) / insert(contentsOf:))"))
         elif (tok[:1].isupper() and prev not in (".", "@", "#") and tok not in declared and tok not in CALLABLE
-              and tok not in TYPE_OK and tok not in QUALIFIED_OK and tok not in ALLOWED_IMPORTS and tok != "Swift"):
+              and tok not in TYPE_OK and tok not in QUALIFIED_OK and tok not in ALLOWED_IMPORTS and tok != "Swift"
+              and not (tok == "SWIFT_PACKAGE" and lines[line - 1].strip() in PACKAGE_GUARDS)):
             found.append((line, "type", tok + " is neither declared in BrigliaLink nor an allowed type"))
         elif (nxt == "(" and prev not in (".", "@", "#") and IDENT.fullmatch(tok)
               and tok not in KEYWORDS_BEFORE_PAREN and not tok.startswith("$")
-              and tok not in declared and tok not in CALLABLE):
+              and tok not in declared and tok not in CALLABLE
+              and not (tok == "internal" and _is_setter_modifier(toks, k, line))):
             found.append((line, "call", tok + "( is neither declared in BrigliaLink nor an allowed Swift/Foundation call"))
     return sorted(set(found))
 
@@ -441,6 +456,43 @@ def selfcheck():
             f.write("import\n NIOPosix\n")
         if not violations(d):
             missed.append("violation in a nested directory")
+
+    for sample in (
+        "    #if SWIFT_PACKAGE\n    package struct Sample {}\n    #endif",
+        "#if os(macOS) && SWIFT_PACKAGE\npackage struct Sample {}\n#endif",
+        "public struct Sample { public internal(set) var value: Int = 0 }",
+        'struct Sample: CustomDebugStringConvertible { var debugDescription: String { "sample" } }',
+        "enum HostChoice { case automatic, preset, remembered\ncase company(String) }",
+    ):
+        issues = check_source(sample)
+        if issues:
+            missed.append(f"clean syntax flagged in {sample!r}: {issues!r}")
+
+    # Require the specific rejection so an error in the surrounding syntax
+    # cannot mask a missed operation. Check each sample in its own scope.
+    for sample, expected_kind, expected_name in (
+        ("#if SWIFT_PACKAGE\nread(0, buffer, count)\n#endif", "name", "read"),
+        ("#if os(macOS) && SWIFT_PACKAGE\nlink(a, b)\n#endif", "name", "link"),
+        ("#if SWIFT_PACKAGE\n#else\nprint(1)\n#endif", "name", "print"),
+        ("#if SWIFT_PACKAGE\n#endif\nopen(path, 0)", "name", "open"),
+        ("#if SWIFT_PACKAGE\nlet value = unlistedCall()\n#endif", "call", "unlistedCall("),
+        ("#if SWIFT_PACKAGE_EXTRA\n#endif", "type", "SWIFT_PACKAGE_EXTRA"),
+        ("#if SWIFT_PACKAGE && DEBUG\n#endif", "type", "SWIFT_PACKAGE"),
+        ("#if os(iOS) && SWIFT_PACKAGE\n#endif", "type", "SWIFT_PACKAGE"),
+        ("let value: SWIFT_PACKAGE? = nil", "type", "SWIFT_PACKAGE"),
+        ("public internal(set) var value = readLine()", "name", "readLine"),
+        ("public internal(set) var value = internal(set)", "call", "internal("),
+        ("public internal(get) var value: Int", "call", "internal("),
+        ("internalValue(set)", "call", "internalValue("),
+        ('struct Sample: CustomDebugStringConvertible { var debugDescription: String { readLine() ?? "" } }',
+         "name", "readLine"),
+        ("CustomDebugStringConvertible()", "call", "CustomDebugStringConvertible("),
+        ("struct Sample: CustomDebugStringConvertibleExtra {}", "type", "CustomDebugStringConvertibleExtra"),
+        ('company("sample")', "call", "company("),
+    ):
+        issues = check_source(sample)
+        if [(kind, message.split()[0]) for _, kind, message in issues] != [(expected_kind, expected_name)]:
+            missed.append(f"expected {expected_kind} {expected_name} in {sample!r}, got {issues!r}")
     return missed
 
 

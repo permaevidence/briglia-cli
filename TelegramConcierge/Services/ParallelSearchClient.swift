@@ -558,6 +558,9 @@ actor ParallelSearchClient {
         if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id") }
         if let protocolVersion { request.setValue(protocolVersion, forHTTPHeaderField: "MCP-Protocol-Version") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        if ProviderAccounts.enabled, try KeylessSearchSwitch.resolve(snapshot: ProviderAccounts.serviceSnapshot()) != .parallelKeyless {
+            throw ProviderAccounts.Failure()
+        }
         counters.httpRequests += 1
         let sender = sendOverride ?? ParallelHTTPTransport.send
         do {

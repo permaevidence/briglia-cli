@@ -103,14 +103,15 @@ enum ChatCommandRegistry {
         }
     }
 
-    /// Several assistants (MULTI_ASSISTANT_PLAN §28): appended to /commands
-    /// only while coordination is active, so the listing is unchanged otherwise.
-    static func assistantsCommandLines(isDefault: Bool) -> String {
+    /// Several assistants (MULTI_ASSISTANT_PLAN §28): appended to /commands.
+    /// The board is listed once there is another assistant to read about.
+    static func assistantsCommandLines(isDefault: Bool, several: Bool, phone: Bool = false) -> String {
         var lines = ["Assistants:",
-                     "/assistantname — Show or change this assistant's own name (asks for confirmation)",
-                     "/board — What the other assistants are working on"]
+                     "/assistantname — Show or change this assistant's own name (asks for confirmation)"]
+        if several { lines.append("/board — What the other assistants are working on") }
         if isDefault { lines.append("/newassistant — Create another assistant with its own Telegram bot, from here ([Name] | cancel | retry)") }
         else { lines.append("/switchbot newtoken — Give this assistant's bot a new token (assistants made with /newassistant)") }
+        if several { lines.append(ManagedBots.manageNote(phone: phone)) }
         return lines.joined(separator: "\n")
     }
 

@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -101,6 +102,30 @@ enum KeychainHelper {
     private static let lockURL = StoragePaths.configRoot.appendingPathComponent("secrets.lock")
     private static let lock = NSLock()
 
+    /// Saves of this process take turns here, before the file locks, and
+    /// take `lock` only once they have those. So reads go on while a save
+    /// waits for another process.
+    private static let writers = NSLock()
+
+    /// Another process holds the lock for an instant. One that hangs must
+    /// not hold up this assistant for ever: then nothing is saved. The
+    /// caller closes the file, and that gives the lock back.
+    private static func lockForWriting() throws -> Int32 {
+        let fd = open(lockURL.path, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw KeychainError.unexpectedStatus(errno) }
+        let deadline = DispatchTime.now() + AssistantChanges.lockSeconds
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let reason = errno
+            let busy = reason == EWOULDBLOCK || reason == EINTR
+            guard busy, DispatchTime.now() < deadline else {
+                close(fd)
+                throw busy ? ProviderAccounts.Busy() : KeychainError.unexpectedStatus(reason)
+            }
+            usleep(5_000)
+        }
+        return fd
+    }
+
     // The cache mirrors ONE specific on-disk state, identified by
     // inode + mtime(ns) + size. secrets.json has more than one writer — the
     // daemon plus every short-lived `briglia setup-api`/wizard process — and a
@@ -117,6 +142,8 @@ enum KeychainHelper {
     }
     nonisolated(unsafe) private static var cache: [String: String]?
     nonisolated(unsafe) private static var cacheStamp: DiskStamp?
+    // Protected by lock. Strict reads and writers always decode afresh.
+    nonisolated(unsafe) private static var accountCache: ProviderAccounts.ReadCache?
 
     static func save(key: String, value: String) throws {
         if let capture = SettingsCapture.current { try capture.write([key: value]); return }
@@ -125,9 +152,7 @@ enum KeychainHelper {
 
     static func load(key: String) -> String? {
         if let capture = SettingsCapture.current { return capture.load(key) }
-        lock.lock()
-        defer { lock.unlock() }
-        return storeLocked()[key]
+        return loadIgnoringCapture(key: key)
     }
 
     /// The file's value, ignoring a settings capture's overlay (the phone
@@ -135,7 +160,9 @@ enum KeychainHelper {
     static func loadIgnoringCapture(key: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        return storeLocked()[key]
+        // A field lookup asks whether a profile was saved. Routing
+        // snapshots still include the account view's legacy inference.
+        return storeLocked(storedProfile: key == ProviderProfiles.activeProfileKey)[key]
     }
 
     /// One coherent file version for an operation's provider selection. Callers
@@ -159,7 +186,7 @@ enum KeychainHelper {
     static func storeReadProblem() -> String? {
         lock.lock()
         defer { lock.unlock() }
-        do { _ = try readDiskStrict(); return nil } catch {
+        do { _ = try currentView(); return nil } catch {
             return (error as? StoreDamagedError)?.message ?? error.localizedDescription
         }
     }
@@ -221,32 +248,38 @@ enum KeychainHelper {
         }
         guard lock.try() else { return .busy }
         defer { lock.unlock() }
+        let main: ProfileFileLock?
+        do { main = try ProviderAccounts.lockMainForExtra(nonblocking: true) }
+        catch is ProviderAccounts.Busy { return .busy }
+        defer { main?.release() }
         try? PrivateStorage.ensureDirectory(StoragePaths.configRoot)
-        let fd = open(lockURL.path, O_CREAT | O_WRONLY, 0o600)
+        let fd = open(lockURL.path, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw KeychainError.unexpectedStatus(errno) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             if errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR { return .busy }
             throw KeychainError.unexpectedStatus(errno)
         }
-        var store = try readDiskStrict().store
-        let before = store
+        let view = try currentView(locked: true)
+        let before = view.store
+        var store = before
         try change(&store)
         guard store != before else { return .unchanged }
+        store = try view.prepared(store)
         try guardWrite(before: before, after: store)
-        try writeLocked(store)
+        try writeLocked(view.physical(store))
         notifyObserver(before: before, after: store)
         return .wrote
     }
 
-    /// Run `body` (which exits the process) while holding the in-process lock
+    /// Run `body` (which exits the process) while holding the in-process locks
     /// and the cross-process secrets flock, so no secrets write of this or any
     /// other process is cut in half (MULTI_ASSISTANT_PLAN §6.1: a long-lived
     /// session closing itself when a barrier opens). Never returns.
     static func withSecretsLockForExit(_ body: () -> Never) -> Never {
+        writers.lock()
+        _ = try? lockForWriting()
         lock.lock()
-        let fd = open(lockURL.path, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600)
-        if fd >= 0 { _ = flock(fd, LOCK_EX) }
         body()
     }
 
@@ -255,6 +288,7 @@ enum KeychainHelper {
         if let capture = SettingsCapture.current { return capture.snapshot() }
         guard lock.try() else { return nil }
         defer { lock.unlock() }
+        if ProviderAccounts.enabled { return try? ProviderAccounts.view(cache: &accountCache).store }
         return storeLocked()
     }
 
@@ -279,6 +313,7 @@ enum KeychainHelper {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(store)
         try PrivateStorage.writeAtomically(data, to: storeURL, mode: 0o600)
+        DirectoryIdentity.refresh(storeHeld: true)
         cache = store
         cacheStamp = statStore()
         _testWriteCount += 1
@@ -302,8 +337,10 @@ enum KeychainHelper {
         // Registered first so it runs last, after both locks are released.
         var providerChanged = false
         defer { if providerChanged { RuntimeSelectionStore.bumpGeneration() } }
-        lock.lock()
-        defer { lock.unlock() }
+        writers.lock()
+        defer { writers.unlock() }
+        let main = try ProviderAccounts.lockMainForExtra()
+        defer { main?.release() }
         // Writes materialize the config root; reads never do (StoragePaths:
         // diagnostics must not create empty new roots that mask the
         // identity-migration detection).
@@ -311,14 +348,10 @@ enum KeychainHelper {
         // Serialize against every OTHER Briglia process before deciding what the
         // store contains. Held across read-modify-write so two concurrent
         // writers can't both start from the same base and last-writer-wins.
-        let fd = open(lockURL.path, O_CREAT | O_WRONLY, 0o600)
-        guard fd >= 0 else {
-            throw KeychainError.unexpectedStatus(errno)
-        }
+        let fd = try lockForWriting()
         defer { close(fd) }
-        guard flock(fd, LOCK_EX) == 0 else {
-            throw KeychainError.unexpectedStatus(errno)
-        }
+        lock.lock()
+        defer { lock.unlock() }
         // Fresh read from DISK, never from the cache: the cache may predate
         // another process's write, and rewriting the whole file from a stale
         // snapshot is exactly the clobber this function must prevent.
@@ -326,10 +359,12 @@ enum KeychainHelper {
         // mean "empty store" — an unreadable or undecodable existing file
         // must fail the mutation and keep its bytes, or this write would
         // replace every stored secret with empty-plus-delta and report ok.
-        var store = try readDiskStrict().store
-        let before = store
+        let view = try currentView(locked: true)
+        let before = view.store
+        var store = before
         try change(&store)
         if skipUnchanged && store == before { return }
+        store = try view.prepared(store)
         // Disk write FIRST, cache second: if the write throws (read-only
         // config dir, full disk), in-memory reads must not pretend the value
         // was saved — that made `briglia setup` look successful and break only
@@ -338,7 +373,7 @@ enum KeychainHelper {
         // never exists with a wider mode (PrivateStorage). The stamp is
         // taken still under flock, so it is ours.
         try guardWrite(before: before, after: store)
-        try writeLocked(store)
+        try writeLocked(view.physical(store))
         wrote = true
         providerChanged = before[emailCalendarProviderKey] != store[emailCalendarProviderKey]
         notifyObserver(before: before, after: store)
@@ -392,7 +427,15 @@ enum KeychainHelper {
         fileprivate(set) var store: [String: String]
         fileprivate var valid = true
         fileprivate(set) var wrote = false
-        fileprivate init(store: [String: String]) { self.store = store }
+        fileprivate var view: ProviderAccounts.View
+        fileprivate init(view: ProviderAccounts.View) {
+            self.view = view
+            store = view.store
+        }
+
+        func prepared(_ proposed: [String: String]) throws -> [String: String] {
+            try view.prepared(proposed)
+        }
 
         /// One atomic write of `store` with `change` applied (nil = delete).
         /// Unchanged → no write. Errors before the replacement mean nothing
@@ -403,18 +446,25 @@ enum KeychainHelper {
             var next = store
             for (k, v) in change { if let v { next[k] = v } else { next.removeValue(forKey: k) } }
             guard next != store else { return }
+            next = try prepared(next)
             let before = store
+            // The other assistants' files first. If one is in use, this ends
+            // here, before another waiting change is dropped for nothing.
+            let physical = try view.physical(next)
             try KeychainHelper.guardWrite(before: before, after: next)
+            let committed = try view.afterWrite(next, physical: physical)
             do {
-                try KeychainHelper.writeLockedPhased(next)
+                try KeychainHelper.writeLockedPhased(physical)
             } catch let replaced as PrivateStorage.ReplacedButNotDurable {
-                store = next; wrote = true
-                KeychainHelper.notifyObserver(before: before, after: next)
+                view = committed
+                store = committed.store; wrote = true
+                KeychainHelper.notifyObserver(before: before, after: store)
                 throw replaced
             }
-            store = next
+            view = committed
+            store = committed.store
             wrote = true
-            KeychainHelper.notifyObserver(before: before, after: next)
+            KeychainHelper.notifyObserver(before: before, after: store)
         }
     }
 
@@ -424,14 +474,16 @@ enum KeychainHelper {
     static func withStoreLock<T>(_ body: (StoreLockHolding) throws -> T) throws -> T {
         var providerChanged = false
         defer { if providerChanged { RuntimeSelectionStore.bumpGeneration() } }
+        writers.lock()
+        defer { writers.unlock() }
+        let main = try ProviderAccounts.lockMainForExtra()
+        defer { main?.release() }
+        try? PrivateStorage.ensureDirectory(StoragePaths.configRoot)
+        let fd = try lockForWriting()
+        defer { close(fd) }
         lock.lock()
         defer { lock.unlock() }
-        try? PrivateStorage.ensureDirectory(StoragePaths.configRoot)
-        let fd = open(lockURL.path, O_CREAT | O_WRONLY, 0o600)
-        guard fd >= 0 else { throw KeychainError.unexpectedStatus(errno) }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX) == 0 else { throw KeychainError.unexpectedStatus(errno) }
-        let holding = StoreLockHolding(store: try readDiskStrict().store)
+        let holding = StoreLockHolding(view: try currentView(locked: true))
         let before = holding.store
         defer {
             holding.valid = false
@@ -440,25 +492,199 @@ enum KeychainHelper {
         return try body(holding)
     }
 
+    /// Only a live main creation can supply this capability. One private
+    /// read-modify-write, with no provider migration or overlay writeback.
+    static func mainIdentity(_ commit: MainIdentity.Commit) throws -> LinkPublicKey {
+        typealias File = PhonePrivateFile
+        guard AssistantProfile.isDefault, SettingsCapture.current == nil, !SettingsSupersede.maintenanceWrite,
+              lock.try() else { throw File.Unknown() }
+        defer { lock.unlock() }
+        let held = try File.lock(lockURL, exclusive: true)
+        defer { held.release() }
+        let identity = PhonePublicIdentity.stored(in: StoragePaths.configRoot)
+        func validate() throws {
+            try commit.validate()
+            guard AssistantProfile.isDefault, SettingsCapture.current == nil, try MainIdentity.named(held),
+                  try identity.stamp() == commit.stamp, !Task.isCancelled else { throw File.Unknown() }
+        }
+        try validate()
+        guard let data = try File.read(storeURL) else { throw File.Unknown() }
+        // Reject even differently encoded names that collapse into one
+        // Swift dictionary key. Require agreement with the runtime decoder.
+        let raw = try ProviderAccounts.decode(data)
+        guard !raw.isEmpty, try JSONDecoder().decode([String: String].self, from: data) == raw else { throw File.Unknown() }
+        let visible = try ProviderAccounts.enabled ? ProviderAccounts.mainSettings(raw) : raw
+        guard visible[phoneLinkKeyKey] == raw[phoneLinkKeyKey] else { throw File.Unknown() }
+        // Stage, replace and clean up relative to the same private folder,
+        // even if its path is moved while the temporary file is flushed.
+        let root = StoragePaths.configRoot
+        guard let folder = HostDir.root(root, while: { (try? File.directory(root)) != nil }) else { throw File.Unknown() }
+        folder.requireSingleLink = true
+        if let existing = commit.existing {
+            // A previous attempt could have failed after rename. Confirm
+            // directory durability without rewriting the existing store.
+            guard folder.flushReplacement(storeURL.lastPathComponent), folder.stillNamed(),
+                  try identity.verified(existing) == commit.stamp else { throw File.Unknown() }
+            try validate()
+            commit.remember(existing)
+            return existing
+        }
+        guard raw[phoneLinkKeyKey] == nil, preWriteGuard != nil, writeObserver != nil else { throw File.Unknown() }
+        var entropy = SystemEntropy()
+        let key = LinkSecretKey.generate(entropy: &entropy)
+        var next = raw
+        next[phoneLinkKeyKey] = LinkHex.encode(key.secretBytes())
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let bytes = try encoder.encode(next)
+        guard !_testFailWrites, bytes.count <= File.limit else { throw File.Unknown() }
+        try SettingsPendingStore.withIdleMainIdentity { idle in
+            try validate()
+            try guardWrite(before: raw, after: next)
+            // Invalidate even on an uncertain rename. A later load always
+            // observes the actual winner, never the candidate dictionary.
+            cache = nil
+            cacheStamp = nil
+            accountCache = nil
+            do {
+                try folder.replace(storeURL.lastPathComponent, with: bytes) {
+                    try idle()
+                    guard try File.read(storeURL) == data else { throw File.Unknown() }
+                    try validate()
+                }
+            } catch let failure as HostDir.Refused where failure.replacedButNotDurable {
+                commit.remember(key.publicKey)
+                throw failure
+            }
+            commit.remember(key.publicKey)
+            _testWriteCount += 1
+            notifyObserver(before: raw, after: next)
+        }
+        try commit.validate()
+        guard folder.stillNamed(), try MainIdentity.named(held), try File.read(storeURL) == bytes else { throw File.Unknown() }
+        _ = try identity.verified(key.publicKey)
+        return key.publicKey
+    }
+
+    /// Only the selected owner can supply this witness. Change the one
+    /// physical field, preserving even canonically equivalent spellings
+    /// byte-for-byte. Never project or rewrite the shared provider view.
+    static func mirrorLiveName(_ commit: LiveRename.Mirror) throws {
+        typealias File = PhonePrivateFile
+        guard AssistantProfile.isExtra, SettingsCapture.current == nil, !SettingsSupersede.maintenanceWrite,
+              lock.try() else { throw File.Unknown() }
+        defer { lock.unlock() }
+        let held = try File.lock(lockURL, exclusive: true)
+        defer { held.release() }
+        guard let data = try File.read(storeURL), preWriteGuard != nil, writeObserver != nil else { throw File.Unknown() }
+        let raw = try ProviderAccounts.decode(data)
+        guard let old = raw[assistantNameKey], old.utf8.elementsEqual(commit.old.utf8),
+              try JSONDecoder().decode([String: String].self, from: data) == raw else { throw File.Unknown() }
+        try SettingsPendingStore.withIdleMainIdentity { idle in
+            func validate() throws {
+                try idle()
+                guard try MainIdentity.named(held), try File.read(storeURL) == data else { throw File.Unknown() }
+                try commit.validate()
+            }
+            try validate()
+            if old.utf8.elementsEqual(commit.name.utf8) { return }
+            var next = raw
+            next[assistantNameKey] = commit.name
+            try guardWrite(before: raw, after: next)
+            accountCache = nil
+            try writeLockedPhased(next, validate: validate)
+            notifyObserver(before: raw, after: next)
+        }
+    }
+
+    /// Enrollment uses only the physical extra store. The shared provider
+    /// view would also open the first assistant's settings. The caller holds
+    /// membership and registry admission and supplies the inspected stamp.
+    static func installFirstPhoneKey(_ hex: String, stamp: String, current: () -> Bool) throws {
+        guard AssistantProfile.isExtra, SettingsCapture.current == nil, lock.try() else { throw PhonePrivateFile.Unknown() }
+        defer { lock.unlock() }
+        let held = try PhonePrivateFile.lock(lockURL, exclusive: true)
+        defer { held.release() }
+        let identity = PhonePublicIdentity.stored(in: StoragePaths.configRoot)
+        guard try identity.stamp() == stamp, let data = try PhonePrivateFile.read(storeURL),
+              try LinkJSON.parse(bytes: Array(data), maximumBytes: PhonePrivateFile.limit).members != nil,
+              var raw = try? JSONDecoder().decode([String: String].self, from: data),
+              !raw.isEmpty, raw[phoneLinkKeyKey] == nil else { throw PhonePrivateFile.Unknown() }
+        let before = raw
+        raw[phoneLinkKeyKey] = hex
+        try guardWrite(before: before, after: raw)
+        guard try identity.stamp() == stamp, current() else { throw PhonePrivateFile.Unknown() }
+        try writeLockedPhased(raw) {
+            guard try identity.stamp() == stamp, current() else { throw PhonePrivateFile.Unknown() }
+        }
+        notifyObserver(before: before, after: raw)
+    }
+
     /// The strict on-disk store (for preparing a settings change): absent →
     /// empty; unreadable or undecodable → throws.
     static func strictSnapshot() throws -> [String: String] {
         lock.lock()
         defer { lock.unlock() }
-        return try readDiskStrict().store
+        return try currentView().store
     }
 
-    private static func writeLockedPhased(_ store: [String: String]) throws {
+    private static func currentView(locked: Bool = false) throws -> ProviderAccounts.View {
+        if ProviderAccounts.enabled { return try ProviderAccounts.view(locked: locked) }
+        return ProviderAccounts.View(store: try readDiskStrict().store, solo: true)
+    }
+
+    /// Initialize only the provisional child's own file. Recheck the
+    /// parent's basis under the same lock used by a concurrent rotation.
+    static func initializeExtra(_ raw: [String: String], basis: String) throws {
+        guard AssistantProfile.isExtra else { throw ProviderAccounts.Failure() }
+        lock.lock()
+        defer { lock.unlock() }
+        let mainLock = try ProviderAccounts.lockMainForExtra()
+        defer { mainLock?.release() }
+        guard case .acquired(let local) = ProfileFileLock.take(lockURL) else { throw ProviderAccounts.Failure() }
+        defer { local.release() }
+        let main = try ProviderAccounts.mainSettings(ProviderAccounts.read(ProviderAccounts.mainRoot))
+        guard SettingsDigest.ofStore(main) == basis, case .absent = HostFiles.read(storeURL) else {
+            throw ProviderAccounts.Failure("Settings changed while creating this assistant. Try again.")
+        }
+        guard let value = raw[ProviderAccounts.bindingKey],
+              try ProviderAccounts.decodeBindings(value).services != nil else { throw ProviderAccounts.Failure() }
+        _ = try ProviderAccounts.extra(raw, main: main)
+        try writeLockedPhased(raw)
+    }
+
+    static func migrateProviderAccounts() throws {
+        guard ProviderAccounts.enabled, SettingsCapture.current == nil else { return }
+        try withStoreLock { holding in
+            if AssistantProfile.isDefault {
+                try ProviderAccounts.migratePeers(main: holding.store, onStartup: true)
+                // Commit the preference-only selection (including absence)
+                // once, without rewriting unrelated legacy provider fields.
+                var raw = try ProviderAccounts.read(ProviderAccounts.mainRoot)
+                if raw[ProviderAccounts.backendMigrated] == nil {
+                    let backend = WebSearchBackend.secretsSelectionKey
+                    raw[backend] = holding.store[backend]
+                    raw[ProviderAccounts.backendMigrated] = "1"
+                    try writeLockedPhased(raw)
+                }
+            } else if holding.view.needsMigration {
+                try writeLockedPhased(holding.view.physical(holding.store))
+            }
+        }
+    }
+
+    private static func writeLockedPhased(_ store: [String: String], validate: () throws -> Void = {}) throws {
         if _testFailWrites { throw KeychainError.unexpectedStatus(EIO) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(store)
         do {
-            try PrivateStorage.writeAtomicallyPhased(data, to: storeURL, mode: 0o600)
+            try PrivateStorage.writeAtomicallyPhased(data, to: storeURL, mode: 0o600, validate: validate)
         } catch let replaced as PrivateStorage.ReplacedButNotDurable {
             cache = store; cacheStamp = statStore(); _testWriteCount += 1
             throw replaced
         }
+        DirectoryIdentity.refresh(storeHeld: true)
         cache = store
         cacheStamp = statStore()
         _testWriteCount += 1
@@ -475,9 +701,16 @@ enum KeychainHelper {
     /// could not be read at that moment).
     nonisolated(unsafe) static var _testLenientReadEmpty = false
 
-    private static func storeLocked() -> [String: String] {
+    private static func storeLocked(storedProfile: Bool = false) -> [String: String] {
         // (Development builds only: a release build never takes this.)
         if _testLenientReadEmpty, adaCLIVersion.hasSuffix("-dev") { return [:] }
+        if ProviderAccounts.enabled {
+            do {
+                let view = try ProviderAccounts.view(cache: &accountCache)
+                return storedProfile ? view.storeWithStoredProfile : view.store
+            }
+            catch { accountCache = nil; return ProviderAccounts.failedRead() }
+        }
         // Cache hit only while the file on disk is byte-for-byte the state
         // this cache was built from (nil == nil covers a still-absent file).
         if let cache, cacheStamp == statStore() { return cache }
@@ -510,7 +743,13 @@ enum KeychainHelper {
     /// file that cannot be read or decoded throws, so the caller's write
     /// never replaces real (possibly recoverable) secrets with emptiness.
     private static func readDiskStrict() throws -> (store: [String: String], stamp: DiskStamp?) {
-        guard let stamp = statStore() else { return ([:], nil) }
+        guard let stamp = statStore() else {
+            var info = stat()
+            guard lstat(storeURL.path, &info) != 0, errno == ENOENT else {
+                throw StoreDamagedError(message: "Cannot inspect the settings store. Refusing to overwrite it.")
+            }
+            return ([:], nil)
+        }
         let data: Data
         do {
             data = try Data(contentsOf: storeURL)

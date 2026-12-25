@@ -46,6 +46,7 @@ struct HostContractSelftest: AsyncParsableCommand {
     var extra: [String] = []
 
     static let groups = ["units", "quit", "socket", "discover", "keepawake", "telegram-pair", "daemon", "daemon-more", "supervisor", "landing",
+                         "host-picker-read",
                          "provider-ops", "route-picker", "route-status", "key-rule", "removal-guards", "responder", "developer-tools"]
 
     func run() async throws {
@@ -54,6 +55,7 @@ struct HostContractSelftest: AsyncParsableCommand {
             #if os(macOS)
             if role == "update-parent", adaCLIVersion.hasSuffix("-dev") {
                 guard HostContractSocket.signedParent() else { throw ExitCode(1) }
+                try HostContractSocket.signedRunner()
                 return
             }
             #endif
@@ -101,18 +103,40 @@ struct HostContractSelftest: AsyncParsableCommand {
         }
         defer { watchdog.cancel() }
         switch name {
-        case "units": HostContractUnits.run(log)
+        case "units":
+            HostContractUnits.run(log)
+            HostContractPlacement.run(log)
         case "quit": await HostContractQuit.run(log)
         case "socket": await HostContractSocket.run(log)
         case "discover": await HostContractDiscover.run(log)
+        case "legacy-provider": await HostContractLegacyProvider.run(log)
         case "keepawake": await HostContractKeepAwake.run(log)
         case "telegram-pair": await HostContractPairing.run(log)
         case "daemon": await HostContractDaemon.run(log)
         case "daemon-more": await HostContractDaemon.runSecond(log)
         case "supervisor": HostContractSupervisor.run(log)
         case "landing": await HostContractLanding.run(log)
+        case "host-picker-read": await HostContractPickerRead.run(log)
+        case "picker-request": await HostContractPickerRequest.run(log)
+        case "picker-listing": await HostContractPickerListing.run(log)
+        case "picker-choice": await HostContractPickerChoice.run(log)
+        #if os(macOS) && SWIFT_PACKAGE
+        case "local-extra-picker": await HostContractLocalExtraPicker.run(log)
+        #endif
+        case "picker-owner": await HostContractPickerOwner.run(log)
+        case "picker-attachment": await HostContractPickerAttachment.run(log)
+        case "display-roster": await HostContractDisplayRoster.run(log)
+        case "display-offer": await HostContractDisplayOffer.run(log)
+        case "display-activity": await HostContractDisplayActivity.run(log)
+        #if os(macOS)
+        case "display-activity-socket": HostContractActivitySocket.run(log)
+        #endif
+        case "picker-restart": await HostContractPickerRestart.run(log)
+        case "work-choice": await HostContractWorkChoice.run(log)
         case "provider-ops": await HostContractProviderOps.run(log)
-        case "route-picker": await HostContractRoutePicker.run(log)
+        case "route-picker":
+            await HostContractRoutePicker.run(log)
+            await HostContractPickerV2.run(log)
         case "route-status": await HostContractRoutePicker.runStatus(log)
         case "key-rule": await HostContractKeyRule.run(log)
         case "removal-guards": await HostContractRemovalGuards.run(log)

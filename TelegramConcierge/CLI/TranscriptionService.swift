@@ -79,7 +79,7 @@ actor OpenAITranscriptionService {
 
     private let transport: @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
-    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }) {
+    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await KeyedHTTP.serviceData(for: $0) }) {
         self.transport = transport
     }
 
@@ -228,6 +228,12 @@ actor OpenAITranscriptionService {
                 fileData: fileData
             )
 
+            if ProviderAccounts.enabled {
+                let current = MediaRouting.transcription(stored: try ProviderAccounts.serviceSnapshot())
+                guard Endpoint(current) == route, ProviderAccounts.same(current.key, trimmedApiKey) else {
+                    throw ProviderAccounts.Failure()
+                }
+            }
             let (data, response) = try await transport(request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw TranscriptionServiceError(message: "invalid HTTP response from \(route.label)")

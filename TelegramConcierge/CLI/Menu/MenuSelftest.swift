@@ -1093,6 +1093,30 @@ final class MenuSelftestContext {
         _ = stops
         check("run mode: a systemd unit is the service, anything else a terminal",
               MenuHost.runMode(environment: ["INVOCATION_ID": "abc"]) == (MenuEnvironment().isLinux ? "service" : "terminal") && MenuHost.runMode(environment: [:]) == "terminal")
+
+        // Another assistant that is on and shows its settings itself.
+        let extra = world()
+        extra.snap.userName = "Sofia"
+        extra.snap.chatgpt = .signedIn(active: true, model: "gpt-6-sol", effort: "high", generation: "g0")
+        extra.snap.telegramConfigured = true; extra.snap.telegramChatId = "5551234567"
+        var own = env(extra)
+        let ownStops = MenuGenerationBox(); ownStops.value = 0
+        own.live = MenuLive(mode: "service", stop: { ownStops.value += 1 })
+        own.otherAssistant = true
+        let page = MenuWorkflow(env: own, runner: SetupJobRunner(secrets: [:]))
+        page.now = { extra.clock }
+        await page.start(); await page.settle()
+        check("another assistant's live page says whose it is", page.status()["menu_child"] as? Bool == true && page.status()["running"] as? Bool == true)
+        for what in ["stop", "start"] {
+            r = await act(page, ["action": "finish", "what": what])
+            check("another assistant's live page has no \(what): it points to the first assistant's menu",
+                  !ok(r) && msg(r).contains("first assistant") && page.closing == nil && !page.stopRequested && ownStops.value == 0)
+        }
+        r = await act(page, ["action": "telegram_token", "token": extra.good["telegram"]!])
+        check("another assistant's live page never says to press Stop",
+              !ok(r) && msg(r).contains("Assistants") && !msg(r).contains("press Stop") && extra.probes.filter { $0 == "telegram" }.isEmpty)
+        r = await act(page, ["action": "finish", "what": "quit"])
+        check("another assistant's live page can be closed", ok(r) && page.closing == "quit" && ownStops.value == 0)
     }
 
     func localServerParsing() {

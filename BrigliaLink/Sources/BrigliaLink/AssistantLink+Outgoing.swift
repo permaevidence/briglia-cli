@@ -12,26 +12,79 @@ extension AssistantLink {
         let issued = PendingPairing.issue(now: now, entropy: &entropy)
         var next = pairings
         next.pending = issued.pending
-        guard save(.pairings, next.encoded()) else { throw LinkFailure.storage(.pairings) }
+        guard savePairingTransition(next) else { throw LinkFailure.storage(.pairings) }
         pairings = next
         return issued.secret
+    }
+
+    /// Replaces the open offer, including a lost grant. Only the bound
+    /// device can redeem it. Deliver via the ephemeral enrollment grant
+    /// after checking canPublish under the same coordination as main.
+    public mutating func startDelegatedPairing(
+        _ association: LinkAssociation, relays: [String], name: String, now: LinkTime, entropy: inout some LinkEntropySource
+    ) throws -> PairingOffer {
+        guard phase == .ready, permits(association) else { throw LinkFailure.notReady }
+        guard pairings.devices.count < AssistantLink.maximumDevices else { throw LinkFailure.tooManyDevices }
+        guard pairings.pairings < LinkNumber.maximum else { throw LinkFailure.numbersExhausted }
+        // A phone asks again when our answer to its last request got lost.
+        // A device that was heard from since then keeps its link.
+        if let earlier = pairings.device(of: association.mainPhone),
+           (sessions[earlier.key]?.number ?? 0) > 0 || earlier.acknowledged > 0 || receipts.index(of: earlier.key) != nil {
+            throw LinkFailure.notReady
+        }
+        let issued = PendingPairing.issue(for: association, now: now, entropy: &entropy)
+        let offer = try PairingOffer(assistant: assistant, relays: relays, secret: issued.secret, name: name,
+                                     expiresAt: issued.pending.expiresAt)
+        _ = try offer.payload()
+        var next = pairings
+        next.pending = issued.pending
+        guard next.consistentAssociations, permits(association) else { throw LinkFailure.notReady }
+        guard savePairingTransition(next) else { throw LinkFailure.storage(.pairings) }
+        pairings = next
+        return offer
+    }
+
+    /// Recheck the full binding, current rights and the still-open offer
+    /// immediately before sending it to the authenticated main phone.
+    public func canPublish(_ offer: PairingOffer, for association: LinkAssociation, now: LinkTime) -> Bool {
+        guard phase == .ready, let pending = pairings.pending, pending.association == association,
+              offer.assistant == assistant, offer.expiresAt == pending.expiresAt, pending.isOpen(now: now),
+              pending.verdict(on: offer.secret, now: now) == .match else { return false }
+        return permits(association)
+    }
+
+    // A failed atomic replacement may already be durable. Never overwrite
+    // an uncertain delegated transition with an older in-memory pairing.
+    private mutating func savePairingTransition(_ next: PairingsDocument) -> Bool {
+        guard save(.pairings, next.encoded()) else {
+            if pairings.pending?.association != nil || next.pending?.association != nil
+                || !delegatedAssociations.isEmpty {
+                phase = .paused(.pairings)
+            }
+            return false
+        }
+        return true
     }
 
     public mutating func cancelPairing() {
         guard phase == .ready, pairings.pending != nil else { return }
         var next = pairings
         next.pending = nil
-        if save(.pairings, next.encoded()) { pairings = next }
+        if savePairingTransition(next) { pairings = next }
     }
 
     public func pairingIsOpen(now: LinkTime) -> Bool {
-        phase == .ready && (pairings.pending?.isOpen(now: now) ?? false)
+        guard phase == .ready, let pending = pairings.pending else { return false }
+        return pending.isOpen(now: now) && permits(pending.association)
     }
 
     /// A wrap from a key that is not paired. It is read for one thing
     /// only: a `pair_request` with the open secret.
     mutating func pairingAttempt(_ opened: LinkIntake.Opened, now: LinkTime, live: Bool = true) -> [AssistantEffect] {
         guard let pending = pairings.pending, pending.isOpen(now: now) else { return [.counted(.unknownSender)] }
+        if let association = pending.association {
+            guard association.device == opened.signer, permits(association) else { return [.counted(.pairClosed)] }
+        }
         let envelope = opened.envelope
         guard opened.stored, case .control(let message) = envelope.body, message.type == .pairRequest,
               envelope.number == nil, envelope.messageID == nil, envelope.generation == nil,
@@ -42,20 +95,34 @@ extension AssistantLink {
         var next = pairings
         switch pending.verdict(on: candidate, now: now) {
         case .match:
+            guard next.pairings < LinkNumber.maximum else { return [.counted(.pairClosed)] }
+            // The device this same phone tried before never got our answer.
+            // Stopped between the two saves, the offer is still open.
+            if let phone = pending.association?.mainPhone, let earlier = next.device(of: phone),
+               let key = try? LinkPublicKey(hex: earlier.key) {
+                guard (try? unpairDevice(key, erase: false, remembered: false, now: now)) != nil else { return [] }
+                next = pairings
+            }
             guard next.devices.count < AssistantLink.maximumDevices else { return [.counted(.pairClosed)] }
             next.pending = nil
             next.pairings += 1
             // The device starts from zero: its counter is 0 and nothing
             // written before this moment has a number for it.
             next.devices.append(DeviceRecord(
-                key: opened.signer.hex, name: name, pairedAt: now.seconds, pairing: next.pairings, wipeAcknowledged: next.wipe))
-            guard save(.pairings, next.encoded()) else { return [] }
+                key: opened.signer.hex, name: name, pairedAt: now.seconds, pairing: next.pairings,
+                wipeAcknowledged: next.wipe, association: pending.association))
+            guard next.consistentAssociations, permits(pending.association), savePairingTransition(next) else { return [] }
             pairings = next
             settleFiles()
             sessions[opened.signer.hex] = Session(challenge: nil, reconciled: false, lastHeard: live ? now : nil, number: 0)
-            var effects: [AssistantEffect] = devices.filter { LinkText.same($0.key.hex, opened.signer.hex) }.map { .paired($0) }
-            effects += pairedAgain(opened.signer.hex, now: now)
-            return effects
+            let effects: [AssistantEffect] = devices.filter { LinkText.same($0.key.hex, opened.signer.hex) }.map { .paired($0) }
+            let reply = pairedAgain(opened.signer.hex, now: now)
+            // A live, ordinary pair_ok already asks the phone to open a session.
+            // Start the quiet retry interval without spending a recovery nudge.
+            if live, pending.association == nil, !reply.isEmpty {
+                sessions[opened.signer.hex]?.nudgedAt = now
+            }
+            return effects + reply
         case .wrong:
             next.pending?.attemptsLeft -= 1
             if (next.pending?.attemptsLeft ?? 0) <= 0 { next.pending = nil }
@@ -65,7 +132,7 @@ extension AssistantLink {
             return [.counted(.pairWrong)]
         case .expired, .exhausted:
             next.pending = nil
-            if save(.pairings, next.encoded()) { pairings = next }
+            if savePairingTransition(next) { pairings = next }
             return [.counted(.pairClosed)]
         }
     }
@@ -73,7 +140,7 @@ extension AssistantLink {
     /// `pair_ok` for a paired device. The phone opens its first session
     /// when it gets it.
     func pairedAgain(_ device: String, now: LinkTime) -> [AssistantEffect] {
-        guard let index = pairings.index(of: device),
+        guard let index = authorizedIndex(of: device),
               let message = try? ControlMessage(.pairOK, [
                 .number("pairing", pairings.devices[index].pairing), .number("wipe", pairings.wipe),
               ]) else { return [] }
@@ -110,7 +177,7 @@ extension AssistantLink {
         // (A record is of a retired key, and ends with its time: the ones
         // that ended leave the file here, in a save that happens anyway.)
         next.removed.removeAll { !LinkText.list(next.retired, has: $0.key) || $0.at + AssistantLink.retentionSeconds <= now.seconds }
-        guard save(.pairings, next.encoded()) else { throw LinkFailure.storage(.pairings) }
+        guard savePairingTransition(next) else { throw LinkFailure.storage(.pairings) }
         pairings = next
         sessions[device.hex] = nil
         pieces[device.hex] = nil
@@ -147,7 +214,7 @@ extension AssistantLink {
     mutating func hello(
         _ message: ControlMessage, from device: String, now: LinkTime, live: Bool = true, entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
-        guard let theirs = message.text("n"), let number = message.number("s"), let index = pairings.index(of: device) else {
+        guard let theirs = message.text("n"), let number = message.number("s"), let index = authorizedIndex(of: device) else {
             return [.counted(.refusedShape)]
         }
         // Sessions are numbered by the phone: only a newer one replaces
@@ -184,7 +251,7 @@ extension AssistantLink {
     /// acknowledgement, and everything after it is transmitted again.
     mutating func reconcile(_ message: ControlMessage, from device: String, now: LinkTime) -> [AssistantEffect] {
         guard let echo = message.text("echo"), let have = message.number("have"), let wipe = message.number("wipe"),
-              let index = pairings.index(of: device) else { return [.counted(.staleReconcile)] }
+              let index = authorizedIndex(of: device) else { return [.counted(.staleReconcile)] }
         guard let challenge = sessions[device]?.challenge, LinkText.same(echo, challenge) else {
             // The `sync` that reconciled the current session, again: the
             // phone did not get our confirmation. It is confirmed again
@@ -237,13 +304,14 @@ extension AssistantLink {
     mutating func nudgeIfAdrift(
         _ device: String, heard: Bool = true, now: LinkTime, entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
-        guard pairings.index(of: device) != nil else { return [] }
+        guard authorizedIndex(of: device) != nil else { return [] }
         let session = sessions[device] ?? Session()
         guard !session.reconciled else { return [] }
         let grace = heard ? AssistantLink.handshakeGraceSeconds.heard : AssistantLink.handshakeGraceSeconds.quiet
         if session.challenge != nil, let answered = session.answeredAt, answered.adding(seconds: grace) > now { return [] }
         if heard {
-            if let asked = session.nudgedAt, asked.adding(seconds: AssistantLink.nudgeSpacingSeconds) > now { return [] }
+            // Only an actual nudge spaces out responses to live traffic.
+            if session.nudges > 0, let asked = session.nudgedAt, asked.adding(seconds: AssistantLink.nudgeSpacingSeconds) > now { return [] }
         } else {
             guard session.nudges < AssistantLink.maximumNudges else { return [] }
             if let asked = session.nudgedAt, asked.adding(seconds: LinkRetry.delay(afterAttempt: session.nudges)) > now { return [] }
@@ -274,14 +342,14 @@ extension AssistantLink {
 
     /// The entries a device has not been given, in its number order.
     func owed(to device: String) -> [OutboxEntry] {
-        guard let index = pairings.index(of: device) else { return [] }
+        guard let index = authorizedIndex(of: device) else { return [] }
         let record = pairings.devices[index]
         return outbox.entries.filter { ($0.number(for: record) ?? 0) > record.settledThrough }
             .sorted { ($0.number(for: record) ?? 0) < ($1.number(for: record) ?? 0) }
     }
 
     func transmit(_ entry: OutboxEntry, to device: String) -> AssistantEffect? {
-        guard let index = pairings.index(of: device), let number = entry.number(for: pairings.devices[index]),
+        guard let index = authorizedIndex(of: device), let number = entry.number(for: pairings.devices[index]),
               let recipient = try? LinkPublicKey(hex: device),
               let rumor = try? LinkEnvelope.rumor(
                 kind: entry.kind, content: entry.content, sharedTags: entry.tags, number: number,
@@ -308,11 +376,12 @@ extension AssistantLink {
         guard phase == .ready else { throw LinkFailure.notReady }
         let keys: [String]
         switch audience {
-        case .everyDevice: keys = pairings.devices.map { $0.key }
+        case .everyDevice: keys = pairings.devices.filter { permits($0.association) }.map { $0.key }
         case .only(let device):
-            guard pairings.index(of: device.hex) != nil else { throw LinkFailure.unknownDevice }
+            guard authorizedIndex(of: device.hex) != nil else { throw LinkFailure.unknownDevice }
             keys = [device.hex]
-        case .allBut(let device): keys = pairings.devices.map { $0.key }.filter { !LinkText.same($0, device.hex) }
+        case .allBut(let device):
+            keys = pairings.devices.filter { !LinkText.same($0.key, device.hex) && permits($0.association) }.map { $0.key }
         case .devices(let chosen):
             for device in chosen where pairings.index(of: device.hex) == nil { throw LinkFailure.unknownDevice }
             // In the pairings' order, each once.
@@ -375,6 +444,7 @@ extension AssistantLink {
         var nextOutbox = outbox
         nextOutbox.entries += entries
         // The commit point: the entries with their devices and numbers.
+        guard keys.allSatisfy({ authorizedIndex(of: $0) != nil }) else { throw LinkFailure.unknownDevice }
         guard save(.outbox, nextOutbox.encoded()) else { throw LinkFailure.storage(.outbox) }
         outbox = nextOutbox
         // Then the counters. If this save fails the counters stay ahead in
@@ -398,6 +468,7 @@ extension AssistantLink {
     public mutating func tick(now: LinkTime, entropy: inout some LinkEntropySource) -> [AssistantEffect] {
         guard phase == .ready else { return [] }
         if let pending = pairings.pending, !pending.isOpen(now: now) { cancelPairing() }
+        guard phase == .ready else { return [] }
         // The 30-day rule: first the floor, then the removal.
         var next = pairings
         var floors = false
@@ -477,6 +548,7 @@ extension AssistantLink {
             sessions[device.key]?.reconciled = false
             sessions[device.key]?.challenge = nil
             sessions[device.key, default: Session()].used = nil
+            guard permits(device.association) else { continue }
             sessions[device.key]?.nudgedAt = now
             sessions[device.key]?.nudges = 1
             if let message = try? ControlMessage(.wipe, [.number("gen", pairings.wipe)]),

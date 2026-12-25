@@ -57,7 +57,7 @@ struct Doctor: AsyncParsableCommand {
     static func unleasedLine(_ f: UnleasedInstances.Finding, registry: AssistantRegistry.Presence) -> String {
         switch f.kind {
         case .unleased where registry == .absent: return "  · running (one assistant): \(f.profile)"
-        case .unleased: return "  ✖ running without coordination: \(f.profile) — " + UnleasedInstances.message
+        case .unleased: return "  ✖ running without coordination: \(f.profile) — it was started before the other assistants were added; restart it"
         case .uncheckable(let why): return "  ✖ instance lock of \(f.profile) cannot be checked: \(why) — make it readable and writable by you (chmod 600)"
         }
     }
@@ -134,19 +134,20 @@ struct Doctor: AsyncParsableCommand {
         }
 
         print("\nConfiguration")
-        let provider = LLMProvider.fromStoredValue(KeychainHelper.load(key: KeychainHelper.llmProviderKey))
+        let storedProvider = KeychainHelper.loadSnapshot()
+        let provider = LLMProvider.fromStoredValue(storedProvider[KeychainHelper.llmProviderKey])
         let baseURL: String
         let model: String
         let mainKey: String?
         switch provider {
         case .lmStudio:
-            baseURL = KeychainHelper.load(key: KeychainHelper.lmStudioBaseURLKey) ?? ""
-            model = KeychainHelper.load(key: KeychainHelper.lmStudioModelKey) ?? ""
+            baseURL = storedProvider[KeychainHelper.lmStudioBaseURLKey] ?? ""
+            model = storedProvider[KeychainHelper.lmStudioModelKey] ?? ""
             mainKey = nil
         default:
-            baseURL = KeychainHelper.load(key: KeychainHelper.openAICompatibleBaseURLKey) ?? ""
-            model = KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) ?? ""
-            mainKey = KeychainHelper.load(key: KeychainHelper.openAICompatibleApiKeyKey)
+            baseURL = storedProvider[KeychainHelper.openAICompatibleBaseURLKey] ?? ""
+            model = storedProvider[KeychainHelper.openAICompatibleModelKey] ?? ""
+            mainKey = storedProvider[KeychainHelper.openAICompatibleApiKeyKey]
         }
         // Phone polish §1.6: the startup readiness rule (it decides setup
         // mode), on one snapshot; the hint follows the running Briglia's mode.
@@ -424,19 +425,16 @@ struct Doctor: AsyncParsableCommand {
 
         // Background service (briglia service): optional, but when installed it
         // should be healthy — and on Ubuntu Touch the wakelock is essential.
-        let unitPath = AgentServiceSupport.userUnitDirectory(
-            home: FileManager.default.homeDirectoryForCurrentUser.path)
-            + "/" + AgentServiceSupport.userUnitName
-        if FileManager.default.fileExists(atPath: unitPath) {
-            let active = AgentServiceSupport.run(
-                "systemctl", ["--user", "is-active", AgentServiceSupport.userUnitName]).output
+        let unit = AgentServiceSupport.ownUnitName
+        if AgentServiceSupport.ownUnitInstalled {
+            let active = AgentServiceSupport.run("systemctl", ["--user", "is-active", unit]).output
             check("background service active", ok: active == "active",
-                  hint: "briglia service status — journalctl --user -u briglia.service -n 50")
+                  hint: "\(AssistantProfile.commandPrefix) service status — journalctl --user -u \(unit) -n 50")
             check("linger enabled (service survives logout/boot)",
                   ok: AgentServiceSupport.lingerEnabled(),
                   hint: "loginctl enable-linger \(NSUserName()) (sudo may be needed)")
         } else {
-            note("background service: not installed (optional — briglia service install)")
+            note("background service: not installed (optional — \(AssistantProfile.commandPrefix) service install)")
         }
         if AgentServiceSupport.isUbuntuTouch() {
             if AgentServiceSupport.wakelockUnitInstalled() {
@@ -518,13 +516,13 @@ struct Doctor: AsyncParsableCommand {
         #endif
         switch EmailCalendarProvider.current {
         case .none:
-            note("email/calendar: none (default) — enable AgentMail via `briglia menu` or `briglia setup`, toolchain step")
+            note("email/calendar: none (default) — enable AgentMail via `\(AssistantProfile.commandPrefix) menu` or `\(AssistantProfile.commandPrefix) setup`, toolchain step")
         case .agentmail:
             if AgentMailService.isConfigured() {
                 let inbox = EmailCalendarProvider.agentMailInboxAddress
                 note("email/calendar: AgentMail\(inbox.isEmpty ? "" : " (\(inbox))") + local calendar — key configured")
             } else {
-                note("email/calendar: AgentMail selected but NO API key stored — rerun `briglia setup`, toolchain step")
+                note("email/calendar: AgentMail selected but NO API key stored — rerun `\(AssistantProfile.commandPrefix) setup`, toolchain step")
             }
             // Briglia's private copy (security plan v24 §7.8.1): doctor only
             // reports; `briglia agentmail repair|upgrade` act.
@@ -622,7 +620,7 @@ struct Doctor: AsyncParsableCommand {
             case .agentmail where AgentMailService.isConfigured():
                 let reachable = await AgentMailService.shared.verifyAccess()
                 check("AgentMail key valid", ok: reachable,
-                      hint: "check the key at agentmail.to (rerun `briglia setup`, toolchain step) — until then email context is empty")
+                      hint: "check the key at agentmail.to (rerun `\(AssistantProfile.commandPrefix) setup`, toolchain step) — until then email context is empty")
             default:
                 break
             }
@@ -669,9 +667,9 @@ extension Doctor {
             // Started by the Briglia app: the provider is added there.
             return "\(problem). Briglia is running in setup mode: open the Briglia app to add a provider / Briglia è in modalità configurazione: apri l\u{2019}app Briglia per aggiungere un fornitore"
         case .setup?, .starting?:
-            return "\(problem). Briglia is running in setup mode: run `briglia menu` to add a provider"
+            return "\(problem). Briglia is running in setup mode: run `\(AssistantProfile.commandPrefix) menu` to add a provider"
         case nil:
-            return "\(problem). Run `briglia menu` to add a provider (without one Briglia starts in setup mode)"
+            return "\(problem). Run `\(AssistantProfile.commandPrefix) menu` to add a provider (without one Briglia starts in setup mode)"
         }
     }
 
@@ -682,7 +680,7 @@ extension Doctor {
               let canonical = OpenCodeGo.legacyAliases[model.lowercased()],
               let entry = OpenCodeGo.catalogEntry(for: model) else { return nil }
         // Not a failure: OpenCode still serves the alias. Nudge only.
-        return "model id \"\(model)\" is OpenCode's legacy alias for \(entry.label) (canonical id \"\(canonical)\"); pick the model again with /model or `briglia setup` before the alias is retired"
+        return "model id \"\(model)\" is OpenCode's legacy alias for \(entry.label) (canonical id \"\(canonical)\"); pick the model again with /model or `\(AssistantProfile.commandPrefix) setup` before the alias is retired"
     }
 }
 

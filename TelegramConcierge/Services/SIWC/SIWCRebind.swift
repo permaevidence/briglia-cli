@@ -1,23 +1,41 @@
 import Foundation
 
-/// The automatic same-registration rebind at the start of an operation
-/// (SIWC plan §3.8 "One active registration per store", D21; the rule of
-/// `SubscriptionSharing.resolveGeneration` for the legacy route).
-///
-/// Under the store's SIWC lock: the store's active registration must still
-/// be the selected one with the same verified identity (else the D18
-/// "different account" refusal), the record must be usable and no sign-in
-/// may be pending; then this assistant's SIWC generation is rewritten in a
-/// conditional secrets transaction (a maintenance write: it never supersedes
-/// a staged settings change), still holding the auth lock. Anything else
-/// returns the captured generation unchanged, and the ordinary validation
-/// refuses it before any send.
+/// Operation-start maintenance only. A renewal changes the generation.
+/// A confirmed shared switch changes the complete binding, conditional
+/// on the same assistant still having the selection that was approved.
 enum SIWCRebind {
     /// Bounded lock wait on a request path (never the full 45 s).
     static let lockWait: TimeInterval = 5
 
     /// Selftest seam: runs between reading the store and the secrets commit.
     nonisolated(unsafe) static var beforeCommitForTesting: (() -> Void)?
+
+    static func followSwitch(_ selection: ChatGPTRoute.Selection, clientId: String, identity: String,
+                             store: SIWCStore, stored: [String: String]?) throws -> String {
+        let refused = SIWCError(.signInRequired, SubscriptionSharing.differentAccountMessage(changedBy: nil))
+        guard SettingsCapture.current == nil else { throw refused }
+        return try store.lockedSync(wait: lockWait) {
+            guard let regs = try store.readRegistrations(), regs.active == clientId, let reg = regs.registration(clientId),
+                  SIWCEndpoint.identityFingerprint(clientId: clientId, sub: reg.sub) == identity,
+                  let file = try store.readTokens(), let record = file.record(clientId),
+                  store.usability(record, registration: reg, key: try store.integrityKey(create: false)) == .usable,
+                  !SIWCFence.shared.isFenced(SIWCFence.key(store: store.directory, clientId: clientId)) else { throw refused }
+            beforeCommitForTesting?()
+            _ = try SettingsSupersede.$maintenanceWrite.withValue(true) {
+                try KeychainHelper.conditionalTransaction { s in
+                    guard ChatGPTRoute.resolve(stored: s) == .siwc(selection),
+                          SIWCSharedSwitch.permits(selection, store: store, registrations: regs, file: file),
+                          (s[SubscriptionSharing.scopeKey] ?? "shared") == "shared",
+                          stored.map({ SettingsKeyRoles.routeDigest($0) == SettingsKeyRoles.routeDigest(s) }) ?? true
+                    else { throw refused }
+                    s[ChatGPTRoute.siwcRegistrationKey] = SIWCEndpoint.registrationFingerprint(clientId: clientId)
+                    s[ChatGPTRoute.siwcIdentityKey] = identity
+                    s[ChatGPTRoute.siwcGenerationKey] = record.generation
+                }
+            }
+            return record.generation
+        }
+    }
 
     static func rebind(_ selection: ChatGPTRoute.Selection, clientId: String, store: SIWCStore) throws -> String {
         // Preparing or evaluating a settings change: no write may happen

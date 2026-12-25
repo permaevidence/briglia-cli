@@ -32,8 +32,13 @@ enum RelaySetEvent: Sendable {
 /// after that waits for a new session).
 final class RelayInbox: @unchecked Sendable {
     private let lock = NSLock()
-    private var items: [RelaySetEvent] = []
-    private var waiter: CheckedContinuation<RelaySetEvent?, Never>?
+    struct Received: Sendable {
+        let event: RelaySetEvent
+        let route: PhoneRequestValidity?
+    }
+
+    private var items: [Received] = []
+    private var waiter: CheckedContinuation<Received?, Never>?
     private var finished = false
     private var most = 0
 
@@ -49,7 +54,8 @@ final class RelayInbox: @unchecked Sendable {
 
     /// Returns how many wait now.
     @discardableResult
-    func push(_ event: RelaySetEvent) -> Int {
+    func push(_ event: RelaySetEvent, route: PhoneRequestValidity? = nil) -> Int {
+        let received = Received(event: event, route: route)
         lock.lock()
         if finished {
             lock.unlock()
@@ -58,19 +64,19 @@ final class RelayInbox: @unchecked Sendable {
         if let waiter {
             self.waiter = nil
             lock.unlock()
-            waiter.resume(returning: event)
+            waiter.resume(returning: received)
             return 0
         }
         if case .connectivity(let up) = event {
             // The run of connectivity changes at the end of the queue.
             var wasDown = false
-            while case .connectivity(let earlier)? = items.last {
+            while case .connectivity(let earlier)? = items.last?.event {
                 if earlier == 0 { wasDown = true }
                 items.removeLast()
             }
-            if up > 0, wasDown { items.append(.connectivity(up: 0)) }
+            if up > 0, wasDown { items.append(Received(event: .connectivity(up: 0), route: nil)) }
         }
-        items.append(event)
+        items.append(received)
         most = max(most, items.count)
         let count = items.count
         lock.unlock()
@@ -87,13 +93,13 @@ final class RelayInbox: @unchecked Sendable {
     }
 
     private enum Taken {
-        case event(RelaySetEvent, left: Int)
+        case event(Received, left: Int)
         case finished
         case parked
     }
 
     /// Takes what waits, or parks the consumer's continuation.
-    private func take(parking continuation: CheckedContinuation<RelaySetEvent?, Never>?) -> Taken {
+    private func take(parking continuation: CheckedContinuation<Received?, Never>?) -> Taken {
         lock.lock()
         defer { lock.unlock() }
         if !items.isEmpty {
@@ -107,6 +113,10 @@ final class RelayInbox: @unchecked Sendable {
 
     /// The next event, or nil when the set was stopped.
     func next() async -> RelaySetEvent? {
+        await nextReceived()?.event
+    }
+
+    func nextReceived() async -> Received? {
         switch take(parking: nil) {
         case .event(let event, let left):
             whenTaken(left)
@@ -246,6 +256,9 @@ final class RelaySet: @unchecked Sendable {
 
     private struct Ticket {
         let transmission: Transmission
+        let permission: PhonePermission?
+        /// Told once how the first try went (`transmit`).
+        var handed: Taken?
         /// Wraps made of it so far.
         var wraps = 0
         /// Relay → the id of the wrap it was handed and has not answered.
@@ -264,6 +277,7 @@ final class RelaySet: @unchecked Sendable {
         let ticket: String?
         /// Whom it is for; none for a deletion request.
         let recipient: String?
+        let permission: PhonePermission?
     }
 
     let loop: EventLoop
@@ -288,6 +302,7 @@ final class RelaySet: @unchecked Sendable {
     private var delivered: [Int] = []
     /// How many connections each relay has had (to tell them apart).
     private var connections: [Int] = []
+    private var liveRoutes: [Int: PhoneRequestValidity] = [:]
     private var tickets: [String: Ticket] = [:]
     /// (Stage S11) The rumors a relay accepted, newest last (bounded), and
     /// when each relay last accepted a stored publish.
@@ -394,7 +409,7 @@ final class RelaySet: @unchecked Sendable {
     /// "in the middle of": they are covered.
     private enum Ask {
         case start
-        case transmit(Transmission)
+        case transmit(Transmission, PhonePermission?, Taken?)
         case cancel(LinkPublicKey)
         case delete([String])
         case end
@@ -422,6 +437,7 @@ final class RelaySet: @unchecked Sendable {
             let request = asks.removeFirst()
             guard closed else { return request }
             if case .end = request { return request }
+            if case .transmit(_, _, let handed) = request { handed?(false) }
         }
         return nil
     }
@@ -464,7 +480,7 @@ final class RelaySet: @unchecked Sendable {
                 guard !running else { continue }
                 running = true
                 for line in lines { line.start() }
-            case .transmit(let transmission): submit(transmission)
+            case .transmit(let transmission, let permission, let handed): submit(transmission, permission: permission, handed: handed)
             case .cancel(let recipient): withdraw(recipient: recipient)
             case .delete(let wrapIDs): collectDeletions(wrapIDs)
             case .end: end()
@@ -510,8 +526,13 @@ final class RelaySet: @unchecked Sendable {
 
     private func end() {
         running = false
+        for route in liveRoutes.values { route.revoke() }
+        liveRoutes.removeAll()
         for line in lines { line.stop() }
-        for key in order { tickets[key]?.timer?.cancel() }
+        for key in order {
+            tickets[key]?.timer?.cancel()
+            tickets[key]?.handed?(false)
+        }
         for index in handed.indices {
             for entry in handed[index].values { entry.deadline.cancel() }
             handed[index] = [:]
@@ -525,8 +546,55 @@ final class RelaySet: @unchecked Sendable {
     }
 
     /// Wraps and publishes what a link wants transmitted.
-    func transmit(_ transmission: Transmission) {
-        ask(.transmit(transmission))
+    /// `handed` is called once, on any thread: whether it is on its way.
+    /// The permission is looked at once more just before it leaves, and a
+    /// file that is busy then means no. What was not taken is not kept
+    /// either: the owner can send it again without a second copy. A stored
+    /// one that only waits for a relay to come back is on its way.
+    func transmit(_ transmission: Transmission, permission: PhonePermission? = nil, handed: Taken? = nil) {
+        ask(.transmit(transmission, permission, handed))
+    }
+    typealias Taken = @Sendable (Bool) -> Void
+
+    /// One live pass only. Do not retain an enrollment in asks, tickets,
+    /// or the session's post-authentication retry table. A disconnected
+    /// phone has to request a new offer.
+    func transmitGrant(_ transmission: Transmission, route: PhoneRequestValidity, permission: PhonePermission) async -> Bool {
+        guard transmission.delivery == .ephemeral, route.isValid else { return false }
+        final class Completion: @unchecked Sendable {
+            private let lock = NSLock()
+            private var waiting: CheckedContinuation<Bool, Never>?
+            init(_ waiting: CheckedContinuation<Bool, Never>) { self.waiting = waiting }
+            func finish(_ result: Bool) {
+                let taken = lock.withLock {
+                    defer { waiting = nil }
+                    return waiting
+                }
+                taken?.resume(returning: result)
+            }
+        }
+        return await withCheckedContinuation { continuation in
+            let done = Completion(continuation)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { done.finish(false) }
+            loop.execute { [self] in
+                let recipient = transmission.recipient.hex
+                guard running, let index = liveRoutes.first(where: { $0.value === route })?.key,
+                      caughtUp[index], lines[index].isWritable, stillWanted(recipient), permission.allows(),
+                      let event = wrapped(transmission) else { done.finish(false); return }
+                if let seam = beforeHanding {
+                    beforeHanding = nil
+                    seam()
+                }
+                guard stillWanted(recipient), route.isValid, permission.allows() else { done.finish(false); return }
+                let outputs = sessions[index].publish(event)
+                _ = sessions[index].abandon(event.id)
+                guard outputs.count == 1, case .transmit(let frame) = outputs[0],
+                      let parsed = try? ClientFrame(frame: Array(frame.utf8)),
+                      case .publish(let actual) = parsed, actual.id == event.id,
+                      permission.allows(), route.isValid, stillWanted(recipient) else { done.finish(false); return }
+                done.finish(lines[index].transmit(frame))
+            }
+        }
     }
 
     /// Nothing that was made for this key is published any more (it was
@@ -633,6 +701,10 @@ final class RelaySet: @unchecked Sendable {
         await inbox.next()
     }
 
+    func nextReceived() async -> RelayInbox.Received? {
+        await inbox.nextReceived()
+    }
+
     // MARK: On the loop
 
     private func snapshot() -> Status {
@@ -660,6 +732,7 @@ final class RelaySet: @unchecked Sendable {
         caughtUp[index] = false
         silences[index] = 0
         connections[index] += 1
+        liveRoutes.updateValue(PhoneRequestValidity(), forKey: index)?.revoke()
         forgetHanded(index)
         delivered[index] = 0
         watchSubscription(index, connections[index], seen: 0)
@@ -700,6 +773,7 @@ final class RelaySet: @unchecked Sendable {
     }
 
     private func lineDown(_ index: Int) {
+        liveRoutes.removeValue(forKey: index)?.revoke()
         settle()
         sessions[index].connectionDown()
         forgetHanded(index)
@@ -724,13 +798,37 @@ final class RelaySet: @unchecked Sendable {
         for output in outputs {
             switch output {
             case .transmit(let frame):
+                // Includes retransmission by the session after authentication.
+                // Resolve the original pairing again at the last handoff.
+                if handed[index].values.contains(where: { $0.permission != nil }) {
+                    guard let parsed = try? ClientFrame(frame: Array(frame.utf8)) else {
+                        lines[index].drop(.stalled)
+                        continue
+                    }
+                    if case .publish(let event) = parsed {
+                        guard let pending = handed[index][event.id] else { continue }
+                        var wanted = false
+                        if let permission = pending.permission {
+                            _ = permission.handoff { wanted = self.stillWanted(pending.recipient) }
+                        } else {
+                            wanted = stillWanted(pending.recipient)
+                        }
+                        guard wanted else {
+                            withdraw(event.id, relay: index)
+                            if let key = pending.ticket { released(key, event.id, relay: index, silent: false) }
+                            continue
+                        }
+                    }
+                }
                 // A frame of the session's protocol that cannot be written
                 // would leave the relay and the session apart: the
                 // connection ends instead.
                 if !lines[index].transmit(frame) { lines[index].drop(.stalled) }
             case .event(let event):
                 delivered[index] += 1
-                if inbox.push(.wrap(event, relay: index, live: caughtUp[index])) >= RelaySet.inboxHighWater { pauseReading() }
+                if inbox.push(.wrap(event, relay: index, live: caughtUp[index]), route: liveRoutes[index]) >= RelaySet.inboxHighWater {
+                    pauseReading()
+                }
             case .published(let eventID, let accepted, let reason):
                 settle(eventID, accepted: accepted, reason: reason, relay: index)
             case .caughtUp:
@@ -763,13 +861,17 @@ final class RelaySet: @unchecked Sendable {
         transmission.rumor.id + ":" + transmission.recipient.hex
     }
 
-    private func submit(_ transmission: Transmission) {
-        guard running else { return }
+    private func submit(_ transmission: Transmission, permission: PhonePermission?, handed: Taken? = nil) {
+        guard running else {
+            handed?(false)
+            return
+        }
         guard transmission.delivery == .durable else {
-            guard let wrap = wrapped(transmission) else { return }
             var taken = false
+            defer { handed?(taken) }
+            guard let wrap = wrapped(transmission) else { return }
             for index in lines.indices where lines[index].isWritable {
-                if hand(wrap, to: index, ticket: nil, recipient: transmission.recipient.hex) { taken = true }
+                if hand(wrap, to: index, ticket: nil, recipient: transmission.recipient.hex, permission: permission) { taken = true }
             }
             if !taken { counters.ephemeralUnsent += 1 }
             return
@@ -784,7 +886,7 @@ final class RelaySet: @unchecked Sendable {
             retire(oldest)
             counters.ticketsDropped += 1
         }
-        tickets[key] = Ticket(transmission: transmission)
+        tickets[key] = Ticket(transmission: transmission, permission: permission, handed: handed)
         order.append(key)
         attempt(key)
     }
@@ -804,14 +906,20 @@ final class RelaySet: @unchecked Sendable {
     /// connection is down, or it keeps too many events already), or the
     /// owner has withdrawn its recipient or ended the set meanwhile.
     @discardableResult
-    private func hand(_ event: NostrEvent, to index: Int, ticket: String?, recipient: String?) -> Bool {
+    private func hand(_ event: NostrEvent, to index: Int, ticket: String?, recipient: String?,
+                      permission: PhonePermission? = nil) -> Bool {
         if let seam = beforeHanding {
             beforeHanding = nil
             seam()
         }
         // The last look: withdrawn or ended while the event was made.
         guard stillWanted(recipient) else { return false }
-        let outputs = sessions[index].publish(event)
+        var outputs: [RelaySession.Output] = []
+        if let permission {
+            guard permission.handoff({ outputs = self.sessions[index].publish(event) }) else { return false }
+        } else {
+            outputs = sessions[index].publish(event)
+        }
         guard !outputs.isEmpty else { return false }
         handedSerial += 1
         let serial = handedSerial
@@ -820,10 +928,11 @@ final class RelaySet: @unchecked Sendable {
         handed[index][eventID] = Handed(
             serial: serial,
             deadline: loop.scheduleTask(in: timing.publishTimeout) { [weak self] in self?.expired(eventID, index, serial) },
-            ticket: ticket, recipient: recipient)
+            ticket: ticket, recipient: recipient, permission: permission)
         peakKept[index] = max(peakKept[index], sessions[index].kept)
         perform(outputs, index)
-        return true
+        // `perform` looks at the permission too, and gives up what it stops.
+        return handed[index][eventID]?.serial == serial
     }
 
     /// The relay is no longer expected to answer this event, and its
@@ -871,6 +980,7 @@ final class RelaySet: @unchecked Sendable {
     private func retire(_ key: String, withdrawn: Bool = true) {
         if let ticket = tickets[key] {
             ticket.timer?.cancel()
+            ticket.handed?(false)
             if withdrawn {
                 for (index, wrapID) in ticket.awaiting { withdraw(wrapID, relay: index) }
             }
@@ -925,7 +1035,10 @@ final class RelaySet: @unchecked Sendable {
                 self?.settle()
                 self?.attempt(key)
             }
+            let handed = ticket.handed
+            ticket.handed = nil
             tickets[key] = ticket
+            handed?(true)
             return
         }
         guard let wrap = wrapped(ticket.transmission) else {
@@ -942,8 +1055,20 @@ final class RelaySet: @unchecked Sendable {
         // to answer (`hand`); the publish is made again when none holds
         // its wrap any more.
         let recipient = ticket.transmission.recipient.hex
-        for index in takers where !hand(wrap, to: index, ticket: key, recipient: recipient) {
-            released(key, wrap.id, relay: index, silent: false)
+        var taken = false
+        for index in takers {
+            if hand(wrap, to: index, ticket: key, recipient: recipient, permission: ticket.permission) {
+                taken = true
+            } else {
+                released(key, wrap.id, relay: index, silent: false)
+            }
+        }
+        guard let handed = tickets[key]?.handed else { return }
+        if taken {
+            tickets[key]?.handed = nil
+            handed(true)
+        } else {
+            retire(key)
         }
     }
 

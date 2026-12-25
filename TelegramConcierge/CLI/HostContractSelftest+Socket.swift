@@ -113,6 +113,9 @@ enum HostContractSocket {
         log.check("HS6 keep-awake: wanted, held and the read-back", keep["wanted"] is Bool && keep["held"] is Bool
                   && ["yes", "no", "unknown"].contains(keep["confirmed"] as? String ?? ""))
         let assistants = reply["assistants"] as? [String: Any] ?? [:]
+        log.check("host_status exposes local runner support without an owner capability or synthetic generation",
+                  assistants["runner_api"] as? Int == 1 && assistants["has_extras"] as? Bool == false
+                  && assistants["main_generation"] == nil && assistants["owner"] == nil)
         let display = reply["display"] as? [String: Any] ?? [:]
         let email = reply["email"] as? [String: Any] ?? [:]
         log.check("HS7 assistants, the display block and the email block",
@@ -309,6 +312,9 @@ enum HostContractSocket {
         log.check("QA6 a Briglia without a host accepts a quit and writes neither the intent nor an exit record",
                   plain?["decision"] as? String == "accepted" && manager.admissionPaused
                   && !FileManager.default.fileExists(atPath: HostFiles.intent.path) && !FileManager.default.fileExists(atPath: HostFiles.exit.path))
+        // This quit is carried out to its end first: a reset in between
+        // would leave its count one short, and QS16 without its shutdown.
+        _ = await HostContractLab.waitUntilAsync(5) { HostQuit.shared.deliveriesOpenForTesting == 0 && HostQuit.shared.carryingForTesting == 0 }
         HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-socket", instance: instance))
         reset(manager)
     }

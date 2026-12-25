@@ -79,6 +79,16 @@ struct SecretStoreSelftest: ParsableCommand {
                 // committed (i.e. after the parent released the lock).
                 try KeychainHelper.save(key: "contended", value: "C1")
                 emit("DONE")
+            case "save-while-held":
+                Thread {
+                    do {
+                        try KeychainHelper.save(key: "held", value: "H1")
+                        emit("SAVED")
+                    } catch { emit(error is ProviderAccounts.Busy ? "BUSY" : "FAILED") }
+                }.start()
+                Thread.sleep(forTimeInterval: 0.5)
+                emit("READ \(KeychainHelper.load(key: "alpha") ?? "MISSING")")
+                _ = readLine()
             default:
                 emit("UNKNOWN-MODE")
                 throw ExitCode(2)
@@ -195,6 +205,20 @@ struct SecretStoreSelftest: ParsableCommand {
                 contender.finish()
                 check("writer completes after release", readStore()["contended"] == "C1")
             }
+
+            // A process that hangs never gives the lock back.
+            let hangingFD = open(lockPath, O_CREAT | O_WRONLY, 0o600)
+            if hangingFD >= 0, flock(hangingFD, LOCK_EX) == 0 {
+                let waiting = try startWorker("save-while-held", configRoot: configRoot, dataRoot: dataRoot)
+                let read = (try? waiting.expect("READ A2", timeout: 5)) != nil
+                let ended = (try? waiting.expect("BUSY", timeout: 20)) != nil
+                _ = flock(hangingFD, LOCK_UN)
+                waiting.release()
+                waiting.finish()
+                check("settings can be read while a save waits for another process", read, waiting.stdoutSoFar())
+                check("...and the save gives up after a while, with nothing written", ended && readStore()["held"] == nil, waiting.stdoutSoFar())
+            } else { check("parent takes the lock again", false) }
+            if hangingFD >= 0 { close(hangingFD) }
 
             // 6. Damaged-store protection (Codex, 2026-08-29): an EXISTING
             //    but corrupt or unreadable store must FAIL mutation with its

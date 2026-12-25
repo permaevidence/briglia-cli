@@ -101,8 +101,8 @@ extension MenuSelftestContext {
         do {
             let running = ProviderServers.activeServer()!
             try KeychainHelper.save(key: KeychainHelper.openAICompatibleModelKey, value: "acme-xl")
-            ProviderProfiles.recordModelChange("acme-xl", textOnly: false)
-            ProviderProfiles.recordEffortChange("low")
+            try KeychainHelper.saveBatch(ProviderProfiles.modelChange("acme-xl", textOnly: false))
+            try KeychainHelper.saveBatch(ProviderProfiles.effortChange("low"))
             let now = ProviderServers.activeServer()
             check("/model and /effort write back into the running server", now?.id == running.id && now?.model == "acme-xl" && now?.effort == "low" && now?.textOnly == false)
             try ProviderServers.save(.init(id: running.id, name: "Acme cloud", baseURL: running.baseURL, apiKey: nil, model: "acme-large", textOnly: false))
@@ -326,7 +326,7 @@ extension MenuSelftestContext {
         // A /model sent on Telegram while the page is open: the page's
         // next save on that server is refused, nothing written.
         try? KeychainHelper.save(key: KeychainHelper.openAICompatibleModelKey, value: "acme-xl")
-        ProviderProfiles.recordModelChange("acme-xl", textOnly: nil)
+        try? KeychainHelper.saveBatch(ProviderProfiles.modelChange("acme-xl", textOnly: nil))
         let serversAfterTelegram = servers(), runtimeAfterTelegram = runtime()
         r = await act(["action": "server_save", "id": saved?.id ?? "", "name": "Acme renamed", "base_url": "https://api.example.com/v1", "model": "acme-large"])
         check("page (real store): an edit based on settings changed from Telegram is refused and saves nothing",

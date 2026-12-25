@@ -272,8 +272,8 @@ struct PhoneSignIn {
         }
         // Started for a request that lost its authority meanwhile: ended
         // again, nothing waits for a phone that is gone.
-        guard validity.isValid else {
-            _ = await flow.cancel()
+        guard await validity.settled() else {
+            _ = await flow.cancelAttempt(attempt)
             return .refused("revoked")
         }
         _ = await SIWCSurface.setOptIn(true, origin: "phone")
@@ -296,17 +296,20 @@ struct PhoneSignIn {
               let attempt = expect(request, "attempt")?.stringValue else { return .refused("bad_request") }
         let flow = SIWCFlow.shared
         await hold(request)
-        guard validity.isValid else { return .refused("revoked") }
+        guard await validity.settled() else { return .refused("revoked") }
         guard flow.isWaiting, flow.status.pending == attempt else { return .refused("stale") }
         Self.finishingByRequest = attempt
         // (0.2.80) The result of the attempt this paste acted on (checked
         // above, with no suspension in between), never a later attempt's.
-        let result = await flow.pasteResult(address, authority: Self.checkpoint(validity))
+        let result = await flow.pasteResult(address, authority: Self.checkpoint(validity),
+                                            settled: { [validity] in await validity.settled() })
         if Self.finishingByRequest == attempt { Self.finishingByRequest = nil }
         // An address the flow refused (another attempt's, malformed, …):
         // the sign-in still waits.
         if result.status.state == "waiting" { return .refused("bad_address") }
-        guard validity.isValid else { return .refused("revoked") }
+        // The login may be saved by now: a busy lock must not deny that. The
+        // answer is given only after another look at the authority.
+        guard await validity.settled() || !validity.isRevoked else { return .refused("revoked") }
         let final = result.status
         let code = Self.code(final)
         let ok = ["applied", "pending", "saved"].contains(code)
@@ -699,9 +702,10 @@ struct PhoneSignIn {
         case .partial: return "partial"
         case .refused:
             if result.code == "conflict" { return "stale" }
+            if result.code == "busy" { return "busy" }
             if result.code == "admission" { return validity.isValid ? "busy" : "revoked" }
             return validity.isValid ? "refused" : "revoked"
-        case .error: return "error"
+        case .error: return result.code == "busy" ? "busy" : "error"
         default: return "refused"
         }
     }

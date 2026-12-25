@@ -5,8 +5,9 @@ import Foundation
 /// both enforcement sites, cut-off replies rejected where the response is
 /// decoded (Chat Completions and Responses), the specific failure reasons, the
 /// summary allowance used for prefix selection, and older-binary tolerance of
-/// a persisted summary above its own bound. Pure, hermetic: no network, no
-/// settings, no storage roots. The retry and stop/fallback behaviour of the
+/// a persisted summary above its own bound. No network. Building a request
+/// reads the settings and the affinity file, so it runs in folders of its
+/// own. The retry and stop/fallback behaviour of the
 /// real loop is covered by the active-compaction owner test.
 struct SummaryBoundsSelftest: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -17,6 +18,10 @@ struct SummaryBoundsSelftest: AsyncParsableCommand {
 
     func run() async throws {
         guard adaCLIVersion.hasSuffix("-dev") else { throw ValidationError("Needs a development build") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-summary-bounds-\(UUID().uuidString)")
+        try PrivateStorage.ensureDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try SelftestFolders.use(root)
         ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop judges stored settings; this battery has none)
         var total = 0, failures = 0
         func check(_ name: String, _ value: Bool, _ detail: String = "") {

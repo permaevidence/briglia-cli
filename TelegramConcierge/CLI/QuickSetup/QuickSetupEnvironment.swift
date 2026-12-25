@@ -86,7 +86,7 @@ struct QuickSetupEnvironment {
     }
     var stopService: () -> Bool = {
         #if os(Linux)
-        return AgentServiceSupport.run("systemctl", ["--user", "stop", AgentServiceSupport.userUnitName]).status == 0
+        return AgentServiceSupport.run("systemctl", ["--user", "stop", AgentServiceSupport.ownUnitName]).status == 0
         #else
         return false
         #endif
@@ -288,9 +288,12 @@ struct QuickSetupEnvironment {
         #if os(Linux)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let unitDir = AgentServiceSupport.userUnitDirectory(home: home)
-        let unitPath = unitDir + "/" + AgentServiceSupport.userUnitName
+        let first = AssistantProfile.isDefault
+        let unitPath = unitDir + "/" + (first ? AgentServiceSupport.userUnitName : AgentServiceSupport.templateUnitName)
         try FileManager.default.createDirectory(atPath: unitDir, withIntermediateDirectories: true)
-        let text = AgentServiceSupport.userUnitText(adaPath: AgentServiceSupport.adaExecutablePath(), home: home)
+        let binary = AgentServiceSupport.adaExecutablePath()
+        let text = first ? AgentServiceSupport.userUnitText(adaPath: binary, home: home)
+            : AgentServiceSupport.templateUnitText(adaPath: binary, home: home)
         try PrivateStorage.writeAtomically(Data(text.utf8), to: URL(fileURLWithPath: unitPath), mode: 0o644)
         let reload = AgentServiceSupport.run("systemctl", ["--user", "daemon-reload"])
         guard reload.status == 0 else { throw NSError(domain: "briglia.quicksetup", code: 20, userInfo: [NSLocalizedDescriptionKey: "systemctl --user daemon-reload failed: \(reload.output)"]) }
@@ -300,7 +303,7 @@ struct QuickSetupEnvironment {
     static func defaultEnableService(_ runner: SetupJobRunner) async -> String? {
         #if os(Linux)
         guard let systemctl = PlatformBinary.find("systemctl") else { return "systemctl not found" }
-        let enable = await runner.run(.init(row: "service", command: [systemctl, "--user", "enable", "--now", AgentServiceSupport.userUnitName],
+        let enable = await runner.run(.init(row: "service", command: [systemctl, "--user", "enable", "--now", AgentServiceSupport.ownUnitName],
                                             mode: .detached, timeout: 120, label: "systemctl --user enable --now briglia"))
         guard enable.ok else { return "enable --now failed: \(enable.failureReason ?? "?")" }
         if !AgentServiceSupport.lingerEnabled() {

@@ -165,6 +165,10 @@ extension LiveMenuHarness {
         let r = await SettingsClient.commit(d)
         check("daemon: a route change mid-turn is staged", r.state == .pending, "\(r.state) \(r.message ?? "")")
         check("daemon: /status lists the waiting change", manager.settingsPendingStatusLines().contains { $0.contains("waiting") })
+        func heldUp() -> Bool { manager.settingsPendingStatusLines().contains { $0.contains("waiting") && $0.contains("another assistant was using its settings") } }
+        let free = !heldUp()
+        _ = try? SettingsPendingStore.update { (doc: inout SettingsPendingStore.Document) -> Void in doc.slots["ai"]?.staged?.heldUp = true }
+        check("daemon: /status says when another assistant held the waiting change up", free && heldUp())
         // A key replacement mid-turn applies now.
         if let s = await prepare(label: "Serper key", { try KeychainHelper.save(key: KeychainHelper.serperApiKeyKey, value: "serper-daemon") }) {
             let rs = await SettingsClient.commit(s)

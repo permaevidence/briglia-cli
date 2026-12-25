@@ -55,6 +55,7 @@ enum KeylessSearchSwitch {
 
     /// Whether free search is on, ignoring Serper (what the toggle shows).
     static func keylessEnabled(_ snapshot: [String: String]) -> Bool {
+        if snapshot[ProviderAccounts.bindingKey] != nil { return false }
         if effectiveHardDisabled { return false }
         if environmentForcesOff { return false }
         switch stored(snapshot) {

@@ -180,6 +180,22 @@ BREAKS = [
      STORED_GUARD, STORED_GUARD.replace("(historyLoadFailure == nil && messages.contains(where: { $0.id == userMessage.id }))", "false"), NEW, "uncertain"),
     ("B47 the stored-copy check also applies with the rule off (Telegram would change)", "IT2e", CORE,
      STORED_GUARD, STORED_GUARD.replace("if item.requireSavedCarrier,", "if true,"), NEW, "telegram"),
+    # --- the log
+    ("B48 log: the words of a voice message", "PL2", TG,
+     "print(\"[ConversationManager] Transcribed voice (\\(LogText.size(transcription)))\")",
+     "print(\"[ConversationManager] Transcribed voice: \\(transcription)\")", "__telegram-audio-selftest", "private-log"),
+    ("B49 log: the message that is answered", "PL2", TG,
+     "print(\"[ConversationManager] User replied to a message (\\(LogText.size(replyContent)))\")",
+     "print(\"[ConversationManager] User replied to a message: \\(replyContent)\")", "__telegram-audio-selftest", "private-log"),
+    ("B50 log: the description of a file", "PL2", S + "FileDescriptionService.swift",
+     "        persist()\n        print(\"[FileDescriptionService] Saved a description for a \\(LogText.kind(filename)) (\\(LogText.size(description)))\")",
+     "        persist()\n        print(\"[FileDescriptionService] Saved a description for \\(filename): \\(description)\")", "__telegram-audio-selftest", "private-log"),
+    # --- the name of a stored document
+    ("B51 a document keeps every character of the sender's extension", "DN1", TG,
+     "            .filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) }.prefix(16)", "            .prefix(16)", "__telegram-audio-selftest", "documents"),
+    ("B52 a document that is replied to takes the sender's extension as it is", "DN4", TG,
+     "let fileName = \"ref_\\(UUID().uuidString.prefix(8)).\\(Self.documentExtension(originalName))\"",
+     "let fileName = \"ref_\\(UUID().uuidString.prefix(8)).\\(URL(fileURLWithPath: originalName).pathExtension)\"", "__telegram-audio-selftest", "documents"),
 ]
 
 

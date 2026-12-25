@@ -171,6 +171,14 @@ public struct PendingPairing: Sendable, Equatable {
     public let digest: String
     public let expiresAt: Int64
     public var attemptsLeft: Int
+    public let association: LinkAssociation?
+
+    init(digest: String, expiresAt: Int64, attemptsLeft: Int, association: LinkAssociation? = nil) {
+        self.digest = digest
+        self.expiresAt = expiresAt
+        self.attemptsLeft = attemptsLeft
+        self.association = association
+    }
 
     public enum Verdict: Sendable, Equatable {
         case match
@@ -181,15 +189,21 @@ public struct PendingPairing: Sendable, Equatable {
 
     /// A new secret and its record.
     public static func issue(now: LinkTime, entropy: inout some LinkEntropySource) -> (secret: [UInt8], pending: PendingPairing) {
+        issue(for: nil, now: now, entropy: &entropy)
+    }
+
+    static func issue(for association: LinkAssociation?, now: LinkTime, entropy: inout some LinkEntropySource)
+        -> (secret: [UInt8], pending: PendingPairing) {
         let secret = entropy.nextBytes(PairingOffer.secretBytes)
         let pending = PendingPairing(
             digest: LinkHex.encode(LinkDigest.sha256(secret)), expiresAt: now.seconds + PairingOffer.lifetimeSeconds,
-            attemptsLeft: maximumAttempts)
+            attemptsLeft: maximumAttempts, association: association)
         return (secret, pending)
     }
 
     public func isOpen(now: LinkTime) -> Bool {
         attemptsLeft > 0 && now.seconds < expiresAt
+            && (association == nil || expiresAt <= now.seconds + PairingOffer.lifetimeSeconds)
     }
 
     /// Checks a candidate. The comparison is of two SHA-256 values and

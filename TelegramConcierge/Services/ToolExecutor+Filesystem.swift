@@ -286,9 +286,7 @@ extension ToolExecutor {
         // Default policy (§3.1): no lifecycle args = safe bounded quick
         // command, expressed as wait=120/kill=120 on the managed path —
         // policy, not a second engine. An explicit kill without a wait uses
-        // the default 120s wait with the explicit deadline. Only EXPLICIT
-        // wait_seconds charges the turn's wait ledger: the implicit default
-        // wait is the quick-command idiom, like legacy foreground was.
+        // the default 120s wait with the explicit deadline.
         let isDefaultPolicy = waitSecondsArg == nil && killAfterArg == nil
         let requested = min(waitSecondsArg ?? BashTools.quickDefaultSeconds, BashTools.maxWaitSeconds)
         let effectiveKill = isDefaultPolicy ? BashTools.quickDefaultSeconds : killAfterArg
@@ -309,12 +307,6 @@ extension ToolExecutor {
             killAfterSeconds: effectiveKill,
             workdir: workdir, description: description, serviceKeyEnv: serviceKeyEnv,
             owner: bashOwner)
-        // Only explicit waits participate in the repeat-timeout guard — an
-        // implicit default wait can't expire with the job still running
-        // (its equal execution deadline settles it first).
-        if result.waitExpired, let jobHandle = result.jobHandle, waitSecondsArg != nil {
-            recordBashWaitTimeout(handle: jobHandle)
-        }
         var message = ToolResultMessage(toolCallId: call.id, content: result.content,
                                         bashReceipt: result.receipt)
         message.outcomeBinding = Self.bashOutcomeBinding(result, launchCall: true)
@@ -339,6 +331,39 @@ extension ToolExecutor {
             return OutcomeBinding(kind: .moved, jobId: moved, fingerprint: launchCall ? wake?.fingerprint : nil)
         }
         return nil
+    }
+
+    // MARK: - Repeated checks (BashWaitLedger)
+
+    /// What a running command has printed so far; nil once it has ended.
+    private func quietOutput(_ handle: String) async -> BashWaitLedger.Output? {
+        guard let job = await BackgroundProcessRegistry.shared.snapshot(handleId: handle, owner: bashOwner),
+              job.status == .running else { return nil }
+        return .init(stdout: job.stdoutEvicted + job.stdout.utf8.count,
+                     stderr: job.stderrEvicted + job.stderr.utf8.count)
+    }
+
+    /// Before a check of a command that has shown nothing new since the last
+    /// ones: hold it for the rest of the minute. New output, the command's
+    /// end, a user message or /stop ends the hold. Returns a note for the
+    /// model when the check was held for nothing.
+    private func holdQuietCheck(_ handle: String) async -> String? {
+        guard let before = await quietOutput(handle) else { bashWaitLedger.forget(handle); return nil }
+        let start = ContinuousClock.now
+        let hold = bashWaitLedger.hold(handle, before)
+        var after: BashWaitLedger.Output? = before
+        while after == before, !Task.isCancelled {
+            let left = hold - BashWaitLedger.seconds(start.duration(to: .now))
+            guard left > 0 else { break }
+            if let turn = WakeContext.current?.turnRunId, await TurnWakeCenter.shared.isWoken(runId: turn) { break }
+            try? await Task.sleep(for: .milliseconds(Int64(max(1, min(left, 1) * 1000))))
+            after = await quietOutput(handle)
+        }
+        guard let after else { bashWaitLedger.forget(handle); return nil }
+        bashWaitLedger.checked(handle, after)
+        guard hold > 0, after == before else { return nil }
+        let held = Int(BashWaitLedger.seconds(start.duration(to: .now)).rounded())
+        return "No new output for several checks, so this one was held for \(held)s. Use mode='wait' instead of checking again."
     }
 
     // MARK: - bash_manage (unified output/wait/input/watch/kill/list)
@@ -388,7 +413,8 @@ extension ToolExecutor {
         case "output":
             let since = args.int("since") ?? 0
             let sinceStderr = args.int("since_stderr") ?? 0
-            let result = await BashTools.output(handle: handle, since: since, sinceStderr: sinceStderr, owner: bashOwner)
+            let note = await holdQuietCheck(handle)
+            let result = await BashTools.output(handle: handle, since: since, sinceStderr: sinceStderr, owner: bashOwner, note: note)
             // A settled snapshot carries an acknowledgement receipt (§8) —
             // forward it so the completion notice observed here is withdrawn
             // after the turn durably saves, instead of arriving as a duplicate.
@@ -403,9 +429,9 @@ extension ToolExecutor {
             case .value(let v):
                 requested = v
             case .absent:
-                return msg("{\"error\": \"mode='wait' requires 'wait_seconds' (1-120)\"}")
+                return msg("{\"error\": \"mode='wait' requires 'wait_seconds' (1-\(BashTools.maxWaitSeconds))\"}")
             case .invalid(let raw):
-                return msg("{\"error\": \"mode='wait' requires an integer wait_seconds (1-120) — got '\(escapeJSON(raw))'\"}")
+                return msg("{\"error\": \"mode='wait' requires an integer wait_seconds (1-\(BashTools.maxWaitSeconds)) — got '\(escapeJSON(raw))'\"}")
             }
             guard requested >= 1 else {
                 return msg("{\"error\": \"mode='wait' requires wait_seconds >= 1 — use mode='output' for a non-blocking snapshot\"}")
@@ -418,15 +444,19 @@ extension ToolExecutor {
             let result: BashTools.OpResult
             switch admission {
             case .granted(let seconds):
+                // Very short waits in a row are checks too: same pace.
+                let hold = await quietOutput(handle).map { bashWaitLedger.hold(handle, $0) } ?? 0
                 result = await BashTools.waitManage(
-                    handle: handle, effectiveWaitSeconds: seconds, refusalReason: nil,
+                    handle: handle, effectiveWaitSeconds: max(seconds, hold), refusalReason: nil,
                     since: since, sinceStderr: sinceStderr, owner: bashOwner)
+                if result.waitExpired, seconds < BashWaitLedger.checkSpacing, let output = await quietOutput(handle) {
+                    bashWaitLedger.checked(handle, output)
+                }
             case .refused(let reason):
                 result = await BashTools.waitManage(
                     handle: handle, effectiveWaitSeconds: nil, refusalReason: reason,
                     since: since, sinceStderr: sinceStderr, owner: bashOwner)
             }
-            if result.waitExpired { recordBashWaitTimeout(handle: handle) }
             var message = ToolResultMessage(toolCallId: call.id, content: result.content,
                                             bashReceipt: result.receipt)
             message.outcomeBinding = Self.bashOutcomeBinding(result, launchCall: false)
@@ -437,6 +467,7 @@ extension ToolExecutor {
                 return msg("{\"error\": \"mode='input' requires 'text'\"}")
             }
             let appendNewline = args.bool("append_newline") ?? false
+            bashWaitLedger.forget(handle)
             let result = await BashTools.input(handle: handle, text: text, appendNewline: appendNewline, owner: bashOwner)
             return msg(result.content)
 

@@ -37,15 +37,22 @@ final class InstanceLease {
         init(_ description: String) { self.description = description }
     }
 
-    private static let lock = NSLock()
+    private static let lock = HostContext.LaunchLock()
     /// Whether some lease object in this process currently holds the flock.
     /// A second `acquire()` while one is held fails without touching the
     /// file: relying on the kernel to serialize two descriptors of the same
     /// process is exactly the trap the object exists to avoid.
     private static var heldInProcess = false
+    private static weak var current: InstanceLease?
+    static var verifiedLocalOwner: Bool {
+        lock.read()
+        let owner = current
+        lock.unlock()
+        return owner?.verifiesOwner() == true
+    }
     /// Read-only: does this process hold the instance lease (private-runtime
     /// staging cleanup, security plan §7.8.1 step 3)?
-    static var isHeldInThisProcess: Bool { lock.lock(); defer { lock.unlock() }; return heldInProcess }
+    static var isHeldInThisProcess: Bool { lock.read(); defer { lock.unlock() }; return heldInProcess }
 
     /// Selftest seam: observe the unexpected-drop fallback without scraping
     /// stderr. Called after the release, in the order the plan pins.
@@ -66,6 +73,30 @@ final class InstanceLease {
         self.label = label
     }
 
+    /// Only the conversation owner's actual descriptor can authorize a
+    /// live enrollment. A pid in a replacement file is not that descriptor.
+    func verifiesOwner(nonblocking: Bool = false) -> Bool {
+        // Pin both the owner and its descriptor through the final flock probe.
+        if nonblocking {
+            guard Self.lock.tryRead() else { return false }
+        } else { Self.lock.read() }
+        defer { Self.lock.unlock() }
+        var heldFile = stat(), named = stat()
+        let expected = Self.holderLine(label)
+        var bytes = [UInt8](repeating: 0, count: expected.utf8.count)
+        guard held, Self.current === self, fd >= 0,
+              fstat(fd, &heldFile) == 0, heldFile.st_mode & S_IFMT == S_IFREG,
+              heldFile.st_nlink == 1, heldFile.st_size == expected.utf8.count,
+              lstat(Self.lockURL.path, &named) == 0, HostDir.FileIdentity(heldFile) == HostDir.FileIdentity(named),
+              pread(fd, &bytes, bytes.count, 0) == bytes.count, bytes.elementsEqual(expected.utf8) else { return false }
+        if nonblocking { return (try? PhoneEnrollmentOwners.held(Self.lockURL, alone: true)) != nil }
+        return UnleasedInstances.probe(StoragePaths.dataRoot) == .held
+    }
+
+    private static func holderLine(_ label: String) -> String {
+        "\(getpid()) \(label.replacingOccurrences(of: " ", with: "-").replacingOccurrences(of: "\n", with: ""))\n"
+    }
+
     /// Try to take the exclusive lease. `.failure` carries a human-readable
     /// reason when another instance (or another lease object in this
     /// process) already holds it.
@@ -75,7 +106,7 @@ final class InstanceLease {
     /// (a FIFO), and one with another name (a hard link) or of another kind
     /// is refused before anything is written to it.
     static func acquire(label: String = "instance", plainFileOnly: Bool = false) -> Result<InstanceLease, LeaseError> {
-        lock.lock()
+        lock.write()
         defer { lock.unlock() }
         if heldInProcess {
             return .failure(LeaseError("this process already holds the Briglia instance lease (\(label)) — release it before acquiring again"))
@@ -115,7 +146,7 @@ final class InstanceLease {
         }
         // `<pid> <label>` (KEYLESS_WEB_AND_LIVE_MENU plan B.9): readers parse
         // the first token, so the old pid-only format still parses.
-        let pid = "\(getpid()) \(label.replacingOccurrences(of: " ", with: "-").replacingOccurrences(of: "\n", with: ""))\n"
+        let pid = holderLine(label)
         _ = ftruncate(fd, 0)
         _ = pid.withCString { write(fd, $0, strlen($0)) }
         // Close-on-exec, for two reasons: child processes (background bash,
@@ -125,7 +156,9 @@ final class InstanceLease {
         // would deadlock the new image against its own predecessor.
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         heldInProcess = true
-        return .success(InstanceLease(fd: fd, label: label))
+        let lease = InstanceLease(fd: fd, label: label)
+        current = lease
+        return .success(lease)
     }
 
     /// The pairing session's open of the lock file: never through a link,
@@ -163,22 +196,21 @@ final class InstanceLease {
 
     /// Acquire with a bounded asynchronous wait (100 ms retries): startup
     /// grace and short commits (plan B.6). `.failure` after the wait.
-    static func acquire(label: String, waitSeconds: Double) async -> Result<InstanceLease, LeaseError> {
+    static func acquire(label: String, waitSeconds: Double,
+                        plainFileOnly: Bool = false) async -> Result<InstanceLease, LeaseError> {
         let deadline = ProcessInfo.processInfo.systemUptime + waitSeconds
         while true {
-            let result = acquire(label: label)
+            let result = acquire(label: label, plainFileOnly: plainFileOnly)
             if case .success = result { return result }
-            if heldByThisProcess { return result }
+            if isHeldInThisProcess { return result }
             guard ProcessInfo.processInfo.systemUptime < deadline else { return result }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }
 
-    private static var heldByThisProcess: Bool { lock.lock(); defer { lock.unlock() }; return heldInProcess }
-
     /// Release the lease. Idempotent: a second call logs and does nothing.
     func release() {
-        Self.lock.lock()
+        Self.lock.write()
         defer { Self.lock.unlock() }
         guard held else {
             FileHandle.standardError.write(Data("[InstanceLease] release() called twice (\(label))\n".utf8))
@@ -189,6 +221,7 @@ final class InstanceLease {
         close(fd)
         fd = -1
         Self.heldInProcess = false
+        Self.current = nil
     }
 
     deinit {

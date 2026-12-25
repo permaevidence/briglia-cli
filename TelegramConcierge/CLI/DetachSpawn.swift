@@ -55,6 +55,14 @@ struct DetachSpawn: ParsableCommand {
         posix_spawnattr_setflags(&attr, setsidFlag | Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK))
         var cenv: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") }
         cenv.append(nil)
+        #if os(Linux)
+        // Foundation leaves a socket of its own open in every child, and
+        // sees the child's end only when nobody holds that socket. With it
+        // in the program, whoever ran this would wait as long as that runs.
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/fd")) ?? [] {
+            if let fd = Int32(name), fd > 2 { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        }
+        #endif
         var pid: pid_t = 0
         let rc = posix_spawn(&pid, exe, nil, &attr, cargs, cenv)
         posix_spawnattr_destroy(&attr)

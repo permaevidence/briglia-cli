@@ -69,21 +69,102 @@ enum HostContext {
         var parent: HostPeer.Parent?
     }
 
-    nonisolated(unsafe) private static var state = State()
-    private static let lock = NSLock()
+    /// Keep a stable address across concurrent pthread calls. Passing a stored
+    /// Swift value by inout would require exclusive access even for readers.
+    final class LaunchLock: @unchecked Sendable {
+        private let raw = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1)
+
+        init() {
+            raw.initialize(to: pthread_rwlock_t())
+            requireSuccess(pthread_rwlock_init(raw, nil))
+        }
+
+        deinit {
+            requireSuccess(pthread_rwlock_destroy(raw))
+            raw.deinitialize(count: 1)
+            raw.deallocate()
+        }
+
+        private func requireSuccess(_ result: Int32) {
+            guard result == 0 else { fatalError("Host launch lock failed (\(result))") }
+        }
+
+        func read() { requireSuccess(pthread_rwlock_rdlock(raw)) }
+        func write() { requireSuccess(pthread_rwlock_wrlock(raw)) }
+        func tryRead() -> Bool { pthread_rwlock_tryrdlock(raw) == 0 }
+        func tryWrite() -> Bool { pthread_rwlock_trywrlock(raw) == 0 }
+        func unlock() { requireSuccess(pthread_rwlock_unlock(raw)) }
+    }
+
+    final class LaunchStore: @unchecked Sendable {
+        private let lock: LaunchLock
+        private var state = State()
+
+        init(lock: LaunchLock) { self.lock = lock }
+
+        private var hostedLocked: Bool {
+            state.adopted && state.headless && state.hostValue != nil && !state.inherited && !state.supervised
+        }
+
+        var isAdopted: Bool {
+            lock.read(); defer { lock.unlock() }
+            return state.adopted
+        }
+
+        var isHosted: Bool {
+            lock.read(); defer { lock.unlock() }
+            return hostedLocked
+        }
+
+        fileprivate func adopt(headless: Bool) {
+            guard !isAdopted else { return }
+            lock.write(); defer { lock.unlock() }
+            guard !state.adopted else { return }
+            state = HostContext.read(environment: ProcessInfo.processInfo.environment, pid: getpid(), headless: headless)
+            state.parent = HostPeer.parent()
+            // The instance values are for this image only.
+            unsetenv(HostContext.instanceKey)
+            unsetenv(HostContext.imageKey)
+            if hostedLocked { setenv(HostContext.inheritedKey, "1", 1) }
+        }
+
+        func current() -> State {
+            lock.read()
+            if state.adopted || !state.instanceID.isEmpty {
+                defer { lock.unlock() }
+                return state
+            }
+            lock.unlock()
+
+            // A bare front-end gets its own instance. Another reader may
+            // have initialized it, or adoption may have won the race.
+            lock.write(); defer { lock.unlock() }
+            if !state.adopted && state.instanceID.isEmpty {
+                state.instanceID = HostContext.newInstanceID()
+            }
+            return state
+        }
+
+        var directoryLaunch: (state: State, hosted: Bool)? {
+            guard lock.tryRead() else { return nil }
+            defer { lock.unlock() }
+            guard state.adopted else { return nil }
+            return (state, hostedLocked)
+        }
+
+        func setForTesting(_ new: State?) {
+            lock.write(); defer { lock.unlock() }
+            state = new ?? State()
+        }
+    }
+
+    private static let launch = LaunchStore(lock: LaunchLock())
 
     /// Reads the environment once, at the entry of chat or daemon, before
     /// anything is started. Later calls change nothing (the menu's Start
     /// turns the same process into the chat).
     static func adopt(headless: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        guard !state.adopted else { return }
-        state = read(environment: ProcessInfo.processInfo.environment, pid: getpid(), headless: headless)
-        state.parent = HostPeer.parent()
-        // The instance values are for this image only.
-        unsetenv(instanceKey)
-        unsetenv(imageKey)
-        if hostedLocked { setenv(inheritedKey, "1", 1) }
+        launch.adopt(headless: headless)
     }
 
     /// Pure: what `adopt` makes of an environment (selftests).
@@ -123,26 +204,14 @@ enum HostContext {
         return (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &generator)) }.joined()
     }
 
-    private static var hostedLocked: Bool {
-        state.adopted && state.headless && state.hostValue != nil && !state.inherited && !state.supervised
-    }
-
-    private static func current() -> State {
-        lock.lock(); defer { lock.unlock() }
-        if !state.adopted {
-            // A front-end that never came through chat or daemon (selftests
-            // over a bare manager): an instance of its own, never hosted.
-            state.instanceID = state.instanceID.isEmpty ? newInstanceID() : state.instanceID
-        }
-        return state
-    }
+    private static func current() -> State { launch.current() }
 
     /// The entry of chat or daemon has read the start environment.
-    static var isAdopted: Bool { lock.lock(); defer { lock.unlock() }; return state.adopted }
+    static var isAdopted: Bool { launch.isAdopted }
 
     /// A `briglia daemon` launched by a host (and not by one of a hosted
     /// daemon's own children).
-    static var isHosted: Bool { lock.lock(); defer { lock.unlock() }; return hostedLocked }
+    static var isHosted: Bool { launch.isHosted }
 
     /// `BRIGLIA_HOST` is in this process's start environment at all: such a
     /// start never records its `PATH` (`LastPath`).
@@ -150,6 +219,13 @@ enum HostContext {
 
     static var parent: HostPeer.Parent? { current().parent }
     static var unified: Bool { isHosted && current().features.contains("unified_updates") }
+    static var managesExtras: Bool { isHosted && current().features.contains("runner_v1") }
+
+    /// One nonblocking snapshot for directory publication. Neither a writer
+    /// nor a missing adoption can be interpreted as a terminal launch.
+    static var directoryLaunch: (state: State, hosted: Bool)? {
+        launch.directoryLaunch
+    }
     static var hostMaximum: Int {
         #if os(macOS)
         return isHosted ? current().maximum : Int.max
@@ -173,6 +249,7 @@ enum HostContext {
     /// and the next image, and (for the host's launch) the host's launch again.
     static func prepareForReexec() {
         let s = current()
+        if s.supervised { ExtrasWorker.prepareForReexec() }
         setenv(instanceKey, s.instanceID, 1)
         setenv(imageKey, "\(getpid()):\(s.image + 1)", 1)
         // Only the host's own launch takes the marker off again (it set it
@@ -190,8 +267,7 @@ enum HostContext {
 
     /// Selftests only.
     static func setForTesting(_ new: State?) {
-        lock.lock(); defer { lock.unlock() }
-        state = new ?? State()
+        launch.setForTesting(new)
     }
 }
 
@@ -290,7 +366,7 @@ final class HostDir {
 
     /// Which file an entry is (its device and inode), to tell a file that
     /// was read from one that took its name since.
-    struct FileIdentity: Equatable {
+    struct FileIdentity: Codable, Equatable {
         let device: UInt64
         let inode: UInt64
         init(device: UInt64, inode: UInt64) {
@@ -305,6 +381,32 @@ final class HostDir {
             #endif
             inode = UInt64(info.st_ino)
         }
+    }
+
+    /// Opens a folder of the person, or one that Briglia has among them. It
+    /// may be reached through links (see `PhonePrivateFile.directory`), as
+    /// long as they lead to the same one. For the first assistant's data
+    /// that is the one which this process has used from its start.
+    static func root(_ url: URL, while valid: @escaping () -> Bool = { true }) -> HostDir? {
+        let path = url.path
+        let data = path == MachinePaths.defaultDataRoot().path
+        var info = stat()
+        guard followed(path, &info) else { return nil }
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        return HostDir(descriptor: fd) {
+            var named = stat(), held = stat()
+            return stat(path, &named) == 0 && fstat(fd, &held) == 0 && FileIdentity(named) == FileIdentity(held)
+                && (!data || UpgradeIntentStore.live.sameDataRoot) && valid()
+        }
+    }
+
+    /// `stat`, with one difference: a link that leads nowhere, for example
+    /// while its disk is not connected, is no absent folder (ENOENT).
+    static func followed(_ path: String, _ info: inout stat) -> Bool {
+        if stat(path, &info) == 0 { return true }
+        if errno == ENOENT, lstat(path, &info) == 0 { errno = ENOTDIR }
+        return false
     }
 
     /// Opens `<data root>/host`. `create`: made (0700) when absent; the data
@@ -396,6 +498,12 @@ final class HostDir {
     /// removed). `Refused.replacedButNotDurable`: the new file is in place,
     /// the folder's flush failed.
     func replace(_ name: String, with data: Data) throws {
+        try replace(name, with: data, validate: {})
+    }
+
+    /// Validate a caller's live admission after flushing the staged file,
+    /// immediately before the final name check and rename.
+    func replace(_ name: String, with data: Data, validate: () throws -> Void) throws {
         try requireAbsentOrPlain(name)
         let temporary = ".\(name).tmp-\(UUID().uuidString)"
         let fd = openat(descriptor, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -424,7 +532,10 @@ final class HostDir {
         // link or another kind of entry while the new file was written is
         // left alone.
         if adaCLIVersion.hasSuffix("-dev") { Self.beforeFinalLookForTesting?(name) }
-        do { try requireAbsentOrPlain(name) } catch {
+        do {
+            try validate()
+            try requireAbsentOrPlain(name)
+        } catch {
             unlinkat(descriptor, temporary, 0)
             throw error
         }
@@ -501,7 +612,8 @@ final class HostDir {
 
     /// Status reads only open an existing lock. A busy writer is distinct
     /// from a missing, linked or otherwise unusable file.
-    func lockOutcome(_ name: String, waitSeconds: Double, create: Bool, shared: Bool = false) -> ProfileFileLock.Outcome {
+    func lockOutcome(_ name: String, waitSeconds: Double, create: Bool, shared: Bool = false,
+                     verifyContention: Bool = false) -> ProfileFileLock.Outcome {
         var fd: Int32 = create ? createLock(name) : -1
         if !create || (fd < 0 && errno == EEXIST) {
             fd = openat(descriptor, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -517,8 +629,21 @@ final class HostDir {
             if flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0 {
                 return .acquired(ProfileFileLock.adopting(fd, path: HostFiles.directory.appendingPathComponent(name).path))
             }
-            guard errno == EWOULDBLOCK || errno == EINTR else { close(fd); return .failed("cannot take lock") }
-            guard ProcessInfo.processInfo.systemUptime < deadline else { close(fd); return .busy }
+            let code = errno
+            guard code == EWOULDBLOCK || code == EINTR else { close(fd); return .failed("cannot take lock") }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                defer { close(fd) }
+                // A public contention signal needs a conflict on the still
+                // named file. An interrupted attempt proves nothing.
+                if verifyContention {
+                    var named = stat()
+                    guard code == EWOULDBLOCK, stillNamed(),
+                          fstatat(descriptor, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                          named.st_nlink == 1, FileIdentity(named) == FileIdentity(info)
+                    else { return .failed("cannot confirm lock contention") }
+                }
+                return .busy
+            }
             usleep(50_000)
         }
     }

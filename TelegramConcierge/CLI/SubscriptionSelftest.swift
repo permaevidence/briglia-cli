@@ -33,7 +33,6 @@ struct SubscriptionSelftest: AsyncParsableCommand {
     func run() async throws {
         AdaCLI.prepareIO()
         guard adaCLIVersion.hasSuffix("-dev") else { throw ValidationError("Development build required") }
-        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop judges stored settings; this battery has none)
         if let worker {
             let store = SubscriptionAuthStore(directory: URL(fileURLWithPath: worker))
             let generation = try store.read()!.generation
@@ -45,9 +44,9 @@ struct SubscriptionSelftest: AsyncParsableCommand {
             return
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-subscription-test-\(UUID())")
-        for (key, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
-            setenv(key, root.appendingPathComponent(directory).path, 1)
-        }
+        // This battery signs in and out in the default store.
+        try SelftestFolders.use(root)
+        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop judges stored settings; this battery has none)
         try PrivateStorage.ensureDirectory(root)
         defer { try? FileManager.default.removeItem(at: root) }
         let c = Checks()

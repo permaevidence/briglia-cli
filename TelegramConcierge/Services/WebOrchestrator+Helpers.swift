@@ -104,13 +104,39 @@ func webPipelineFailureText(_ prefix: String, error: Error) -> String {
 
 // MARK: - HTTP Helpers
 
+/// Validate the prepared request on every send, including retries. A stale
+/// operation cannot switch backend or payer underneath its existing body.
+enum WebAuthorization: Sendable {
+    case model(WebSearchBackend), serper, jina
+
+    func validate(_ request: URLRequest) throws {
+        guard ProviderAccounts.enabled else { return }
+        let store = try ProviderAccounts.serviceSnapshot()
+        let bearer = request.value(forHTTPHeaderField: "Authorization")
+        switch self {
+        case .model(let backend):
+            let selected = WebSearchBackend.processOverride ?? WebSearchBackend.selection(stored: store).backend
+            let key = WebSearchBackend.storedKey(for: backend, snapshot: store)
+            guard backend == selected, backend != .chatgpt, !key.isEmpty,
+                  ProviderAccounts.same(bearer, "Bearer \(key)") else { throw ProviderAccounts.Failure() }
+        case .serper:
+            guard KeylessSearchSwitch.resolve(snapshot: store) == .serper,
+                  ProviderAccounts.same(request.value(forHTTPHeaderField: "X-API-KEY"), store[KeychainHelper.serperApiKeyKey])
+            else { throw ProviderAccounts.Failure() }
+        case .jina:
+            let key = store[KeychainHelper.jinaApiKeyKey] ?? ""
+            guard ProviderAccounts.same(bearer, key.isEmpty ? nil : "Bearer \(key)") else { throw ProviderAccounts.Failure() }
+        }
+    }
+}
+
 /// Send a request, retrying transient failures (429/5xx/timeouts/connection
 /// drops) with exponential backoff before giving up. Cancellation is never
 /// retried and always surfaces as CancellationError so /stop keeps working
 /// mid-request.
 func httpDataWithRetry(request: URLRequest, label: String, maxAttempts: Int = 4, retryTimeouts: Bool = true, usageRecord: ResponsesUsageStore.Record? = nil,
                        fetch: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil,
-                       deadline: ExtractorDeadline? = nil) async throws -> Data {
+                       deadline: ExtractorDeadline? = nil, authorization: WebAuthorization? = nil) async throws -> Data {
     var attempt = 1
     var lastError: Error?
 
@@ -136,7 +162,11 @@ func httpDataWithRetry(request: URLRequest, label: String, maxAttempts: Int = 4,
                 }
             }
             let (data, response): (Data, URLResponse)
-            if let fetch { (data, response) = try await fetch(request) } else { (data, response) = try await URLSession.shared.data(for: request) }
+            try authorization?.validate(request)
+            if let fetch { (data, response) = try await fetch(request) }
+            else if authorization != nil { (data, response) = try await KeyedHTTP.serviceData(for: request) }
+            else if usageRecord != nil { (data, response) = try await KeyedHTTP.modelData(for: request) }
+            else { (data, response) = try await URLSession.shared.data(for: request) }
             status = (response as? HTTPURLResponse)?.statusCode
             if usageRecord != nil { counts = ResponsesUsageCounts.parse(data) }
             try HTTPError.throwIfBad(response, data: data)
@@ -174,10 +204,10 @@ func httpDataWithRetry(request: URLRequest, label: String, maxAttempts: Int = 4,
             // A total deadline covers the backoff too: when the retry could
             // only start at or past it, stop now (no request is in flight).
             if let deadline, delay >= deadline.remaining {
-                webLog("[WebPipeline] \(label) failed (attempt \(attempt)/\(maxAttempts)): \(error.localizedDescription). Not retrying: the \(String(format: "%.2f", delay))s backoff reaches the total deadline")
+                webLog("[WebPipeline] \(label) failed (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(error)). Not retrying: the \(String(format: "%.2f", delay))s backoff reaches the total deadline")
                 throw deadline.exceeded(requestInFlight: false)
             }
-            webLog("[WebPipeline] \(label) failed (attempt \(attempt)/\(maxAttempts)): \(error.localizedDescription). Retrying in \(String(format: "%.2f", delay))s")
+            webLog("[WebPipeline] \(label) failed (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(error)). Retrying in \(String(format: "%.2f", delay))s")
             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             attempt += 1
         }
@@ -188,7 +218,7 @@ func httpDataWithRetry(request: URLRequest, label: String, maxAttempts: Int = 4,
 
 func httpJSONPostWithRetry<T: Encodable>(url: URL, body: T, headers: [String: String], timeout: TimeInterval, label: String, retryTimeouts: Bool = true, usageRecord: ResponsesUsageStore.Record? = nil,
                                          fetch: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil,
-                                         deadline: ExtractorDeadline? = nil) async throws -> Data {
+                                         deadline: ExtractorDeadline? = nil, authorization: WebAuthorization? = nil) async throws -> Data {
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -197,7 +227,8 @@ func httpJSONPostWithRetry<T: Encodable>(url: URL, body: T, headers: [String: St
         request.setValue(value, forHTTPHeaderField: key)
     }
     request.httpBody = try JSONEncoder().encode(body)
-    return try await httpDataWithRetry(request: request, label: label, retryTimeouts: retryTimeouts, usageRecord: usageRecord, fetch: fetch, deadline: deadline)
+    return try await httpDataWithRetry(request: request, label: label, retryTimeouts: retryTimeouts,
+                                       usageRecord: usageRecord, fetch: fetch, deadline: deadline, authorization: authorization)
 }
 
 // MARK: - Total wall-clock deadline (extractor stages, every backend)
@@ -440,9 +471,9 @@ extension ExtractorDeadline {
 /// this attempt only, as soon as they arrive so the cut can name the
 /// generation (and host, if sent).
 /// Outer task cancellation cancels the request and throws CancellationError.
-/// Redirects follow the session default, like URLSession.shared.
+/// Shared provider accounts stay on their selected endpoint.
 final class DeadlineHTTPTransport: NSObject, URLSessionDataDelegate, RoutedDataTaskDelegate, @unchecked Sendable {
-    let refusesRedirects = false
+    let refusesRedirects = ProviderAccounts.enabled
     private let owner: ExtractorDeadline
     private let attempt: Int
     private let lock = NSLock()
@@ -503,6 +534,11 @@ final class DeadlineHTTPTransport: NSObject, URLSessionDataDelegate, RoutedDataT
         lock.unlock()
         task?.cancel(); session?.invalidateAndCancel()
         callback?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(refusesRedirects ? nil : request)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

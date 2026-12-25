@@ -212,12 +212,19 @@ extension SIWCStore {
                 throw changedOutcome()
             }
             let newIdentity = updated.claims.map { Self.identity(key: key, sub: $0.sub, accountId: $0.accountId) } ?? oldIdentity
-            var rotation = SIWCPendingRotation(generation: generation, replaces: fingerprint, tokens: updated.tokens,
+            // A refresh may omit the ID token. Retain the verified one for
+            // local opening only, never as evidence about the new response.
+            // Seal the same set into the checkpoint and the final record.
+            var rotated = updated.tokens
+            if rotated.idToken == nil, rotated.issuer == old.issuer, newIdentity == oldIdentity {
+                rotated.idToken = old.idToken
+            }
+            var rotation = SIWCPendingRotation(generation: generation, replaces: fingerprint, tokens: rotated,
                                                identity: newIdentity, mac: String(repeating: "0", count: 64))
             rotation.mac = try Self.rotationMAC(key: key, clientId: clientId, rotation)
             record.pendingRotation = rotation
             trySave()
-            guard acceptable(updated.tokens, newIdentity) else {
+            guard acceptable(rotated, newIdentity) else {
                 record.pendingRotation = nil
                 record.refreshOp = nil
                 record.requiresLogin = true
@@ -225,11 +232,11 @@ extension SIWCStore {
                 trySave()
                 throw SIWCError(.signInRequired, Self.accountChangedMessage)
             }
-            record.tokens = updated.tokens
+            record.tokens = rotated
             record.identity = newIdentity
             record.pendingRotation = nil; record.refreshOp = nil; record.refreshRecovery = nil
             do { try save() } catch { throw SIWCError(.transient, Self.refreshNotSavedMessage) }
-            return updated.tokens
+            return rotated
         }
     }
 }

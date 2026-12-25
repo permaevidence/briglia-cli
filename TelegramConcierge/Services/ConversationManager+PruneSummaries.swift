@@ -654,7 +654,7 @@ extension ConversationManager {
                             }
                         } catch {
                             if !rejectThrownReply(error, "retry \(attempt) after tool refusal") {
-                                print("[ConversationManager] Prune summary retry \(attempt) failed after refusing tool calls: \(error)")
+                                print("[ConversationManager] Prune summary retry \(attempt) failed after refusing tool calls: \(LogText.reason(error))")
                             }
                         }
                     }
@@ -673,7 +673,7 @@ extension ConversationManager {
             }
             return rejectedFallback()
         } catch {
-            print("[ConversationManager] Failed to generate prune summary: \(error)")
+            print("[ConversationManager] Failed to generate prune summary: \(LogText.reason(error))")
             DebugTelemetry.log(
                 .info,
                 summary: "prune summary fallback: request failed",
@@ -989,7 +989,7 @@ extension ConversationManager {
                 try fm.removeItem(at: url)
                 removedCount += 1
             } catch {
-                print("[ConversationManager] Failed to remove orphaned tool attachment snapshot \(url.path): \(error)")
+                print("[ConversationManager] Failed to remove an orphaned tool attachment snapshot: \(LogText.code(error))")
             }
         }
 

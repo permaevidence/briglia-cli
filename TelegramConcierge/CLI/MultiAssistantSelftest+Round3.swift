@@ -56,10 +56,10 @@ extension ProfileHarness {
               found == [AssistantProfile.defaultName], "\(found)")
         let add = run(["profiles", "add", "work", "--name", "Work", "--home", root.appendingPathComponent("f1-home").path], extraEnv: e)
         check("F1: first `profiles add` refuses (duplicate start) and creates no registry",
-              add.status != 0 && add.out.contains("without coordination") && !FileManager.default.fileExists(atPath: reg.registry.path), add.out)
+              add.status != 0 && add.out.contains("can't be done from here") && !FileManager.default.fileExists(atPath: reg.registry.path), add.out)
         _ = try? AssistantRegistry.withLock(reg) { doc in doc = AssistantRegistry.Document(version: 1, records: [AssistantRegistry.newRecord(name: "default", displayName: "Bree")]) }
         let up = run(["upgrade", "--yes"], extraEnv: e.merging(["BRIGLIA_TEST_UPGRADE_STAGED": root.appendingPathComponent("nonexistent").path]) { $1 })
-        check("F1: the upgrader refuses too (duplicate start)", up.status != 0 && up.out.contains("without coordination"), up.out)
+        check("F1: the upgrader refuses too (duplicate start)", up.status != 0 && up.out.contains("can't be done from here"), up.out)
         check("F1: A was never touched", a.running)
         b.kill(SIGTERM); a.kill(SIGTERM)
         // Control: once the owner itself holds the lease, it is coordinated.
@@ -93,7 +93,7 @@ extension ProfileHarness {
             let add = run(["profiles", "add", "work", "--name", "Work", "--home", root.appendingPathComponent("g1-home").path], extraEnv: e)
             // Readable: the probe sees the holder (unleased). Unreadable: the
             // refusal names the lock and the error (round-4 note).
-            let expected = mode == 0 ? "could not be checked" : "without coordination"
+            let expected = mode == 0 ? "could not be checked" : "can't be done from here"
             check("G1: an unleased owner behind a \(label) instance.lock still refuses first add (no registry)",
                   add.status != 0 && add.out.contains(expected) && !FileManager.default.fileExists(atPath: reg.registry.path), add.out)
             if mode == 0 {
@@ -186,7 +186,7 @@ extension ProfileHarness {
         let status = add.waitExit(30)
         let workData = data + "/briglia-profiles/work"
         check("F4: the add rolls back its own provisional record and roots, refusing the unleased daemon",
-              status == 1 && add.output.contains("without coordination") && !FileManager.default.fileExists(atPath: workData)
+              status == 1 && add.output.contains("can't be done from here") && !FileManager.default.fileExists(atPath: workData)
               && ((try? AssistantRegistry.read(reg)) ?? nil)?.record("work") == nil, "\(String(describing: status)) \(add.output)")
         check("F4: the daemon was never touched", d.running)
         d.kill(SIGTERM)
@@ -211,7 +211,7 @@ extension ProfileHarness {
             }
             let rm = run(["profiles", "remove", "work", "--yes", "--no-export"], extraEnv: e)
             check("F4: remove refuses a provisional record whose add is still running",
-                  rm.status != 0 && rm.out.contains("still being added")
+                  rm.status != 0 && (rm.out.contains("still being added") || rm.out.contains("si sta ancora aggiungendo"))
                   && ((try? AssistantRegistry.read(reg)) ?? nil)?.record("work")?.state == "adding", rm.out)
             liveOp.release()
         }

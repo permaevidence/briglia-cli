@@ -35,6 +35,7 @@ enum ProviderReadiness {
     /// settings snapshot (the Sign in with ChatGPT route needs no runtime
     /// key, SIWC plan §3.8, D25). nil = ready.
     static func problem(stored: [String: String]) -> String? {
+        if stored[ProviderAccounts.bindingKey] != nil { return ProviderAccounts.unavailable }
         func value(_ key: String) -> String { (stored[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         switch LLMProvider.fromStoredValue(stored[KeychainHelper.llmProviderKey]) {
         case .openRouter:
@@ -120,8 +121,10 @@ enum ProviderReadiness {
         // The SIWC login of THIS selection, usable now: the same capture the
         // request path makes at operation start, without its rebind (reads only).
         let siwc: Bool
+        let store = SIWCStore(directory: directory)
         if case .siwc(let selection) = ChatGPTRoute.resolve(stored: stored),
-           (try? ChatGPTRoute.capture(selection, store: SIWCStore(directory: directory), rebind: false)) != nil {
+           (try? ChatGPTRoute.capture(selection, store: store, rebind: false)) != nil ||
+            SIWCSelection.approvedLogin(selection, store: store) {
             siwc = true
         } else {
             siwc = false
@@ -225,9 +228,9 @@ enum SetupModeText {
                 + (phoneOn ? " Puoi aggiungerlo anche nell'app Briglia sul telefono: Impostazioni → Fornitore." : "")
             return en + "\n\n" + it
         }
-        let en = "I can't answer yet: no AI provider is set up. On the computer, run `briglia menu` and add one (OpenRouter is the quickest)."
+        let en = "I can't answer yet: no AI provider is set up. On the computer, run `\(AssistantProfile.commandPrefix) menu` and add one (OpenRouter is the quickest)."
             + (phoneOn ? " You can also add one in the Briglia app: Settings → Provider." : "")
-        let it = "Non posso ancora rispondere: nessun fornitore AI è configurato. Sul computer esegui `briglia menu` e aggiungine uno (OpenRouter è il più rapido)."
+        let it = "Non posso ancora rispondere: nessun fornitore AI è configurato. Sul computer esegui `\(AssistantProfile.commandPrefix) menu` e aggiungine uno (OpenRouter è il più rapido)."
             + (phoneOn ? " Puoi aggiungerlo anche nell'app Briglia: Impostazioni → Fornitore." : "")
         return en + "\n\n" + it
     }
@@ -236,7 +239,7 @@ enum SetupModeText {
     static func startupLine(hosted: Bool) -> String {
         hosted
             ? "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (Briglia’s settings, from the Briglia app)."
-            : "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (`briglia menu`)."
+            : "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (`\(AssistantProfile.commandPrefix) menu`)."
     }
 
     static let pruneRefusal = "No AI provider is set up yet, so there is nothing to summarize."
@@ -247,7 +250,7 @@ enum SetupModeText {
             return "⚠️ No AI provider set up yet — Briglia is in setup mode. Open Briglia’s settings from the Briglia app on the computer"
                 + (phoneOn ? ", or Settings → Provider in the phone app" : "")
         }
-        return "⚠️ No AI provider set up yet — Briglia is in setup mode. Run `briglia menu` on the computer" + (phoneOn ? " or Settings → Provider in the app" : "")
+        return "⚠️ No AI provider set up yet — Briglia is in setup mode. Run `\(AssistantProfile.commandPrefix) menu` on the computer" + (phoneOn ? " or Settings → Provider in the app" : "")
     }
 
     /// `/status` and doctor after a kind-(a) change in full mode.
@@ -265,11 +268,11 @@ enum SetupModeText {
     /// the settings, as this Briglia reaches them.
     private static func restartToSetUpEN(_ hosted: Bool) -> String {
         hosted ? "Turn Briglia off and on again in the Briglia app to set one up (it starts in setup mode: then add one in Briglia’s settings, from the app)."
-               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."
+               : "Restart Briglia to set one up (it starts in setup mode: run `\(AssistantProfile.commandPrefix) menu`)."
     }
     private static func restartToSetUpIT(_ hosted: Bool) -> String {
         hosted ? "Spegni e riaccendi Briglia dall’app Briglia per configurarne uno (si avvia in modalità di configurazione: poi aggiungine uno nelle impostazioni di Briglia, dall’app)."
-               : "Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+               : "Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `\(AssistantProfile.commandPrefix) menu`)."
     }
 
     /// The wipe's added lines (§1.4).
@@ -278,8 +281,8 @@ enum SetupModeText {
         hosted
             ? "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider in Briglia’s settings, from the Briglia app.\n\n"
                 + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore nelle impostazioni di Briglia, dall’app Briglia."
-            : "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider with `briglia menu`.\n\n"
-                + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore con `briglia menu`."
+            : "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider with `\(AssistantProfile.commandPrefix) menu`.\n\n"
+                + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore con `\(AssistantProfile.commandPrefix) menu`."
     }
     static var wipeSelectionCleared: String { wipeSelectionCleared(hosted: HostContext.isHosted) }
     static func wipeSelectionCleared(hosted: Bool) -> String {

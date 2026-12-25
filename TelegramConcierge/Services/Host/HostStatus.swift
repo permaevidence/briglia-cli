@@ -16,7 +16,7 @@ enum HostStatus {
     struct Activity {
         private var since = Int(Date().timeIntervalSince1970)
         private var started = 0
-        private var working = false
+        private(set) var working = false
 
         mutating func setWorking(_ value: Bool) {
             guard value != working else { return }
@@ -117,17 +117,14 @@ enum HostStatus {
         // Safety does not depend on it: an older owner refuses
         // `unpair_checked` and the attempt-named sign-in actions.
         out["capabilities"] = SetupAPICore.capabilities
-        out["updates"] = UpgradeStatus(now: manager.upgradeClock(), blocked: manager.isRestoringMind).host
+        out["updates"] = UpgradeStatus(manager).host
         // The landing folder (~/Documents/Briglia), as this owner's own check
         // last found it: available, waiting (macOS is asking), not_allowed,
         // not_known (not back yet, or another failure, in landing_reason).
         let landing = LandingAccess.shared.hostReply
         out["landing"] = landing.value
         out["landing_reason"] = landing.reason.map { $0 as Any } ?? NSNull()
-        out["assistants"] = [
-            "registry": HostStoredState.json(HostStoredState.registryPresent(), absent: false),
-            "supervisor": HostStoredState.json(HostStoredState.supervisorRunning(), absent: false),
-        ] as [String: Any]
+        out["assistants"] = HostStoredState.assistants()
         out["display"] = HostStoredState.display(settings: settings, phones: phones)
         out["email"] = HostStoredState.email(settings)
         return out

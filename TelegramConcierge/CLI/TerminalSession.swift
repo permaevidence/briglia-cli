@@ -71,6 +71,14 @@ final class TerminalSession {
         Self.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: Self.childShutdownBudgetSeconds))
         PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: HostExitPlan.cleanupBudget(ordinary: 1))   // follow-up 14: our own stop is not a failed install
         await releaseLease()
+        Self.sayWhoStaysOn()
+    }
+
+    /// For a person who ends Briglia in a terminal; a service has none.
+    nonisolated static func sayWhoStaysOn() {
+        guard isatty(STDOUT_FILENO) == 1,
+              let note = AssistantControl.stayingOnNote(AssistantControl.stayingOn(service: false), MenuEnvironment.defaultLanguage()) else { return }
+        print(note)
     }
 
     /// The daemon's start line when Telegram is not set up. Under the
@@ -147,6 +155,7 @@ final class TerminalSession {
         // A registry created while this process started (first `profiles
         // add`): enroll before anything touches state (Codex stage-2 R1).
         MemberEntry.enrollLateIfNeeded(kind: headless ? "daemon" : "chat")
+        ExtrasWorker.checkAdmission()
         installSignalHandlers()
         KeepAwake.follow(reason: "Briglia is running")
         // Both roots must be usable directories before anything writes;
@@ -224,7 +233,13 @@ final class TerminalSession {
         }
         // The upgrade barrier's monitor (only while coordination is active).
         manager.startUpgradeMonitor()
-        if let lease { manager.activateUpgradeWorker(lease) }
+        if let lease { manager.activateUpgradeWorker(lease, kind: headless ? "daemon" : "chat") }
+        if AssistantProfile.isExtra { ExtrasWorker.ready(manager) }
+        else {
+            manager.settleAssistantChanges()
+            AssistantControl.tidySupervisorLog()   // also without other assistants, who may have been deleted
+            ExtrasBoot.reconcile()
+        }
 
         // Post-exec restart (/upgrade or /restart re-execs in place): close
         // the loop the old process opened with "I'll confirm when I'm back."
@@ -474,7 +489,7 @@ final class TerminalSession {
         case .assistant:
             let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
-                print("\nBriglia ▸ \(text)")
+                print("\n\(AssistantProfile.isDefault ? "Briglia" : AssistantName.current()) ▸ \(text)")
             }
             renderAttachments(of: message)
         case .user:
@@ -721,7 +736,7 @@ final class TerminalSession {
     private static func stdinLines() -> AsyncStream<String> {
         AsyncStream { continuation in
             Thread.detachNewThread {
-                while let line = readLine(strippingNewline: true) {
+                while let line = WizardIO.nextLine() {
                     continuation.yield(line)
                 }
                 continuation.finish()
@@ -757,6 +772,8 @@ final class TerminalSession {
             TerminalSession.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: TerminalSession.childShutdownBudgetSeconds))
             PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: HostExitPlan.cleanupBudget(ordinary: 1))   // follow-up 14: our own stop is not a failed install
             TerminalSession.releaseLeaseForShutdown()
+            TerminalSession.sayWhoStaysOn()
+            ExtrasWorker.finished()
             if adaCLIVersion.hasSuffix("-dev") { afterRelease?() }
             // Host contract: why this process ended (an accepted quit's
             // record, else `signal`), flushed before the end.
@@ -906,6 +923,13 @@ enum TelegramConfig {
         let token = KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey) ?? ""
         let chatId = KeychainHelper.load(key: KeychainHelper.telegramChatIdKey) ?? ""
         return !token.isEmpty && !chatId.isEmpty
+    }
+
+    /// Whether somebody can write to a Briglia in the background: from its
+    /// Telegram chat or a phone. Phones that can't be read are not "none".
+    static func reachable(telegram: Bool = TelegramConfig.isConfigured,
+                          phones: @autoclosure () -> HostStored<[String]> = HostStoredState.connectedPhones()) -> Bool {
+        telegram || phones().value?.isEmpty != true
     }
 }
 

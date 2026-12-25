@@ -107,6 +107,10 @@ extension PhoneManagerLab {
             ExecSite(file: "CLI/MemberEntry.swift", name: "parkAtStartupIfNeeded"): 2,
             ExecSite(file: "CLI/Menu/MenuCommand.swift", name: "promoteToAssistant"): 1,
             ExecSite(file: "CLI/QuickSetup/QuickSetupTerminal.swift", name: "promoteToAssistant"): 2,
+            // The runner of the other assistants follows an update in place.
+            // It is no assistant: no manager and no phone link in it, and
+            // its workers are processes of their own that go on.
+            ExecSite(file: "CLI/Supervisor.swift", name: "reexecIfOlder"): 1,
             // Commands that are a child or run once and become another
             // program (`__setsid-exec` and its fallback spawn, `__gate-exec`,
             // the AgentMail CLI, Briglia's Python): never an assistant.
@@ -140,7 +144,7 @@ extension PhoneManagerLab {
         ]
         let extra = found.filter { declared[$0.key] != $0.value }.map { "\($0.key.file) \($0.key.name) ×\($0.value)" }.sorted()
         let missing = declared.filter { found[$0.key] == nil }.map { "\($0.key.file) \($0.key.name)" }.sorted()
-        log.check("XL12 (read from the source, every product file) the places that replace a process image or spawn one with the exec family are exactly the declared ones, each with what it replaces. Only restartNow replaces an assistant that runs: it is called at the five exits and nowhere else, each time with the phone link's hook on the line before. reexecIfOlder replaces a process that is starting: it is called from the entry code only, and the promotion that can lead to it is called where the menu and the quick setup call it, before they make their session. Every other exec is a helper command or a child",
+        log.check("XL12 (read from the source, every product file) the places that replace a process image or spawn one with the exec family are exactly the declared ones, each with what it replaces. Only restartNow replaces an assistant that runs: it is called at the five exits and nowhere else, each time with the phone link's hook on the line before. reexecIfOlder replaces a process that is starting, or the runner of the other assistants, which is no assistant: it is called from the entry code and by that runner only, and the promotion that can lead to it is called where the menu and the quick setup call it, before they make their session. Every other exec is a helper command or a child",
                   extra.isEmpty && missing.isEmpty && unhooked.isEmpty,
                   "not as declared \(extra) declared and not found \(missing) restartNow without the hook \(unhooked)")
     }

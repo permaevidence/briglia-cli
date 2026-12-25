@@ -7,6 +7,48 @@ import Foundation
 // that request and is never echoed, logged or stored on either side.
 
 enum SIWCRemote {
+    /// Older owners already interpret "start" and may ignore extra fields.
+    /// Give a fresh account choice a distinct action, never retried as start.
+    static let accountStart = "start_account"
+    static let invalidStart = "Use JSON booleans for new and opens_link. Send switch_confirmation only with new set to true, exactly as received from status."
+
+    struct Start {
+        let mode: String
+        let new: Bool?
+        let opensLink: Bool?
+        let confirmation: String?
+
+        init?(_ object: [String: Any]) {
+            for key in ["new", "opens_link"] {
+                if let value = object[key], !BashTools.isJSONBoolean(value) { return nil }
+            }
+            new = object["new"] as? Bool
+            opensLink = object["opens_link"] as? Bool
+            mode = object["mode"] as? String ?? "browser"
+            confirmation = object["switch_confirmation"] as? String
+            if opensLink == true, object["mode"] != nil {
+                guard object["mode"] is String, SIWCFlow.Mode(rawValue: mode) != nil else { return nil }
+            }
+            if object["switch_confirmation"] != nil {
+                guard new == true, let confirmation, SIWCStore.wellFormedMAC(confirmation) else { return nil }
+            }
+        }
+
+        var body: [String: Any] {
+            var out: [String: Any] = ["action": new == true ? SIWCRemote.accountStart : "start", "mode": mode]
+            if let new { out["new"] = new }
+            if let opensLink { out["opens_link"] = opensLink }
+            if let confirmation { out["switch_confirmation"] = confirmation }
+            return out
+        }
+
+        @MainActor
+        func run(_ flow: SIWCFlow, consent: Bool = false) async -> SIWCFlow.Status {
+            await flow.start(mode: SIWCFlow.Mode(rawValue: mode) ?? .browser, consent: consent, newRegistration: new == true,
+                             confirmedSharedSwitch: confirmation, opensLink: opensLink == true)
+        }
+    }
+
     /// The owner side: one request, answered with a status object.
     @MainActor
     static func handle(_ object: [String: Any], flow: SIWCFlow = .shared) async -> [String: Any] {
@@ -19,12 +61,14 @@ enum SIWCRemote {
             return ["state": "failed", "refused": "invalid_value", "message": "pending goes with \(action)_attempt, not \(action).", "owner": "daemon"]
         }
         switch action {
-        case "start":
-            let mode = SIWCFlow.Mode(rawValue: object["mode"] as? String ?? "browser") ?? .browser
-            let status = await flow.start(mode: mode, consent: object["consent"] as? Bool ?? false,
-                                          newRegistration: object["new"] as? Bool ?? false)
+        case "start", accountStart:
+            guard let start = Start(object), (action == accountStart ? start.new == true : start.confirmation == nil) else {
+                return ["state": "failed", "refused": "invalid_value", "message": invalidStart, "owner": "daemon"]
+            }
+            let status = await start.run(flow, consent: object["consent"] as? Bool ?? false)
             if status.state == "waiting" { _ = await SIWCSurface.setOptIn(true, origin: "siwc") }
             reply = status.json
+            if action == accountStart { reply["account_checked"] = true }
         case "paste":
             // (0.2.80) The status of the attempt this paste acted on, not a
             // merge of the statuses read before and after it (a later start

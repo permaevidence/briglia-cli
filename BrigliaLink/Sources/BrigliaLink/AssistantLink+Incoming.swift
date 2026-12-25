@@ -16,6 +16,9 @@ extension AssistantLink {
             if let record = removal(of: device, now: now) { return removedHeard(record, now: now) }
             return pairingAttempt(opened, now: now, live: live)
         }
+        // The seal may have been opened before membership changed. Even
+        // acknowledgements and retries of a lost pair_ok need fresh rights.
+        guard permits(pairings.devices[index].association) else { return [.counted(.unknownSender)] }
         if live { sessions[device, default: Session()].lastHeard = now }
         var effects: [AssistantEffect] = []
         if let upto = opened.envelope.acknowledges { effects += acknowledge(at: index, upto: upto) }
@@ -88,6 +91,7 @@ extension AssistantLink {
     private mutating func admit(
         _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, now: LinkTime
     ) -> [AssistantEffect] {
+        guard authorizedIndex(of: key.device) != nil else { return [] }
         var isEffect = false
         if case .control = opened.envelope.body { isEffect = true }
         var next = receipts
@@ -124,6 +128,7 @@ extension AssistantLink {
     private mutating func handOn(
         _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, now: LinkTime
     ) -> [AssistantEffect] {
+        guard authorizedIndex(of: key.device) != nil else { return [] }
         let envelope = opened.envelope
         func item(_ kind: InboundItem.Kind, _ numbers: [Int64], carrier: Bool, requestClass: RequestClass? = nil) -> InboundItem {
             var made = InboundItem(
@@ -280,7 +285,8 @@ extension AssistantLink {
 
     /// The host's answer to a lookup asked for a resent item.
     public mutating func lookupResult(_ key: ReceiptKey, _ result: LookupResult, now: LinkTime) -> [AssistantEffect] {
-        guard phase == .ready, let opened = awaitingLookup.removeValue(forKey: key), let itemID = opened.envelope.messageID,
+        guard phase == .ready, let opened = awaitingLookup.removeValue(forKey: key), authorizedIndex(of: key.device) != nil,
+              let itemID = opened.envelope.messageID,
               let ledger = receipts.index(of: key.device), receipts.devices[ledger].generation == key.generation,
               let index = receipts.devices[ledger].index(of: key.number),
               receipts.devices[ledger].receipts[index].state == .admitted, !live.contains(key) else { return [] }
@@ -319,7 +325,9 @@ extension AssistantLink {
     /// them `uncertain` at the next start, and nothing is run again).
     public mutating func beginEffect(_ item: InboundItem) throws {
         guard phase == .ready, let first = item.receipts.first, let ledger = receipts.index(of: first.device),
-              receipts.devices[ledger].generation == first.generation else { throw LinkFailure.unknownReceipt }
+              receipts.devices[ledger].generation == first.generation, authorizedIndex(of: first.device) != nil else {
+            throw LinkFailure.unknownReceipt
+        }
         var next = receipts
         for key in item.receipts {
             guard live.contains(key), LinkText.same(key.device, first.device), key.generation == first.generation,
@@ -387,6 +395,7 @@ extension AssistantLink {
         _ opened: LinkIntake.Opened, now: LinkTime, live: Bool, entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
         let device = opened.signer.hex
+        guard authorizedIndex(of: device) != nil else { return [.counted(.unknownSender)] }
         // Texts and files are always numbered; a control message travels
         // the way its type says, and a numbered type never arrives bare.
         guard case .control(let message) = opened.envelope.body, opened.envelope.messageID == nil,
@@ -423,7 +432,8 @@ extension AssistantLink {
         default:
             break
         }
-        guard let requestClass = message.requestClass, let requestID = message.requestID else { return [.counted(.refusedShape)] }
+        guard authorizedIndex(of: device) != nil, let requestClass = message.requestClass,
+              let requestID = message.requestID else { return [.counted(.refusedShape)] }
         let item = InboundItem(
             device: opened.signer, kind: .request(message), itemID: requestID, sentAt: opened.envelope.sentAt, receipts: [],
             carrierID: nil, requestClass: requestClass)
@@ -485,7 +495,7 @@ extension AssistantLink {
         // deadline (a first copy that arrives a week late is not run),
         // nor dated further ahead than a lifetime (its record would have
         // to be kept that much longer).
-        guard let paired = pairings.index(of: device) else { return [] }
+        guard let paired = authorizedIndex(of: device) else { return [] }
         guard deadline > receipts.droppedThrough(device, pairings.devices[paired].pairing), deadline > now.seconds,
               deadline - AssistantLink.requestLifetimeSeconds <= now.seconds + AssistantLink.requestLifetimeSeconds else {
             return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "expired", now: now) + [.counted(.expired)]
@@ -501,6 +511,7 @@ extension AssistantLink {
             return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "not_saved", now: now)
         }
         receipts = next
+        guard authorizedIndex(of: device) != nil else { return [] }
         liveRequests.insert(liveKey)
         return [.process(item)]
     }

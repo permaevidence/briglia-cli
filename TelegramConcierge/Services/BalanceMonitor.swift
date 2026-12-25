@@ -292,7 +292,7 @@ actor BalanceMonitor {
     private func fetchOpenRouterAccountRemaining(key: String) async throws -> Double {
         var req = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/credits")!)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let json = try await httpJSON(req)
+        let json = try await httpJSON(req, slot: KeychainHelper.openRouterApiKeyKey, key: key)
         guard let data = json["data"] as? [String: Any],
               let total = asDouble(data["total_credits"]),
               let used = asDouble(data["total_usage"]) else {
@@ -307,7 +307,7 @@ actor BalanceMonitor {
     private func fetchOpenRouterKeyLimitRemaining(key: String) async throws -> Double {
         var req = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/key")!)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let json = try await httpJSON(req)
+        let json = try await httpJSON(req, slot: KeychainHelper.openRouterApiKeyKey, key: key)
         guard let data = json["data"] as? [String: Any] else {
             throw balanceError("unexpected /key response shape")
         }
@@ -326,7 +326,7 @@ actor BalanceMonitor {
     private func fetchSerperRemaining(key: String) async throws -> Double {
         var req = URLRequest(url: URL(string: "https://google.serper.dev/account")!)
         req.setValue(key, forHTTPHeaderField: "X-API-KEY")
-        let json = try await httpJSON(req)
+        let json = try await httpJSON(req, slot: KeychainHelper.serperApiKeyKey, key: key)
         guard let balance = asDouble(json["balance"]) else {
             throw balanceError("unexpected /account response shape")
         }
@@ -347,7 +347,7 @@ actor BalanceMonitor {
         var comps = URLComponents(string: "https://embeddings-dashboard-api.jina.ai/api/v1/api_key/user")!
         comps.queryItems = [URLQueryItem(name: "api_key", value: key)]
         let req = URLRequest(url: comps.url!)
-        let json = try await httpJSON(req)
+        let json = try await httpJSON(req, slot: KeychainHelper.jinaApiKeyKey, key: key)
 
         if let wallet = json["wallet"] as? [String: Any] {
             for field in ["total_balance", "balance", "remaining_tokens"] {
@@ -374,11 +374,12 @@ actor BalanceMonitor {
     /// GET a JSON object with bounded retry. Retries transient failures
     /// (429 / 5xx / network); fails fast on 4xx auth/config errors so we don't
     /// hammer a bad key. Returns the top-level object as a dictionary.
-    private func httpJSON(_ request: URLRequest, attempts: Int = 3) async throws -> [String: Any] {
+    private func httpJSON(_ request: URLRequest, slot: String, key: String, attempts: Int = 3) async throws -> [String: Any] {
         var lastError: Error?
         for attempt in 1...attempts {
+            if ProviderAccounts.enabled, !ProviderAccounts.same(loadKey(slot), key) { throw ProviderAccounts.Failure() }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await KeyedHTTP.serviceData(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)
                 }

@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -59,10 +60,49 @@ final class SettingsWriter {
         case immediate
     }
 
-    let gate = SettingsCommitGate()
-    weak var host: SettingsOwnerHost?
+    nonisolated let gate: SettingsCommitGate
+    nonisolated var renameAdmission: LiveRename.Admission { gate.renameAdmission }
 
-    init(host: SettingsOwnerHost?) { self.host = host }
+    // A choice can raise its own rename barrier. Track only assignments
+    // to the writer's attachments, even when restoring the same value.
+    @MainActor final class PickerAttachment {
+        #if os(macOS)
+        let delivery = AppChatSocketServer.AcceptToken()
+        #endif
+    }
+    private(set) var pickerAttachment = PickerAttachment() {
+        didSet {
+            #if os(macOS)
+            oldValue.delivery.stop()
+            #endif
+        }
+    }
+    weak var host: SettingsOwnerHost? {
+        didSet {
+            pickerAttachment = PickerAttachment()
+            renameAdmission.invalidate()
+        }
+    }
+    // Supplied by the owner before idle settlement. No resolver means
+    // leave recovered v2 work staged until the directory is available.
+    #if os(macOS)
+    private var installedPicker: PickerService? {
+        didSet { pickerAttachment = PickerAttachment() }
+    }
+    var pickerService: PickerService? {
+        get { installedPicker ?? HostLocalPicker.service(for: self) }
+        set { installedPicker = newValue }
+    }
+    #else
+    var pickerService: PickerService? {
+        didSet { pickerAttachment = PickerAttachment() }
+    }
+    #endif
+
+    init(host: SettingsOwnerHost?) {
+        gate = SettingsCommitGate()
+        self.host = host
+    }
 
     /// Outcomes by client request id (the last 50), for `settings_result`.
     private var outcomes: [(id: String, result: SettingsCommitResult)] = []
@@ -109,6 +149,7 @@ final class SettingsWriter {
     /// action writes nothing even after it reached the writer.
     func commit(_ change: PreparedChange, policy: Policy = .classify,
                 stillValid: (@Sendable () throws -> Void)? = nil) async -> SettingsCommitResult {
+        guard change.pickerIntent == nil, !PickerIntent.isReceipt(change.id) else { return .pickerRefusal(.invalid) }
         if SettingsCapture.current != nil {
             return await SettingsCapture.$current.withValue(nil) { await commit(change, policy: policy, stillValid: stillValid) }
         }
@@ -163,7 +204,10 @@ final class SettingsWriter {
     /// lifecycle operation's own writes, B.4b step 5).
     func commitHolding(_ token: SettingsCommitGate.Token, _ change: PreparedChange, policy: Policy,
                        stillValid: (@Sendable () throws -> Void)? = nil) async -> SettingsCommitResult {
-        var r = await commitHoldingCore(token, change, policy: policy, stillValid: stillValid)
+        if let intent = change.pickerIntent, intent.isPhone, !legacyPhoneFixture || intent.phone != nil {
+            return .pickerRefusal(.revoked)
+        }
+        var r = await commitHoldingCore(token, change, policy: policy, stillValid: stillValid, phone: nil)
         if r.state == .applied, SettingsSupersede.hasUnflushedInvalidations {
             // This write is saved and visible; the waiting change it
             // superseded could not be marked on disk (R1-4, R2-2).
@@ -174,8 +218,28 @@ final class SettingsWriter {
         return r
     }
 
+    /// No externally prepared delta can enter this branch. Even the
+    /// admitted request only supplies an operation to project afresh.
+    func commitPhonePicker(_ token: SettingsCommitGate.Token, _ phone: PhonePickerWrite) async -> SettingsCommitResult {
+        guard gate.tokenHeldByCurrentTask == token, phone.owner.access.phoneContext != nil,
+              (try? phone.check(self)) != nil else { return .pickerRefusal(.revoked) }
+        guard let doc = try? SettingsPendingStore.read() else { return .pickerRefusal(.unavailable) }
+        guard doc.slots.values.allSatisfy(\.isEmpty), doc.attempts.values.allSatisfy({ $0.category != "ai" })
+        else { return .pickerRefusal(.busy) }
+        guard let prepared = await phone.prepared({
+            await self.preparePicker(phone.service, token: token, intent: phone.reservation.intent,
+                                     access: phone.access, cancelled: phone.cancelled)
+        }) else { return .pickerRefusal(.revoked) }
+        switch prepared {
+        case .failure(let failure): return .pickerRefusal(failure.code)
+        case .success(let change):
+            return await commitHoldingCore(token, change, policy: .classify, phone: phone)
+        }
+    }
+
     private func commitHoldingCore(_ token: SettingsCommitGate.Token, _ change: PreparedChange, policy: Policy,
-                                   stillValid: (@Sendable () throws -> Void)? = nil) async -> SettingsCommitResult {
+                                   stillValid: (@Sendable () throws -> Void)? = nil,
+                                   phone: PhonePickerWrite?) async -> SettingsCommitResult {
         guard (change.subscription == nil && change.siwc == nil) || change.identity == nil else {
             return .refused("one settings change cannot combine an inbox change with a ChatGPT login change")
         }
@@ -195,7 +259,9 @@ final class SettingsWriter {
             var barrier = false
             if dMode, policy == .classify {
                 guard let host else { return .refused("settings owner gone") }
-                barrier = await cancellable(token) { await host.beginRouteBarrier() } ?? false
+                let acquired = await routeBarrier(host, token: token, cancelled: phone?.cancelled)
+                if phone != nil, acquired == nil { return .pickerRefusal(.revoked) }
+                barrier = acquired ?? false
                 guard barrier else {
                     if gate.admissionClosedReason != nil { return .refused(gate.admissionClosedReason!) }
                     // Staging is this change's first durable effect: the
@@ -208,11 +274,52 @@ final class SettingsWriter {
                         r.code = "admission"
                         return r
                     }
+                    if let phone {
+                        do {
+                            return try await phone.patiently { (began: inout Bool) throws -> SettingsCommitResult in
+                                try phone.withLocks(self, change) { holding, check in
+                                    began = true
+                                    let reservation = phone.reservation
+                                    guard try ReplacementEpoch.read() == change.epoch,
+                                          change.storeDigest == change.storeState(holding.store),
+                                          PickerService.matchesProjection(reservation.intent, scope: phone.owner.access.scope,
+                                                                          stored: holding.store, epoch: change.epoch)
+                                    else { return .pickerRefusal(.stale) }
+                                    Self.beforeLastLookForTesting?()
+                                    guard Self.lastLookBeforeDurable?() == nil else { return .pickerRefusal(.revoked) }
+                                    let ticket = try Self.stageChecked(change, phone: reservation) {
+                                        try check()
+                                        self.gate.enterDurablePhase(token)
+                                    }
+                                    return SettingsCommitResult(state: .pending, ticket: ticket)
+                                }
+                            }
+                        } catch is PhonePickerWrite.NotBegun { return .pickerRefusal(.busy) }
+                        catch { return SettingsCommitResult(state: .uncertain) }
+                    }
+                    if let intent = change.pickerIntent {
+                        guard let service = pickerService else { return .pickerRefusal(.unavailable) }
+                        guard host.admissionRefusal() == nil, host.switchRefusal() == nil else { return .pickerRefusal(.busy) }
+                        do {
+                            return try service.withAuthority(intent) {
+                                try KeychainHelper.withStoreLock { holding in
+                                    guard service.isCurrent(intent, stored: holding.store, epoch: change.epoch),
+                                          try ReplacementEpoch.read() == change.epoch,
+                                          change.storeDigest == change.storeState(holding.store)
+                                    else { return .pickerRefusal(.stale) }
+                                    do { try stillValid?() } catch { return .pickerRefusal(.revoked) }
+                                    return stageOrBusy(change)
+                                }
+                            }
+                        } catch let refusal as PickerService.Refusal { return .pickerRefusal(refusal.code) }
+                        catch is ProviderAccounts.Busy { return .pickerRefusal(.busy) }
+                        catch { return .pickerRefusal(.failed) }
+                    }
                     return stageOrBusy(change)
                 }
             }
             let outcome = await run(token, change, attempt: UUID().uuidString, holdsBarrier: barrier || policy == .immediate,
-                                    immediate: policy == .immediate, pending: nil, stillValid: stillValid)
+                                    immediate: policy == .immediate, pending: nil, stillValid: stillValid, phone: phone)
             switch outcome {
             case .needsBarrier:
                 if barrier { host?.endRouteBarrier() }
@@ -236,17 +343,41 @@ final class SettingsWriter {
 
     /// Runs `body` as a child task the lifecycle protocol can cancel
     /// (B.4b step 3). nil = cancelled.
-    private func cancellable<T: Sendable>(_ token: SettingsCommitGate.Token, _ body: @escaping @MainActor () async -> T) async -> T? {
+    func cancellable<T: Sendable>(_ token: SettingsCommitGate.Token, cancelled: PhoneRequestValidity? = nil,
+                                  _ body: @escaping @MainActor () async -> T) async -> T? {
+        #if os(macOS)
+        let picker = HostLocalPicker.submitting(to: self)
+        #endif
         let task = Task { @MainActor () -> T? in
+            #if os(macOS)
+            picker?.enterChild()
+            defer { picker?.leaveChild() }
+            #endif
             let value = await body()
             return Task.isCancelled ? nil : value
         }
-        gate.setCancelHandler(token) { task.cancel() }
+        gate.setCancelHandler(token) { cancelled?.revoke(); task.cancel() }
         let value = await task.value
+        if cancelled?.isValid == false { return nil }
         return value
     }
 
-    private func afterRelease() {
+    /// A lifecycle close is sticky for this invocation even if the gate
+    /// reopens before the actor resumes. Balance a late barrier acquisition.
+    private func routeBarrier(_ host: SettingsOwnerHost, token: SettingsCommitGate.Token,
+                              cancelled: PhoneRequestValidity?) async -> Bool? {
+        guard let cancelled else { return await cancellable(token) { await host.beginRouteBarrier() } }
+        let task = Task { @MainActor in await host.beginRouteBarrier() }
+        gate.setCancelHandler(token) { cancelled.revoke(); task.cancel() }
+        let began = await task.value
+        guard cancelled.isValid, !Task.isCancelled else {
+            if began { host.endRouteBarrier() }
+            return nil
+        }
+        return began
+    }
+
+    func afterRelease() {
         if let host = host as? SettingsApplyKicking { host.kickSettingsApply() }
     }
 
@@ -257,7 +388,7 @@ final class SettingsWriter {
             return SettingsCommitResult(state: .busy, message: "Briglia is busy with a task right now; this change switches what it uses, so it waits until Briglia is idle. Try again then.")
         }
         do {
-            let ticket = try Self.stage(change)
+            let ticket = try Self.stageChecked(change)
             return SettingsCommitResult(state: .pending, message: "Saved. Briglia is busy, so this applies when it finishes its current task.", ticket: ticket)
         } catch {
             return .refused("Could not save the waiting change: \(error)")
@@ -268,6 +399,12 @@ final class SettingsWriter {
     /// client gets "replaced" in the results); an active attempt is never
     /// replaced.
     nonisolated static func stage(_ change: PreparedChange) throws -> String {
+        guard change.pickerIntent?.isPhone != true else { throw PhonePrivateFile.Unknown() }
+        return try stageChecked(change)
+    }
+
+    nonisolated private static func stageChecked(_ change: PreparedChange, phone: PhonePickerReservation? = nil,
+                                                check: () throws -> Void = {}) throws -> String {
         guard change.validFormat else { throw SettingsCommitError.refused("Malformed settings change.") }
         if let why = SIWCTypeBoundary.violation(change) { throw SettingsCommitError.refused(why) }
         let ticket = UUID().uuidString
@@ -281,8 +418,20 @@ final class SettingsWriter {
                 doc.appendResult(.init(ticket: old.ticket, clientRequestId: old.change.id, category: change.category,
                                        label: old.change.label, state: "dropped", message: "replaced by a newer change", at: Date()))
             }
-            slot.staged = .init(ticket: ticket, change: change, stagedAt: Date())
+            var waiting = change
+            if let intent = change.pickerIntent {
+                try phone?.stage(in: &doc, ticket: ticket)
+                guard doc.callerRequests?.contains(where: { $0.id == change.id && $0.digest == intent.digest }) == true
+                else { throw SettingsCommitError.refused("Missing picker receipt.") }
+                // Rebuild from the choice on settlement. In particular do
+                // not copy a shared server list or runtime key into a slot.
+                waiting.writes = [:]
+                waiting.deletes = []
+                doc.picker = PickerReceipt(id: change.id, body: intent.body)
+            }
+            slot.staged = .init(ticket: ticket, change: waiting, stagedAt: Date())
             doc.slots[change.category] = slot
+            try check()
         }
         return ticket
     }
@@ -311,9 +460,36 @@ final class SettingsWriter {
     func applyStaged(category: String) async -> SettingsCommitResult? {
         guard let peek = try? SettingsPendingStore.read(), peek.slots[category]?.staged != nil,
               peek.slots[category]?.active == nil else { return nil }
+        if let last = heldUp[category], last.ticket == peek.slots[category]?.staged?.ticket,
+           last.tries >= Self.heldUpTries, ProcessInfo.processInfo.systemUptime - last.at < Self.heldUpPause { return nil }
+        #if os(macOS)
+        if category == "ai", let stage = peek.slots[category]?.staged,
+           let intent = stage.change.pickerIntent, intent.authority == .app, intent.phone == nil,
+           installedPicker == nil, let manager = host as? ConversationManager {
+            if HostLocalPicker.appGone { return Self.drop(stage, intent, .stale) }
+            // Resolve before acquiring the token. Never borrow the socket
+            // request's grant, even when its release scheduled this pass.
+            guard let picker = try? await HostLocalPicker(manager, writer: self, connected: { true }) else { return nil }
+            return await picker.settle(stage, in: peek) { access in
+                await self.applyStaged(category: category, peek: peek, local: access)
+            }
+        }
+        #endif
+        return await applyStaged(category: category, peek: peek, local: nil)
+    }
+
+    private func applyStaged(category: String, peek: SettingsPendingStore.Document,
+                             local: PickerService.Access?) async -> SettingsCommitResult? {
         guard let token = await gate.acquire() else { return nil }
         defer { gate.release(token) }
         guard let host else { return nil }
+        if let local, (try? local.stillValid()) == nil { return nil }
+        #if os(macOS) && SWIFT_PACKAGE
+        if let op = peek.slots[category]?.staged?.change.pickerIntent?.operation, op.target.key == nil,
+           local == nil { return nil }
+        #endif
+        if let intent = peek.slots[category]?.staged?.change.pickerIntent,
+           intent.phone == nil, pickerService == nil { return nil }
         // (Codex R4-3) not while the setup → full switch runs; it stays staged.
         if host.switchRefusal() != nil { return nil }
         // A failed invalidation is retried first; never apply on top of it
@@ -321,7 +497,32 @@ final class SettingsWriter {
         do { try SettingsSupersede.flushUnflushedInvalidations() } catch { return nil }
         guard let tombstoned = try? SettingsSupersede.readTombstonesStrict() else { return nil }
         if let staged = peek.slots[category]?.staged, tombstoned.contains(staged.change.id) { return nil }
-        guard await cancellable(token, { await host.beginRouteBarrier() }) == true else { return nil }
+        if category == "ai", !isolatedPhoneWriter, let stage = peek.slots[category]?.staged,
+           let intent = stage.change.pickerIntent, intent.phone != nil, intent.authority.validity() == .revoked {
+            return Self.drop(stage, intent, .revoked)
+        }
+        let cancelled = PhoneRequestValidity()
+        // The manager temporarily withdraws directory activity and pairing
+        // intake during a route barrier. Resolve and prepare while admitted,
+        // then match the exact ticket and proof again under the claim lock.
+        let phone: PhonePickerWrite?
+        let selection: Result<PreparedChange, PickerService.Refusal>?
+        if let stage = peek.slots[category]?.staged, let intent = stage.change.pickerIntent, intent.phone != nil {
+            guard category == "ai" else { return nil }
+            let write: PhonePickerWrite
+            do { write = try PhonePickerWrite.settlement(writer: self, stage: stage, cancelled: cancelled) }
+            catch is PhonePickerOwner.Outdated { return Self.drop(stage, intent, .stale) }
+            catch { return nil }
+            guard let fresh = await preparePicker(write.service, token: token, intent: write.reservation.intent,
+                                                  access: write.access, cancelled: cancelled),
+                  !Task.isCancelled, (try? write.check(self)) != nil else { return nil }
+            phone = write
+            selection = fresh
+        } else {
+            phone = nil
+            selection = nil
+        }
+        guard await routeBarrier(host, token: token, cancelled: phone?.cancelled) == true else { return nil }
         defer { host.endRouteBarrier() }
         // Claim (step 3): only now, with the barrier held.
         let attempt = UUID().uuidString
@@ -329,6 +530,26 @@ final class SettingsWriter {
         do {
             claimed = try SettingsPendingStore.update { doc -> SettingsPendingStore.Active? in
                 guard var slot = doc.slots[category], let staged = slot.staged, slot.active == nil else { return nil }
+                #if os(macOS)
+                if let local {
+                    try local.stillValid()
+                    guard let original = peek.slots[category]?.staged, staged.ticket == original.ticket,
+                          staged.change.id == original.change.id, staged.change.requestDigest == original.change.requestDigest,
+                          staged.change.storeDigest == original.change.storeDigest, staged.change.epoch == original.change.epoch,
+                          HostLocalPicker.matches(staged, in: doc, scope: local.scope) else { return nil }
+                }
+                #endif
+                if let intent = staged.change.pickerIntent, intent.phone != nil {
+                    guard let phone, !Task.isCancelled, cancelled.isValid, host.admissionRefusal() == nil,
+                          host.switchRefusal() == nil, gate.admissionClosedReason == nil,
+                          category == "ai", staged.change.validFormat,
+                          staged.ticket == peek.slots[category]?.staged?.ticket else { return nil }
+                    try phone.reservation.requireWaiting(in: doc, ticket: staged.ticket, attempt: nil)
+                } else if phone != nil || (staged.change.pickerIntent?.isPhone == true && !legacyPhoneFixture) ||
+                            (PickerIntent.isReceipt(staged.change.id) &&
+                             doc.callerRequests?.contains(where: { $0.id == staged.change.id && $0.phonePicker != nil }) == true) {
+                    return nil
+                }
                 let active = SettingsPendingStore.Active(ticket: staged.ticket, attempt: attempt, change: staged.change,
                                                          state: "claimed", claimedAt: Date())
                 slot.staged = nil; slot.active = active
@@ -337,8 +558,66 @@ final class SettingsWriter {
             }
         } catch { return nil }
         guard let claimed else { return nil }
-        let outcome = await run(token, claimed.change, attempt: attempt, holdsBarrier: true, immediate: false,
-                                pending: (category, claimed.ticket))
+        var applying = claimed.change
+        if let intent = applying.pickerIntent {
+            if let phone {
+                do {
+                    try phone.withLocks(self, applying, barrier: true) { _, check in try check() }
+                } catch {
+                    // The Link can still be starting, or another owner may
+                    // be publishing membership. Never fall back to app access.
+                    Self.unclaim(category: category, attempt: attempt)
+                    return nil
+                }
+            }
+            guard let service = phone?.service ?? pickerService else {
+                Self.unclaim(category: category, attempt: attempt)
+                return nil
+            }
+            guard applying.validFormat, let op = intent.operation else {
+                let result = SettingsCommitResult.pickerRefusal(.invalid)
+                Self.finishPending(category: category, attempt: attempt, change: applying,
+                                   ticket: claimed.ticket, result: result)
+                return result
+            }
+            let fresh: Result<PreparedChange, PickerService.Refusal>
+            if let selection {
+                fresh = selection
+            } else if let prepared = await preparePicker(service, token: token, intent: intent,
+                access: local ?? .init(scope: .init(computer: op.computer, target: op.target), authority: intent.authority)) {
+                fresh = prepared
+            } else {
+                Self.unclaim(category: category, attempt: attempt)
+                return nil
+            }
+            if let local, (try? local.stillValid()) == nil {
+                Self.unclaim(category: category, attempt: attempt)
+                return nil
+            }
+            switch fresh {
+            case .success(let change):
+                if phone != nil || local != nil, change.storeDigest != applying.storeDigest || change.epoch != applying.epoch {
+                    let result = SettingsCommitResult.pickerRefusal(.stale)
+                    Self.finishPending(category: category, attempt: attempt, change: applying,
+                                       ticket: claimed.ticket, result: result)
+                    return result
+                }
+                applying = change
+            case .failure(let refusal) where refusal.code == .busy:
+                // It could not be checked now. The next idle pass asks again.
+                Self.unclaim(category: category, attempt: attempt)
+                return nil
+            case .failure(let refusal):
+                let result = SettingsCommitResult.pickerRefusal(refusal.code)
+                Self.finishPending(category: category, attempt: attempt, change: applying,
+                                   ticket: claimed.ticket, result: result)
+                return result
+            }
+        }
+        let outcome = await withTaskCancellationHandler {
+            await run(token, applying, attempt: attempt, holdsBarrier: true, immediate: false,
+                      pending: (category, claimed.ticket), stillValid: local?.stillValid, phone: phone)
+        } onCancel: { cancelled.revoke() }
         switch outcome {
         case .needsBarrier:
             // Impossible with the barrier held; leave it staged.
@@ -346,15 +625,21 @@ final class SettingsWriter {
             return nil
         case .finished(let result, let routeChanged, let wrote):
             if wrote {
-                await host.reconcile(after: claimed.change, routeChanged: routeChanged)
+                await host.reconcile(after: applying, routeChanged: routeChanged)
                 await duringReconciliationForTesting?()
             }
+            // Phone effects and their terminal outcome were settled before
+            // reconciliation. Never close the same claim a second time.
+            if phone != nil, wrote || result.state == .error || result.state == .uncertain { return result }
             // Cancellation or an admission refusal after the claim and
             // before intent: back to staged (plan B.5). A precondition or
             // epoch refusal drops it with its reason.
             if result.state == .refused, !wrote,
-               result.preDecision || ["admission", "busy"].contains(result.code ?? "") || gate.admissionClosedReason != nil {
-                guard Self.unclaim(category: category, attempt: attempt) else {
+               result.preDecision || ["admission", "busy"].contains(result.code ?? "") || gate.admissionClosedReason != nil ||
+               (local != nil && (try? local?.stillValid()) == nil) {
+                let held = result.code == "busy" && claimed.change.pickerIntent == nil
+                if held { noteHeldUp(claimed.ticket, category: category) }
+                guard Self.unclaim(category: category, attempt: attempt, heldUp: held) else {
                     // The slot could not be put back: keep it claimed (the
                     // journal shows no intent, so recovery restages it).
                     return result
@@ -369,14 +654,31 @@ final class SettingsWriter {
         }
     }
 
+    /// How often each category's waiting change was held up by another
+    /// assistant that had its settings in hand, and when last.
+    private var heldUp: [String: (ticket: String, tries: Int, at: TimeInterval)] = [:]
+    /// Nobody has settings in hand for that many tries, except an assistant
+    /// that hangs. The change goes on waiting, but every try can stop this
+    /// assistant for two seconds, so from then on there is one a minute.
+    nonisolated(unsafe) static var heldUpTries = 6
+    nonisolated(unsafe) static var heldUpPause: TimeInterval = 60
+
+    private func noteHeldUp(_ ticket: String, category: String) {
+        var tries = 1
+        if let last = heldUp[category], last.ticket == ticket { tries = last.tries + 1 }
+        heldUp[category] = (ticket: ticket, tries: tries, at: ProcessInfo.processInfo.systemUptime)
+    }
+
     /// Cancellation or refusal after the claim and before `intent`: back to staged.
     @discardableResult
-    nonisolated static func unclaim(category: String, attempt: String) -> Bool {
+    nonisolated static func unclaim(category: String, attempt: String, heldUp: Bool = false) -> Bool {
         do {
             try SettingsPendingStore.update { doc in
                 guard var slot = doc.slots[category], let active = slot.active, active.attempt == attempt,
                       doc.attempts[attempt] == nil else { return }
-                if slot.staged == nil { slot.staged = .init(ticket: active.ticket, change: active.change, stagedAt: active.claimedAt) }
+                if slot.staged == nil {
+                    slot.staged = .init(ticket: active.ticket, change: active.change, stagedAt: active.claimedAt, heldUp: heldUp ? true : nil)
+                }
                 slot.active = nil
                 doc.slots[category] = slot
             }
@@ -387,11 +689,46 @@ final class SettingsWriter {
         }
     }
 
+    /// A waiting AI change that can never be taken any more: its phone is no
+    /// longer paired, it was made for something that is gone, or in the app
+    /// and Briglia now runs without it. It must not wait for ever: that would
+    /// also hold up every other AI change, and updates. The Mac, the phones
+    /// and Status see the result.
+    nonisolated static func drop(_ stage: SettingsPendingStore.Staged, _ intent: PickerIntent,
+                                 _ code: AssistantOperationResult.Code) -> SettingsCommitResult? {
+        let result = SettingsCommitResult.pickerRefusal(code)
+        do {
+            try SettingsPendingStore.update { doc in
+                if intent.phone != nil {
+                    try PhonePickerReservation(intent).requireWaiting(in: doc, ticket: stage.ticket, attempt: nil)
+                } else {
+                    guard let slot = doc.slots["ai"], slot.active == nil, slot.staged?.ticket == stage.ticket
+                    else { throw PhonePrivateFile.Unknown() }
+                }
+                doc.slots["ai"] = nil
+                doc.appendResult(.init(ticket: stage.ticket, clientRequestId: stage.change.id, category: "ai", label: stage.change.label,
+                                       state: "failed", message: nil, at: Date()), pickerCode: result.pickerCode.rawValue)
+            }
+            noteDropped(result)
+            return result
+        } catch { return nil }
+    }
+
+    /// The phone only learns that its waiting choice was not applied. Why,
+    /// as a code, is in the log.
+    nonisolated fileprivate static func noteDropped(_ result: SettingsCommitResult) {
+        print("[Settings] a waiting AI choice was dropped: \(result.pickerCode.rawValue)")
+    }
+
     /// After step 10: remove `active` and its attempt, append the result —
     /// one write.
     nonisolated static func finishPending(category: String, attempt: String, change: PreparedChange, ticket: String,
                               result: SettingsCommitResult) {
-        _ = try? SettingsPendingStore.update { doc in
+        let saved: Void? = try? SettingsPendingStore.update { doc in
+            if let intent = change.pickerIntent, intent.phone != nil {
+                guard result.state == .refused else { throw PhonePrivateFile.Unknown() }
+                try PhonePickerReservation(intent).requireWaiting(in: doc, ticket: ticket, attempt: attempt)
+            }
             if var slot = doc.slots[category], slot.active?.attempt == attempt {
                 slot.active = nil
                 doc.slots[category] = slot.isEmpty ? nil : slot
@@ -406,8 +743,10 @@ final class SettingsWriter {
             default: state = "failed"
             }
             doc.appendResult(.init(ticket: ticket, clientRequestId: change.id, category: category, label: change.label,
-                                   state: state, message: result.state == .applied ? nil : result.message, at: Date()))
+                                   state: state, message: result.state == .applied ? nil : result.message, at: Date()),
+                             pickerCode: change.pickerIntent == nil ? nil : result.pickerCode.rawValue)
         }
+        if saved != nil, change.pickerIntent != nil, result.state == .refused { noteDropped(result) }
     }
 
     // MARK: The transaction body (B.4a steps 4–8)
@@ -424,7 +763,7 @@ final class SettingsWriter {
         case refused(String, code: String? = nil)
         case done(routeChanged: Bool, wroteSecrets: Bool, authWritten: Bool, note: String?)
         case partial(String)
-        case failed(String)
+        case failed(String, code: String? = nil)
         /// An effect may or may not have happened (SIWC, Codex C-R2): the
         /// journal is kept so startup recovery decides from evidence.
         case uncertain(String)
@@ -432,10 +771,16 @@ final class SettingsWriter {
 
     private func run(_ token: SettingsCommitGate.Token, _ change: PreparedChange, attempt: String,
                      holdsBarrier: Bool, immediate: Bool, pending: (category: String, ticket: String)?,
-                     stillValid: (@Sendable () throws -> Void)? = nil) async -> Outcome {
+                     stillValid: (@Sendable () throws -> Void)? = nil, phone: PhonePickerWrite? = nil) async -> Outcome {
+        if change.pickerIntent?.isPhone == true, phone == nil, !legacyPhoneFixture {
+            return .finished(.pickerRefusal(.revoked), routeChanged: false, wrote: false)
+        }
         let switches = host?.toolSwitches ?? SettingsToolSwitches.current()
         let hostAdmission: () -> String? = { [weak self] in self?.host?.admissionRefusal() }
         let admission: () -> String? = {
+            if let phone {
+                do { try phone.check(self, barrier: holdsBarrier) } catch { return "Picker admission ended" }
+            }
             if let why = hostAdmission() { return why }
             do { try stillValid?() } catch {
                 return (error as? SetupAPICore.CheckpointRevoked)?.message ?? "this action was superseded; nothing was saved"
@@ -461,10 +806,29 @@ final class SettingsWriter {
                 return .finished(r, routeChanged: false, wrote: false)
             }
         }
+        // A setup-api name is still only prepared. Take main's identity
+        // lock before any sharing lock, reusing a combined bot/inbox ticket.
+        let nameKey = KeychainHelper.assistantNameKey
+        let rename = change.deletes.contains(nameKey) ? AssistantName.defaultName : change.writes[nameKey]
+        var nameLock: ProfileFileLock?
+        if rename != nil, AssistantProfile.isDefault, ticket?.holdsIdentityLock != true {
+            do { nameLock = try MachineDirectory.identityLock(.live) }
+            catch {
+                ticket?.abort()
+                return .finished(.refused(error.localizedDescription), routeChanged: false, wrote: false)
+            }
+        }
+        defer { nameLock?.release() }
+        if rename != nil, let ticket, !ticket.reserved, CoordinationMode.multi {
+            // First add won the race before the name lock. The old solo
+            // ticket cannot write a bot or inbox without a reservation.
+            ticket.abort()
+            return .finished(.refused(MachineDirectory.Failure.stale.description), routeChanged: false, wrote: false)
+        }
         // Step 6: subscription locks (sharing lock, then auth stores in the
         // fixed own → shared order), all outside secrets.lock.
         let stores = Self.storesToLock(change)
-        let needsShare = !stores.isEmpty && CoordinationMode.multi
+        let needsShare = (!stores.isEmpty && CoordinationMode.multi) || change.siwc?.kind == .activate || change.siwc?.kind == .sharedSwitch
         let section: SectionOutcome
         let reached = DecisionReached()
         do {
@@ -473,15 +837,44 @@ final class SettingsWriter {
             // clears that handler, and a cancellation of the CALLER's task
             // never reaches this child (Codex R1-5).
             let ticketBox = TicketBox(ticket)
+            #if os(macOS)
+            let picker = HostLocalPicker.submitting(to: self)
+            #endif
             let locked = Task { @MainActor () throws -> SectionOutcome in
+              #if os(macOS)
+              picker?.enterChild()
+              defer { picker?.leaveChild() }
+              #endif
+              return try await Self.retryingRoster(reached) {
               // The sharing lock (multi mode) is taken here too, by
               // non-blocking attempts between cancellable sleeps (Codex R2-4).
               let shareLock = needsShare ? try await Self.takeShareLockCancellable() : nil
               defer { shareLock?.release() }
-              return try await Self.withAuthLocks(stores, siwc: Self.siwcStoresToLock(change)) { () throws -> SectionOutcome in
+              return try await Self.withAuthLocks(stores, siwc: Self.siwcStoresToLock(change)) { () async throws -> SectionOutcome in
                 let ticket = ticketBox.ticket
                 reached.value = true
                 if Task.isCancelled { return .refused(gate.admissionClosedReason ?? "cancelled", code: "admission") }
+                if let rename {
+                    var inner: SectionOutcome = .refused("name commit did not run")
+                    do {
+                        try MachineDirectory().change(profile: AssistantProfile.selectedName, name: rename,
+                            character: change.character.flatMap(AssistantCharacter.init(rawValue:)),
+                            mode: IdentityChange.processMode, identityHeld: true,
+                            generation: change.nameGeneration, reservation: ticket?.tx,
+                            restore: { try KeychainHelper.save(key: nameKey, value: $0) }) { _ in
+                                inner = try Self.decisionAndEffects(change, attempt: attempt, holdsBarrier: holdsBarrier,
+                                    immediate: immediate, pending: pending, switches: switches, admission: admission,
+                                    enterDurable: { gate.enterDurablePhase(token) })
+                                guard case .done = inner else { throw DecisionAbort(outcome: inner) }
+                            }
+                        ticket?.didCommitWithName()
+                    } catch let abort as DecisionAbort {
+                        return abort.outcome
+                    } catch {
+                        return .refused(error.localizedDescription, code: "name_refused")
+                    }
+                    return inner
+                }
                 if let ticket {
                     var inner: SectionOutcome = .refused("identity commit did not run")
                     do {
@@ -499,12 +892,49 @@ final class SettingsWriter {
                     }
                     return inner
                 }
-                return try Self.decisionAndEffects(change, attempt: attempt, holdsBarrier: holdsBarrier, immediate: immediate,
-                    pending: pending, switches: switches, admission: admission,
-                    enterDurable: { gate.enterDurablePhase(token) })
+                if let phone {
+                    do {
+                        return try await phone.patiently { (began: inout Bool) throws -> SectionOutcome in
+                            try phone.withLocks(self, change, barrier: holdsBarrier) { holding, check in
+                                began = true
+                                let decision = try Self.decisionHolding(holding, change, attempt: attempt, holdsBarrier: holdsBarrier,
+                                    immediate: immediate, pending: pending, switches: switches, admission: admission,
+                                    enterDurable: { gate.enterDurablePhase(token) },
+                                    pickerCheck: {
+                                        PickerService.matchesProjection(phone.reservation.intent, scope: phone.owner.access.scope,
+                                                                        stored: $0, epoch: change.epoch, projected: $1)
+                                    }, phone: phone.reservation, check: check)
+                                return phone.finish(decision, attempt: attempt, ticket: pending?.ticket, wrote: holding.wrote)
+                            }
+                        }
+                    } catch { return .refused("Picker authorization unavailable", code: "admission") }
+                }
+                if let intent = change.pickerIntent {
+                    guard let service = self.pickerService else { return .refused("Picker unavailable", code: "unavailable") }
+                    do {
+                        return try service.withAuthority(intent) {
+                            try Self.decisionAndEffects(change, attempt: attempt, holdsBarrier: holdsBarrier,
+                                immediate: immediate, pending: pending, switches: switches, admission: admission,
+                                enterDurable: { gate.enterDurablePhase(token) },
+                                pickerCheck: { service.isCurrent(intent, stored: $0, epoch: change.epoch, projected: $1) })
+                        }
+                    } catch let refusal as PickerService.Refusal {
+                        return .refused("Picker authorization changed", code: refusal.code.rawValue)
+                    }
+                }
+                @MainActor func decide() throws -> SectionOutcome {
+                    try Self.decisionAndEffects(change, attempt: attempt, holdsBarrier: holdsBarrier, immediate: immediate,
+                        pending: pending, switches: switches, admission: admission,
+                        enterDurable: { gate.enterDurablePhase(token) })
+                }
+                if change.siwc?.kind == .sharedSwitch {
+                    return try SIWCSharedSwitch.withRosterLocked(decide)
+                }
+                return try decide()
+              }
               }
             }
-            gate.setCancelHandler(token) { locked.cancel() }
+            gate.setCancelHandler(token) { phone?.cancelled.revoke(); locked.cancel() }
             section = try await locked.value
         } catch is ShareLockBusy {
             ticket?.abort()
@@ -515,6 +945,7 @@ final class SettingsWriter {
             var r = SettingsCommitResult.refused(error is CancellationError
                 ? (gate.admissionClosedReason ?? "cancelled; nothing was saved") : "\(error.localizedDescription)")
             if error is CancellationError { r.code = "admission" }
+            if error is ProviderAccounts.Busy { r.code = "busy" }
             // A lock that could not be taken: nothing was evaluated.
             r.preDecision = !reached.value
             return .finished(r, routeChanged: false, wrote: false)
@@ -528,13 +959,16 @@ final class SettingsWriter {
             var r = SettingsCommitResult.refused(why)
             r.code = code
             return .finished(r, routeChanged: false, wrote: false)
-        case .failed(let why):
+        case .failed(let why, let code):
             ticket?.abort()
-            Self.finishAttempt(attempt, change: change, pending: pending, state: "failed", message: why)
-            return .finished(SettingsCommitResult(state: .error, message: why), routeChanged: false, wrote: false)
+            if phone == nil { Self.finishAttempt(attempt, change: change, pending: pending, state: "failed", message: why) }
+            var r = SettingsCommitResult(state: .error, message: why)
+            r.code = code
+            return .finished(r, routeChanged: false, wrote: false)
         case .uncertain(let why):
             ticket?.abort()
-            return .finished(SettingsCommitResult(state: .uncertain, message: why), routeChanged: true, wrote: true)
+            let written = phone == nil || phone?.wrote == true
+            return .finished(SettingsCommitResult(state: .uncertain, message: why), routeChanged: written, wrote: written)
         case .partial(let why):
             if let ticket { if IdentityChange.processMode == .assistant { IdentityChange.deferFinish(ticket) } else { ticket.finish() } }
             Self.finishAttempt(attempt, change: change, pending: pending, state: "partial", message: why)
@@ -556,7 +990,7 @@ final class SettingsWriter {
             if let op = change.siwc, op.kind == .reactivate {
                 SIWCPlanState.userAction(SIWCStore(directory: URL(fileURLWithPath: op.store)), clientId: op.clientId)
             }
-            if pending == nil, change.hasAuthEffect {
+            if phone == nil, pending == nil, change.hasAuthEffect || change.pickerIntent != nil {
                 Self.finishAttempt(attempt, change: change, pending: nil, state: "applied", message: nil)
             }
             var reply = change.replyObject ?? ["schema": SetupAPICore.schemaVersion, "ok": true]
@@ -572,7 +1006,7 @@ final class SettingsWriter {
                               state: String, message: String?) {
         guard pending == nil else { return }
         _ = try? SettingsPendingStore.update { doc in
-            guard doc.attempts.removeValue(forKey: attempt) != nil else { return }
+            guard doc.attempts[attempt]?.phonePicker == nil, doc.attempts.removeValue(forKey: attempt) != nil else { return }
             doc.appendResult(.init(ticket: nil, clientRequestId: change.id, category: change.category, label: change.label,
                                    state: state, message: message, at: Date()))
         }
@@ -590,6 +1024,25 @@ final class SettingsWriter {
     }
 
     struct ShareLockBusy: Error {}
+
+    /// The list of assistants is the last lock of a shared switch, taken
+    /// under the sign-in lock and never waited for there. While somebody
+    /// uses the list, every lock is given back, and the next try decides
+    /// from the beginning with the list as it is then.
+    private static func retryingRoster(_ reached: DecisionReached,
+                                       _ attempt: @MainActor () async throws -> SectionOutcome) async throws -> SectionOutcome {
+        var end: TimeInterval?
+        while true {
+            do { return try await attempt() } catch is SIWCSharedSwitch.RosterBusy {
+                reached.value = false
+                let now = ProcessInfo.processInfo.systemUptime
+                let last = end ?? now + AssistantChanges.lockSeconds
+                guard now < last else { throw ShareLockBusy() }
+                end = last
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
 
     /// `ChatGPTShare.takeLock` polls synchronously; this takes the same lock
     /// with non-blocking attempts and cancellable sleeps, within the same
@@ -680,12 +1133,34 @@ final class SettingsWriter {
         authStoreForTesting?(path) ?? SubscriptionAuthStore(directory: URL(fileURLWithPath: path, isDirectory: true))
     }
 
+    /// Takes back the note of an attempt that has written nothing at all.
+    nonisolated private static func forget(_ attempt: String) -> Bool {
+        do {
+            try SettingsPendingStore.update { (doc: inout SettingsPendingStore.Document) -> Void in doc.attempts[attempt] = nil }
+            return true
+        } catch { return false }
+    }
+
     /// Steps 7–8: the decision point and the durable effects, inside ONE
     /// synchronous secrets-lock section (no await).
-    nonisolated static func decisionAndEffects(_ change: PreparedChange, attempt: String, holdsBarrier: Bool, immediate: Bool,
+    nonisolated private static func decisionAndEffects(_ change: PreparedChange, attempt: String, holdsBarrier: Bool, immediate: Bool,
                                    pending: (category: String, ticket: String)?, switches: SettingsToolSwitches,
-                                   admission: () -> String?, enterDurable: () -> Void) throws -> SectionOutcome {
+                                   admission: () -> String?, enterDurable: () -> Void,
+                                   pickerCheck: (([String: String], [String: String]) -> Bool)? = nil) throws -> SectionOutcome {
         try KeychainHelper.withStoreLock { holding -> SectionOutcome in
+            try decisionHolding(holding, change, attempt: attempt, holdsBarrier: holdsBarrier, immediate: immediate,
+                                pending: pending, switches: switches, admission: admission,
+                                enterDurable: enterDurable, pickerCheck: pickerCheck)
+        }
+    }
+
+    nonisolated private static func decisionHolding(_ holding: KeychainHelper.StoreLockHolding,
+                                   _ change: PreparedChange, attempt: String, holdsBarrier: Bool, immediate: Bool,
+                                   pending: (category: String, ticket: String)?, switches: SettingsToolSwitches,
+                                   admission: () -> String?, enterDurable: () -> Void,
+                                   pickerCheck: (([String: String], [String: String]) -> Bool)?,
+                                   phone: PhonePickerReservation? = nil,
+                                   check: () throws -> Void = {}) throws -> SectionOutcome {
             // 7. Decision point — write-free.
             let epoch: Int
             do { epoch = try ReplacementEpoch.read() } catch { return .refused("\(error)") }
@@ -695,11 +1170,25 @@ final class SettingsWriter {
             guard change.validFormat else { return .refused("Malformed settings change.", code: "conflict") }
             if let provider = change.routePickerProvider {
                 let doc = try SettingsPendingStore.read()
+                if let intent = change.pickerIntent {
+                    guard doc.callerRequests?.contains(where: { $0.id == change.id && $0.digest == intent.digest }) == true,
+                          pending == nil || doc.picker?.id == change.id,
+                          pickerCheck != nil else { return .refused("Selection changed", code: "stale") }
+                }
                 if let pending {
                     guard let claim = doc.slots[pending.category]?.active, claim.ticket == pending.ticket,
                           claim.attempt == attempt, claim.change.id == change.id else {
                         return .refused(pickerPendingMessage, code: "conflict")
                     }
+                    #if os(macOS) && SWIFT_PACKAGE
+                    if let op = change.pickerIntent?.operation, op.target.key == nil {
+                        let original = SettingsPendingStore.Staged(ticket: claim.ticket, change: claim.change, stagedAt: claim.claimedAt)
+                        guard claim.state == "claimed", claim.change.requestDigest == change.requestDigest,
+                              claim.change.storeDigest == change.storeDigest, claim.change.epoch == change.epoch,
+                              HostLocalPicker.matches(original, in: doc, scope: .init(computer: op.computer, target: op.target))
+                        else { return .refused(pickerPendingMessage, code: "admission") }
+                    }
+                    #endif
                 } else if !doc.slots.values.allSatisfy(\.isEmpty) {
                     return .refused(pickerPendingMessage, code: "conflict")
                 }
@@ -719,11 +1208,17 @@ final class SettingsWriter {
                 return .refused(refused.message, code: refused.code)
             }
             var conflicts: [String] = []
+            if ProviderAccounts.enabled, change.storeDigest == nil {
+                // Older pending edits only guarded the individual key. They
+                // cannot safely take ownership of an entire service group.
+                let required = CredentialCatalog.Service.dependencies(of: change.touchedKeys)
+                conflicts.append(contentsOf: required.subtracting(change.expected.keys))
+            }
             for (key, digest) in change.expected where SettingsDigest.of(current[key]) != digest { conflicts.append(key) }
-            if let digest = change.storeDigest, SettingsDigest.ofStore(current) != digest, conflicts.isEmpty {
+            if let digest = change.storeDigest, change.storeState(current) != digest, conflicts.isEmpty {
                 conflicts.append("other settings")
             }
-            if let digest = change.routeDigest, SettingsKeyRoles.routeDigest(current) != digest, conflicts.isEmpty {
+            if let digest = change.routeDigest, change.routeState(current) != digest, conflicts.isEmpty {
                 conflicts.append("other settings")
             }
             guard conflicts.isEmpty else { return .refused(conflictMessage(conflicts.sorted()), code: "conflict") }
@@ -816,7 +1311,12 @@ final class SettingsWriter {
                     guard SIWCSettingsOp.reactivation(stored: current) == op else {
                         return .refused(ChatGPTRoute.chooseAgainMessage, code: "conflict")
                     }
-                case .activate:
+                case .activate, .sharedSwitch:
+                    guard op.store == SubscriptionSharing.storeDirectory(stored: current).standardizedFileURL.path,
+                          op.kind != .sharedSwitch || (change.touchedKeys.isEmpty && !change.wipeAgentMailInstall && change.webBackendMirror == nil &&
+                              change.subscriptionExpectations.isEmpty && change.category == "ai") else {
+                        return .refused(SIWCSharedSwitch.refusal.message, code: "conflict")
+                    }
                     do { siwcPlan = try SIWCActivationPlan.decide(op, attempt: attempt) }
                     catch { return .refused((error as? SIWCError)?.message ?? error.localizedDescription, code: "conflict") }
                 }
@@ -838,10 +1338,11 @@ final class SettingsWriter {
             }
             var projected = current
             for (k, v) in secretsDelta { if let v { projected[k] = v } else { projected.removeValue(forKey: k) } }
+            projected = try holding.prepared(projected)
             var factsOld = change.subscription == nil ? SubscriptionRouteFacts.absent : SubscriptionRouteFacts(oldAuth)
             var factsNew = change.subscription == nil ? SubscriptionRouteFacts.absent : SubscriptionRouteFacts(newAuth)
             if let siwcPlan { factsOld = .siwcOnly(siwcPlan.factsOld); factsNew = .siwcOnly(siwcPlan.factsNew) }
-            let routeChanged = RouteSnapshot.of(stored: current, subscription: factsOld, switches: switches)
+            let routeChanged = change.siwc?.kind == .sharedSwitch || RouteSnapshot.of(stored: current, subscription: factsOld, switches: switches)
                 != RouteSnapshot.of(stored: projected, subscription: factsNew, switches: switches)
             // Phone polish §1.4, enforcement point 1: a running Briglia never
             // lets the last usable provider go (menu, setup-api, phone
@@ -858,7 +1359,7 @@ final class SettingsWriter {
             if let guardValue = change.telegramRemoveGuard, let refused = guardValue.wayRefusal(projected: projected, current: current) {
                 return .refused(refused.message, code: refused.code)
             }
-            if routeChanged && !holdsBarrier && !immediate { return .needsBarrier }
+            if (routeChanged || change.pickerIntent != nil) && !holdsBarrier && !immediate { return .needsBarrier }
 
             // The last write-free act. A caller whose cancellation arrives on
             // another thread (the Telegram pairing step of a managing
@@ -866,13 +1367,17 @@ final class SettingsWriter {
             // to this look saves nothing, and one that comes after it finds
             // the batch being written.
             Self.beforeLastLookForTesting?()
+            if change.pickerIntent != nil {
+                guard pickerCheck?(current, projected) == true else { return .refused("Selection changed", code: "stale") }
+                if let why = admission() { return .refused(why, code: "admission") }
+            }
             if let why = Self.lastLookBeforeDurable?() { return .refused(why, code: "admission") }
             // 8. Durable effects, in order. After 8.1 nothing restarts.
             enterDurable()
-            let journal = change.hasAuthEffect || pending != nil
+            let journal = change.hasAuthEffect || pending != nil || change.pickerIntent != nil
             let category = pending?.category ?? change.category
             if journal {
-                let record = SettingsPendingStore.Attempt(
+                var record = SettingsPendingStore.Attempt(
                     attempt: attempt, operation: pending == nil ? "commit" : "pending-apply", category: category,
                     ticket: pending?.ticket, clientRequestId: change.id, label: change.label,
                     authEffect: change.subscription != nil, authKind: change.subscription?.kind.rawValue ?? (change.siwc.map { "siwc-" + $0.kind.rawValue }),
@@ -881,9 +1386,29 @@ final class SettingsWriter {
                     projectedEvidence: newAuth.map { SettingsPendingStore.AuthEvidence($0) },
                     secretsKeys: change.touchedKeys.sorted(), steps: ["intent"], direction: nil, retirement: nil,
                     startedAt: Date(), siwcEffects: siwcPlan?.effects)
+                record.phonePicker = phone?.binding
                 do {
-                    try SettingsPendingStore.update { doc in doc.attempts[attempt] = record }
+                    try SettingsPendingStore.update { doc in
+                        // Keep the marker of an unconfirmed phone attempt
+                        // until exclusive recovery can classify it.
+                        guard !doc.attempts.values.contains(where: { $0.category == category && $0.phonePicker != nil })
+                        else { throw PhonePrivateFile.Unknown() }
+                        try phone?.begin(in: &doc, attempt: attempt, ticket: pending?.ticket)
+                        try check()
+                        doc.attempts[attempt] = record
+                        if let intent = change.pickerIntent {
+                            doc.picker = PickerReceipt(id: change.id, body: intent.body)
+                        }
+                    }
                 } catch {
+                    if phone != nil {
+                        // A rename might already be visible. Only an absent
+                        // intent permits the caller to record a refusal.
+                        if let doc = try? SettingsPendingStore.serializedRead(), doc.attempts[attempt] == nil {
+                            return .refused("Selection not admitted", code: "admission")
+                        }
+                        return .uncertain("The selection could not be confirmed.")
+                    }
                     return .refused("The settings change couldn't be recorded (\(error)); nothing was saved.")
                 }
                 do { try afterIntentForTesting?() } catch { return .failed("interrupted before saving (\(error))") }
@@ -928,6 +1453,12 @@ final class SettingsWriter {
                 authWritten = true
                 authNote = "Sign in with ChatGPT login activated"
                 SettingsSupersede.subscriptionChanged(store: op.store, excludingAttempt: attempt)
+                // The pointer and approval are one complete journaled effect.
+                // Even this assistant follows lazily. No secrets step or marker.
+                if op.kind == .sharedSwitch {
+                    return .done(routeChanged: true, wroteSecrets: false, authWritten: true,
+                                 note: unconfirmed ? "saved; the disk did not confirm the write is durable" : nil)
+                }
                 do { try afterAuthWriteForTesting?() } catch {
                     return .partial("partly applied: ChatGPT login \(authNote ?? "changed"); settings not saved")
                 }
@@ -941,8 +1472,15 @@ final class SettingsWriter {
                 unconfirmed = true
             } catch {
                 if authWritten { return .partial("partly applied: ChatGPT login \(authNote ?? "changed"); settings not saved (\(error.localizedDescription))") }
-                return .failed("interrupted before saving: \(error.localizedDescription)")
+                // Another assistant has its settings in hand, and nothing at
+                // all was saved. A change that has waited goes on waiting:
+                // without its note in the journal it is put back.
+                if error is ProviderAccounts.Busy, pending != nil, phone == nil, forget(attempt) {
+                    return .refused(error.localizedDescription, code: "busy")
+                }
+                return .failed("interrupted before saving: \(error.localizedDescription)", code: error is ProviderAccounts.Busy ? "busy" : nil)
             }
+            if phone != nil && unconfirmed { return .uncertain("The selection could not be confirmed.") }
             do { try afterSecretsWriteForTesting?() } catch { return .done(routeChanged: routeChanged, wroteSecrets: true, authWritten: authWritten, note: nil) }
             if journal {
                 _ = try? SettingsPendingStore.update { doc in
@@ -955,7 +1493,6 @@ final class SettingsWriter {
             }
             return .done(routeChanged: routeChanged, wroteSecrets: holding.wrote, authWritten: authWritten,
                          note: unconfirmed ? "saved; the disk did not confirm the write is durable" : nil)
-        }
     }
 }
 
@@ -1008,12 +1545,10 @@ enum SettingsSupersede {
     static func invalidation(_ keys: Set<String>, after: [String: String]) -> ((PreparedChange) -> Bool)? {
         let relevant = keys.filter { !$0.hasPrefix(SettingsWriter.attemptMarkerPrefix) }
         guard !relevant.isEmpty else { return nil }
-        let routeAfter = SettingsKeyRoles.routeDigest(after)
-        let storeAfter = SettingsDigest.ofStore(after)
         return { change in
             if !relevant.isDisjoint(with: Set(change.expected.keys).union(change.touchedKeys)) { return true }
-            if let basis = change.storeDigest, storeAfter != basis { return true }
-            if let basis = change.routeDigest { return routeAfter != basis }
+            if let basis = change.storeDigest, change.storeState(after) != basis { return true }
+            if let basis = change.routeDigest { return change.routeState(after) != basis }
             return false
         }
     }
@@ -1180,6 +1715,7 @@ enum SettingsSupersede {
     }
 
     private static func applyDrops(_ invalidated: (PreparedChange) -> Bool) throws {
+        var choice = false
         try SettingsPendingStore.update { doc in
             for (category, var slot) in doc.slots {
                 guard let staged = slot.staged, invalidated(staged.change) else { continue }
@@ -1188,8 +1724,10 @@ enum SettingsSupersede {
                 doc.appendResult(.init(ticket: staged.ticket, clientRequestId: staged.change.id, category: category,
                                        label: staged.change.label, state: "dropped",
                                        message: SettingsWriter.supersededMessage, at: Date()))
+                if staged.change.pickerIntent != nil { choice = true }
                 onDropForTesting?(staged.ticket)
             }
         }
+        if choice { SettingsWriter.noteDropped(.pickerRefusal(.stale)) }
     }
 }

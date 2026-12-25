@@ -127,11 +127,17 @@ enum AgentServiceSupport {
     /// the profile id. Default keeps `briglia.service` exactly.
     static let templateUnitName = "briglia@.service"
     static func extraUnitName(_ profile: String) -> String { "briglia@\(profile).service" }
+    /// The service of the assistant this process belongs to. `userUnitName`
+    /// is only the first assistant's: whatever starts, stops or checks "this
+    /// Briglia" uses this one.
+    static var ownUnitName: String {
+        AssistantProfile.isDefault ? userUnitName : extraUnitName(AssistantProfile.selectedName)
+    }
 
     /// The template passes `--profile %i` in argv (never only in the
     /// environment: an older binary then fails to parse instead of acting on
-    /// default's data, §13). While assistants are experimental the unit also
-    /// carries the experimental switch.
+    /// default's data, §13). The unit keeps the old experimental switch, so
+    /// that going back to an older release still starts this assistant.
     static func templateUnitText(adaPath: String, home: String) -> String {
         let binDir = (adaPath as NSString).deletingLastPathComponent
         return """
@@ -160,7 +166,89 @@ enum AgentServiceSupport {
         userUnitDirectory(home: home) + "/" + templateUnitName
     }
 
+    // MARK: A service of its own for another assistant
+
+    /// Who runs another assistant just now.
+    enum RunBy: Equatable { case nobody, itsService, firstAssistant, terminal, notKnown }
+
+    static func runBy(_ profile: String, paths: AssistantRegistry.Paths = .live, runner: Runner) -> RunBy {
+        guard let record = ExtrasRunner.registry(paths)?.record(profile),
+              let users = try? ExtrasRunner.assistants(base: paths.root, components: ["members", profile, record.generation]),
+              let dir = try? ExtrasRunner.directory(paths) else { return .notKnown }
+        do {
+            // Also one that the first assistant is just starting.
+            if let worker = try ExtrasRunner.workers(in: dir)?[profile]?.worker, !worker.gone { return .firstAssistant }
+        } catch { return .notKnown }
+        if users.isEmpty { return .nobody }
+        // "Active" would also be a service that waits for the one in a terminal.
+        let shown = runner("systemctl", ["--user", "show", "-p", "MainPID", "--value", extraUnitName(profile)])
+        guard shown.status == 0, let pid = Int32(shown.output) else { return .notKnown }
+        return users.contains { $0.sidecar?.pid == pid } ? .itsService : .terminal
+    }
+
+    /// A service for an assistant that runs already would only start, find it
+    /// in use and end, again and again. Nil: nothing speaks against it.
+    /// `done`: everything is as the person wants it.
+    static func obstacle(_ by: RunBy, name: String, firstHasService: Bool, language: String) -> (text: String, done: Bool)? {
+        func say(_ en: String, _ it: String) -> String { language == "it" ? it : en }
+        switch by {
+        case .nobody, .itsService: return nil
+        case .firstAssistant:
+            let hint = firstHasService ? "" : say(" To start both with the computer, run `briglia service install`.",
+                                                  " Per avviarli entrambi con il computer esegui `briglia service install`.")
+            return (say("\(name) is already on, and the first assistant looks after it. Nothing was changed.",
+                        "\(name) è già acceso e se ne occupa il primo assistente. Non è stato cambiato nulla.") + hint, true)
+        case .terminal:
+            return (say("\(name) is open in a terminal. Nothing was changed. Close it there, then try again.",
+                        "\(name) è aperto in un terminale. Non è stato cambiato nulla. Chiudilo lì, poi riprova."), false)
+        case .notKnown:
+            return (say("Couldn’t check whether \(name) is running. Nothing was changed. Try again in a moment.",
+                        "Impossibile verificare se \(name) è acceso. Non è stato cambiato nulla. Riprova tra un momento."), false)
+        }
+    }
+
+    /// `kept`: nothing had to be done. `failed` without a text: the
+    /// installation has already said why.
+    enum OwnService: Equatable { case installed, kept(String), failed(String?) }
+
+    static func giveOwnService(obstacle: (text: String, done: Bool)?, install: () -> Bool, turnOn: () throws -> Void) -> OwnService {
+        if let obstacle { return obstacle.done ? .kept(obstacle.text) : .failed(obstacle.text) }
+        guard install() else { return .failed(nil) }
+        do { try turnOn() } catch { return .failed("\(error)") }
+        return .installed
+    }
+
+    /// The service runs it, so it is on. Phones can't use one that is off.
+    static func saveOn(_ profile: String, language: String, paths: AssistantRegistry.Paths = .live) throws {
+        do {
+            guard try AssistantRegistry.read(paths)?.record(profile)?.autostart != true else { return }
+            try AssistantControl.setAutostart(profile, true, language: language, registryPaths: paths)
+        } catch {
+            throw AssistantControl.ControlError(language == "it"
+                ? "Il servizio è avviato, ma non è stato possibile salvare che l’assistente è acceso (\(error)). Accendilo in `briglia menu`."
+                : "The service is running, but it couldn’t be saved that the assistant is on (\(error)). Turn it on in `briglia menu`.")
+        }
+    }
+
     #if os(Linux)
+    /// Of the assistant this process belongs to, not the first one.
+    static func ownServiceObstacle(_ language: String) -> (text: String, done: Bool)? {
+        obstacle(runBy(AssistantProfile.selectedName, runner: run), name: AssistantName.current(),
+                 firstHasService: run("systemctl", ["--user", "is-enabled", userUnitName]).output == "enabled", language: language)
+    }
+
+    static func installOwnService(_ language: String) -> OwnService {
+        let profile = AssistantProfile.selectedName
+        return giveOwnService(obstacle: ownServiceObstacle(language), install: { installExtraService(profile) },
+                              turnOn: { try saveOn(profile, language: language) })
+    }
+
+    static var ownUnitInstalled: Bool {
+        guard AssistantProfile.isDefault else { return ExtrasBoot.serviceOwns(AssistantProfile.selectedName) }
+        return FileManager.default.fileExists(
+            atPath: userUnitDirectory(home: FileManager.default.homeDirectoryForCurrentUser.path) + "/" + userUnitName)
+    }
+
     /// Install (or refresh) the template and enable `briglia@<profile>`.
     static func installExtraService(_ profile: String) -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -171,10 +259,15 @@ enum AgentServiceSupport {
         guard installExtraUnit(profile, adaPath: adaExecutablePath(), home: home, others: AssistantProfile.listExtras().filter { $0 != profile }, runner: run) else {
             return false
         }
-        if !lingerEnabled() {
-            print("  ⚠ linger is off — enable it once from the default assistant (`briglia service install`) or: sudo loginctl enable-linger \(NSUserName())")
-        }
         return true
+    }
+
+    /// Without linger the user's services end with the login.
+    static func lingerNote(_ language: String) -> String? {
+        if lingerEnabled() { return nil }
+        let command = "sudo loginctl enable-linger \(NSUserName())"
+        return language == "it" ? "Si spegne quando esci da questo computer. Per lasciarlo acceso esegui una volta: \(command)"
+            : "It turns off when you log out of this computer. To keep it on, run this once: \(command)"
     }
 
     #endif
@@ -330,9 +423,8 @@ enum AgentServiceSupport {
     }
 
     static func systemdUserSessionAvailable() -> Bool {
-        run("systemctl", ["--user", "is-system-running"]).status != 127
-            && !run("systemctl", ["--user", "show-environment"]).output
-                .contains("Failed to connect to bus")
+        // Its words when there is none differ between versions of systemd.
+        run("systemctl", ["--user", "show-environment"]).status == 0
     }
 
     static func lingerEnabled() -> Bool {
@@ -492,20 +584,24 @@ struct ServiceInstall: AsyncParsableCommand {
         try IdentityMigration.gateMutatingEntry()
         #if os(Linux)
         if AssistantProfile.isExtra {
-            guard TelegramConfig.isConfigured else {
-                print("✖ This assistant has no Telegram bot yet; set one up first.")
+            let language = MenuEnvironment.defaultLanguage()
+            switch AgentServiceSupport.installOwnService(language) {
+            case .installed: break
+            case .kept(let why):
+                print(why)
+                return
+            case .failed(let why):
+                if let why { print("✖ " + why) }
                 throw ExitCode(1)
             }
-            print("Installing the background service for this assistant…")
-            guard AgentServiceSupport.installExtraService(AssistantProfile.selectedName) else { throw ExitCode(1) }
+            if let note = AgentServiceSupport.lingerNote(language) { print("  ⚠ " + note) }
             print("\nDone. Logs: journalctl --user -u \(AgentServiceSupport.extraUnitName(AssistantProfile.selectedName)) -f")
             return
         }
-        guard TelegramConfig.isConfigured else {
-            print("""
-            ✖ The service runs `briglia daemon`, which needs the Telegram channel.
-              Run `briglia setup` and complete the Telegram step first.
-            """)
+        guard TelegramConfig.reachable() else {
+            print(MenuEnvironment.defaultLanguage() == "it"
+                ? "✖ Nulla è ancora collegato a Briglia: in background nessuno potrebbe scrivergli.\n  Prima collega Telegram (`briglia setup`) o il telefono (`briglia menu`)."
+                : "✖ Nothing is connected to Briglia yet: in the background nobody could write to it.\n  Connect Telegram (`briglia setup`) or a phone (`briglia menu`) first.")
             throw ExitCode(1)
         }
         print("Installing the Briglia background service…")
@@ -687,6 +783,18 @@ struct ServiceSelftest: AsyncParsableCommand {
               AgentServiceSupport.installSteps(oldText: "a", newText: "b", wasActive: false, unit: u) == [["--user", "enable", "--now", u]])
         try installerChecks(check)
 
+        // 1c. Each assistant has its own service, and only the first one has
+        // Start and Stop on its page.
+        check("own service: the first assistant's is briglia.service, and its page has Start and Stop",
+              AgentServiceSupport.ownUnitName == "briglia.service" && !MenuChild.ofAnother)
+        AssistantProfile.select("work")
+        let own = AgentServiceSupport.ownUnitName, ofAnother = MenuChild.ofAnother
+        AssistantProfile.select(AssistantProfile.defaultName)
+        check("own service: another assistant's is briglia@<id>.service", own == "briglia@work.service")
+        check("own page: another assistant that shows its settings itself is not the first one", ofAnother)
+
+        try ownServiceChecks(check)
+
         // 2. Wakelock unit text.
         let wl = AgentServiceSupport.wakelockUnitText()
         check("wakelock unit: gated on the sysfs interface",
@@ -803,5 +911,83 @@ extension ServiceSelftest {
               ok5 && !template.contains(PhoneExperiment.key)
                 && extra.actions == [["--user", "daemon-reload"], ["--user", "enable", "--now", AgentServiceSupport.extraUnitName("a")]]
                 && !extra.calls.contains { $0.count >= 2 && $0[1] == "restart" })
+    }
+}
+
+extension ServiceSelftest {
+    /// `service install` and setup of another assistant, with a private list
+    /// of assistants, a fake systemctl and nothing started.
+    func ownServiceChecks(_ check: (String, Bool) -> Void) throws {
+        typealias Support = AgentServiceSupport
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-own-service-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AssistantRegistry.Paths(root: root)
+        try PrivateStorage.ensureDirectory(root)
+        let main = AssistantRegistry.newRecord(name: "default", displayName: "Main")
+        var work = AssistantRegistry.newRecord(name: "work", displayName: "Work")
+        work.autostart = false
+        try AssistantRegistry.write(.init(version: 1, records: [main, work]), paths)
+        let folder = try ExtrasRunner.directory(paths)
+        func by(service pid: String = "0") -> Support.RunBy {
+            Support.runBy("work", paths: paths) { _, args in
+                (0, args == ["--user", "show", "-p", "MainPID", "--value", "briglia@work.service"] ? pid : "")
+            }
+        }
+        func on() -> Bool? { ExtrasRunner.registry(paths)?.record("work")?.autostart }
+        var steps: [String] = []
+        func install(_ by: Support.RunBy, firstHasService: Bool = false, language: String = "en", works: Bool = true) -> Support.OwnService {
+            steps = []
+            return Support.giveOwnService(
+                obstacle: Support.obstacle(by, name: "Work", firstHasService: firstHasService, language: language),
+                install: { steps.append("install"); return works },
+                turnOn: { steps.append("on"); try Support.saveOn("work", language: language, paths: paths) })
+        }
+
+        let off = by()
+        let broken = install(off, works: false)
+        check("own service: a failed installation leaves the assistant off", off == .nobody && broken == .failed(nil) && steps == ["install"] && on() == false)
+        let installed = install(off)
+        check("own service: an assistant that is off gets its service, and is saved as on after that",
+              installed == .installed && steps == ["install", "on"] && on() == true)
+
+        // This process stands for the assistant that runs.
+        let leases = try UpgradeFiles.folder(root.appendingPathComponent("members/work/\(work.generation)"), create: true)
+        let id = UUID().uuidString
+        let side = MemberLease.Sidecar(role: "assistant", coordinator: false, recovery: false, pid: getpid(),
+                                       processStartTime: ProcessIdentity.selfStartTime, incarnation: "", releaseSequence: 0,
+                                       sessionKind: "chat", profile: "work", executable: "")
+        try leases.replace("\(id).json", with: JSONEncoder().encode(side))
+        guard case .acquired(let lease) = leases.lockOutcome("\(id).lock", waitSeconds: 0, create: true) else {
+            return check("own service: fixture", false)
+        }
+        defer { lease.release() }
+        let terminal = by()
+        let open = install(terminal)
+        check("own service: an assistant that is open in a terminal gets none, and the text says to close it",
+              terminal == .terminal && open == .failed("Work is open in a terminal. Nothing was changed. Close it there, then try again.") && steps.isEmpty)
+        let again = by(service: String(getpid()))
+        check("own service: one that its own service runs can be installed again", again == .itsService && install(again) == .installed)
+        check("own service: without an answer from systemd it isn't called open in a terminal", by(service: "") == .notKnown)
+
+        let ticket = ExtrasRunner.Ticket(scope: ExtrasRunner.ownScope(main.generation), runner: HostContext.newInstanceID(),
+                                         mainGeneration: main.generation, profile: "work", generation: work.generation,
+                                         id: HostContext.newInstanceID())
+        let worker = ExtrasRunner.Worker(pid: getpid(), start: ProcessIdentity.selfStartTime, instance: HostContext.newInstanceID())
+        try folder.replace(ExtrasRunner.ledger, with: JSONEncoder().encode(["work": ExtrasRunner.Slot(ticket: ticket, worker: worker)]))
+        let first = by()
+        let text = "Work is already on, and the first assistant looks after it. Nothing was changed."
+        let testo = "Work è già acceso e se ne occupa il primo assistente. Non è stato cambiato nulla."
+        let kept = install(first, firstHasService: true) == .kept(text) && steps.isEmpty
+            && install(first, firstHasService: true, language: "it") == .kept(testo) && steps.isEmpty
+        let hinted = install(first) == .kept(text + " To start both with the computer, run `briglia service install`.") && steps.isEmpty
+            && install(first, language: "it") == .kept(testo + " Per avviarli entrambi con il computer esegui `briglia service install`.") && steps.isEmpty
+        check("own service: an assistant that the first one runs gets none, and nothing is missing", first == .firstAssistant && kept)
+        check("own service: only without a service of the first assistant the text names it", hinted)
+
+        try folder.replace(ExtrasRunner.ledger, with: Data("{".utf8))
+        let unread = by()
+        let unclear = install(unread)
+        check("own service: if it can't be checked whether the assistant runs, none is installed",
+              unread == .notKnown && unclear == .failed("Couldn’t check whether Work is running. Nothing was changed. Try again in a moment.") && steps.isEmpty)
     }
 }

@@ -56,13 +56,17 @@ final class ProfileHarness {
     static let exeName = "briglia-mw-profiles"
     static let suitePrefix = "briglia-mw-profiles-"
 
-    init(only: String?) throws {
+    /// `connecting`: the assistants connect to each other. Their sockets
+    /// need a short path, and macOS can report another name for a program
+    /// that is only linked, so this one is a copy.
+    /// `apart`: the program is in a folder of its own.
+    init(only: String?, connecting: Bool = false, apart: Bool = false) throws {
         self.only = only
         let fm = FileManager.default
         // Canonical (symlink-free) scratch root, so path expectations hold
         // whether the temporary directory is /tmp, /var/folders or /private/….
-        root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
-            .appendingPathComponent("briglia-pst-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        root = try (connecting ? SelftestOwnerImage.phoneParent() : URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath())
+            .appendingPathComponent("\(connecting ? "phone" : "briglia-pst")-\(UUID().uuidString.prefix(8))", isDirectory: true)
         let home = root.appendingPathComponent("home", isDirectory: true)
         for sub in ["home", "tmp", "landing"] {
             try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
@@ -76,16 +80,22 @@ final class ProfileHarness {
         e.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
         e["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         e[AssistantProfile.experimentalKey] = "1"
+        // `profiles add` leaves the new assistant off.
+        e["BRIGLIA_TEST_ADD_ONLY"] = "1"
         e[LandingZone.testRootKey] = root.appendingPathComponent("landing").path
         e[TruncationService.testSpillRootKey] = root.appendingPathComponent("tmp").path + "/"
         e[Prefs.testSuitePrefixKey] = Self.suitePrefix
         e.removeValue(forKey: AssistantProfile.environmentKey)
-        env = e
         // The same preference-domain trick as every other stateful selftest:
         // a binary named `briglia` is served the real install's domain.
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
-        exe = root.appendingPathComponent(Self.exeName)
-        if link(source.path, exe.path) != 0 { try fm.copyItem(at: source, to: exe) }
+        let place = apart ? root.appendingPathComponent("program", isDirectory: true) : root
+        try fm.createDirectory(at: place, withIntermediateDirectories: true)
+        exe = place.appendingPathComponent(Self.exeName)
+        if connecting {
+            try SelftestOwnerImage.copy(source, to: exe, environment: &e)
+        } else if link(source.path, exe.path) != 0 { try fm.copyItem(at: source, to: exe) }
+        env = e
         SelftestBundle.linkBeside(exe, source: source)
     }
 

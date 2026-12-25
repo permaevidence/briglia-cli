@@ -1,4 +1,5 @@
 import ArgumentParser
+import BrigliaLink
 import Foundation
 
 // MARK: - `briglia setup`
@@ -566,12 +567,25 @@ struct SetupWizard {
         print("This provider needs an API key — for a keyless local server use the Local option instead.")
         let key = await WizardIO.askSecretValidated(
             "API key",
-            current: KeychainHelper.load(key: ProviderProfiles.customApiKeyKey),
+            current: {
+                let saved = KeychainHelper.loadSnapshot()
+                return ProviderAccounts.same(saved[ProviderProfiles.customBaseURLKey], baseURL)
+                    ? saved[ProviderProfiles.customApiKeyKey] : nil
+            }(),
             probe: { key in
                 if protocolChoice == .responses { return await Probes.responses(baseURL: baseURL, apiKey: key, model: model) }
                 return await Probes.chatCompletion(baseURL: baseURL, apiKey: key, model: model)
             }
         )
+        // With several assistants a save checks a new address. Say so here,
+        // because a failed save ends the whole setup.
+        let saved = KeychainHelper.loadSnapshot()
+        if ProviderAccounts.enabled, !ProviderServers.keySafe(baseURL),
+           !(ProviderAccounts.same(saved[ProviderProfiles.customBaseURLKey], baseURL)
+             && ProviderAccounts.same(saved[ProviderProfiles.customApiKeyKey], key)) {
+            print("  ✖ \(ProviderAccounts.unsafeAddress)")
+            return false
+        }
         let textOnly = !WizardIO.askYesNo("Can this model see images (vision)?", default: true)
         if textOnly { printTextOnlyWarning() }
         saveProfile(.custom, apiKey: key, baseURL: baseURL, model: model,
@@ -789,9 +803,39 @@ struct SetupWizard {
 
     // MARK: Step 5 — name
 
+    /// The first assistant of a new installation. Enter twice keeps Bree.
+    static func askAssistant(io: WizardIO.Terminal = .init()) -> (name: String, character: AssistantCharacter) {
+        let animals: [AssistantCharacter: String] = [.bree: "pony", .ginger: "fox", .tofu: "rabbit", .domino: "panda",
+                                                     .rigatoni: "kitten", .hugo: "elephant", .mango: "duckling", .verdi: "turtle"]
+        let all = AssistantCharacter.allCases
+        io.say("Choose your assistant. You can change the character and the name later.")
+        for (index, character) in all.enumerated() {
+            io.say("  \(index + 1). \(character.suggestedName) (\(animals[character] ?? ""))")
+        }
+        var character: AssistantCharacter?
+        while character == nil {
+            let answer = WizardIO.ask("Character [1]", default: "1", io: io).lowercased()
+            character = Int(answer).flatMap { all.indices.contains($0 - 1) ? all[$0 - 1] : nil } ?? AssistantCharacter(rawValue: answer)
+            if character == nil { io.say("  Type a number from 1 to \(all.count), or press Enter for Bree.") }
+        }
+        let suggested = (character ?? .bree).suggestedName
+        while true {
+            let checked = AssistantName.validate(WizardIO.ask("Its name [\(suggested)]", default: suggested, io: io))
+            if case .valid(let name) = checked { return (name, character ?? .bree) }
+            io.say("  " + AssistantName.invalidMessage(checked))
+        }
+    }
+
     private func stepName() async {
+        // Answers from a script were written without these two questions.
+        if isatty(STDIN_FILENO) == 1, MachineDirectory().firstAssistant()?.isNew == true {
+            let chosen = Self.askAssistant()
+            do { try AssistantName.set(chosen.name, character: chosen.character) } catch {
+                print("  ✖ \(error.localizedDescription)")
+            }
+        }
         let current = KeychainHelper.load(key: KeychainHelper.userNameKey) ?? ""
-        let prompt = current.isEmpty ? "What should Bree call you?" : "What should Bree call you? [\(current)]"
+        let prompt = "What should \(AssistantName.current()) call you?" + (current.isEmpty ? "" : " [\(current)]")
         var name = WizardIO.ask(prompt)
         if name.isEmpty { name = current }
         if !name.isEmpty {
@@ -800,7 +844,8 @@ struct SetupWizard {
         // A name chosen for the assistant (menu, /assistantname; §28.6 S4-P6)
         // is never reset to Bree by this step.
         let assistant = AssistantName.current()
-        if (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if AssistantProfile.isDefault, !CoordinationMode.multi,
+           (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             save(KeychainHelper.assistantNameKey, AssistantName.defaultName)
         }
         print("  ✔ Nice to meet you\(name.isEmpty ? "" : ", \(name)")! I'm \(assistant).")
@@ -912,12 +957,16 @@ struct SetupWizard {
 
     #if os(Linux)
     private func stepService() async {
-        guard TelegramConfig.isConfigured else {
+        guard AssistantProfile.isExtra || TelegramConfig.reachable() else {
             print("""
-              Skipped — the service runs `briglia daemon`, which needs the Telegram
-              channel (previous step). Set it up any time later with:
-                briglia service install
+              Skipped — nobody could write to Briglia in the background yet: neither
+              Telegram (previous step) nor a phone is connected. Set it up later with:
+                \(AssistantProfile.commandPrefix) service install
             """)
+            return
+        }
+        if AssistantProfile.isExtra, let obstacle = AgentServiceSupport.ownServiceObstacle(MenuEnvironment.defaultLanguage()) {
+            print("  " + obstacle.text)
             return
         }
         let isUT = AgentServiceSupport.isUbuntuTouch()
@@ -935,7 +984,16 @@ struct SetupWizard {
             """)
         }
         guard WizardIO.askYesNo("Install and start the service now?", default: isUT) else {
-            print("  Skipped — set it up any time with: briglia service install")
+            print("  Skipped — set it up any time with: \(AssistantProfile.commandPrefix) service install")
+            return
+        }
+        guard AssistantProfile.isDefault else {
+            let language = MenuEnvironment.defaultLanguage()
+            switch AgentServiceSupport.installOwnService(language) {
+            case .installed: if let note = AgentServiceSupport.lingerNote(language) { print("  ⚠ " + note) }
+            case .kept(let why): print("  " + why)
+            case .failed(let why): if let why { print("  ✖ " + why) }
+            }
             return
         }
         _ = AgentServiceSupport.installUserService()

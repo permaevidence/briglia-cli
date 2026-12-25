@@ -810,6 +810,18 @@ public struct PhoneLink {
         _ body: LinkEnvelope.Body, attachedTo: String? = nil, now: LinkTime, entropy: inout some LinkEntropySource,
         itemID chosen: String? = nil, fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil
     ) throws -> [PhoneEffect] {
+        try compose(body, attachedTo: attachedTo, now: now, entropy: &entropy, itemID: chosen,
+                    fileName: fileName, fileClass: fileClass, retryClock: nil)
+    }
+
+    /// For multipart sends, read the same clock that supplied `now` once
+    /// when the transmissions are ready. Only the first retry interval
+    /// starts then. The message and all its parts keep the original time.
+    public mutating func compose(
+        _ body: LinkEnvelope.Body, attachedTo: String? = nil, now: LinkTime, entropy: inout some LinkEntropySource,
+        itemID chosen: String? = nil, fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil,
+        retryClock: (() -> LinkTime)?
+    ) throws -> [PhoneEffect] {
         if case .control = body { throw LinkFailure.transport }
         if let chosen {
             guard LinkText.isToken(chosen, maximumBytes: 64), !document.items.contains(where: { LinkText.same($0.itemID, chosen) }) else {
@@ -818,7 +830,7 @@ public struct PhoneLink {
         }
         return try enqueue(
             body, itemID: chosen ?? LinkHex.encode(entropy.nextBytes(8)), attachedTo: attachedTo, now: now,
-            fileName: fileName, fileClass: fileClass)
+            fileName: fileName, fileClass: fileClass, retryClock: retryClock)
     }
 
     /// A typed request. A mutation without a secret is numbered and kept
@@ -851,7 +863,7 @@ public struct PhoneLink {
 
     private mutating func enqueue(
         _ body: LinkEnvelope.Body, itemID: String, attachedTo: String?, now: LinkTime,
-        fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil
+        fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil, retryClock: (() -> LinkTime)? = nil
     ) throws -> [PhoneEffect] {
         // Nothing is written while erasing is owed: the erase would take
         // it with the old chat.
@@ -900,10 +912,13 @@ public struct PhoneLink {
         }
         next.items += added
         guard save(next) else { throw LinkFailure.storage(.app) }
-        var effects: [PhoneEffect] = []
+        let effects = added.compactMap { transmit($0) }
+        var firstAttempt = now
+        if added.count > 1, effects.count == added.count, let retryClock {
+            firstAttempt = max(now, retryClock())
+        }
         for item in added {
-            attempts[item.number] = (count: 1, at: now)
-            if let effect = transmit(item) { effects.append(effect) }
+            attempts[item.number] = (count: 1, at: firstAttempt)
         }
         return effects
     }

@@ -86,6 +86,7 @@ struct AdaCLI: AsyncParsableCommand {
         // a failed start and not read as a crash.
         if arguments.first(where: { !$0.hasPrefix("-") }) == "daemon", !arguments.contains("--all") {
             HostContext.adopt(headless: true)
+            if AssistantProfile.isExtra { ExtrasWorker.enter() }
         }
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
         // ArgumentParser, before any command touches profile state.
@@ -130,6 +131,7 @@ struct AdaCLI: AsyncParsableCommand {
                       RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, MacAppInstallCommand.self, HTMLPDFCommand.self, HTMLPDFMatrixCommand.self, HTMLPDFSelftest.self, SkillsRequiresSelftest.self, WebKitMatrixCommand.self,
                       OfficeConvertCommand.self,
                       ProfilesCommand.self, WorktreeCommand.self, BoardProbeCommand.self, Stage3ManagerCheckCommand.self, ProfileInitCommand.self, ProfileInfoCommand.self, ProfileIsolationSelftest.self,
+                      ProfileNameMirrorCommand.self,
                       ReleaseIdentityCommand.self, MultiAssistantSelftest.self, AssistantRoomSelftest.self, RoomHistorySelftest.self, MindExportOfflineCommand.self, MemberProbeCommand.self, ManagedBotCommand.self, ManagedBotProbeCommand.self, Stage4Selftest.self, UpgradeReadinessCheckCommand.self, SharedLoginProbeCommand.self],
         defaultSubcommand: Chat.self
     )
@@ -673,7 +675,7 @@ struct Daemon: AsyncParsableCommand {
         abstract: "Run Briglia headless: no local chat, messaging channels (Telegram) only."
     )
 
-    @Flag(name: .customLong("all"), help: .hidden)
+    @Flag(name: .customLong("all"), help: "Run every assistant on this computer that starts by itself, in this window.")
     var all = false
 
     /// With --all: only the extra assistants (the menu's Assistants page
@@ -684,19 +686,37 @@ struct Daemon: AsyncParsableCommand {
     func run() async throws {
         if all {
             // The supervisor (MULTI_ASSISTANT_PLAN §4.3): every assistant
-            // with autostart, in this window. Hidden while experimental.
+            // with autostart, in this window.
             AdaCLI.prepareIO()
-            guard AssistantProfile.experimentalEnabled else {
-                print("✖ Several assistants on one computer are not available in this version yet.")
-                throw ExitCode(2)
-            }
             try AssistantProfile.requireDefault("Run the supervisor without --profile: `briglia daemon --all`.")
             var settings = Supervisor.Settings()
             settings.extrasOnly = extrasOnly
+            if let value = ProcessInfo.processInfo.environment[ExtrasRunner.launchKey] {
+                unsetenv(ExtrasRunner.launchKey)
+                guard extrasOnly else { throw ExitCode(2) }
+                if value == "independent" {
+                    settings.independent = true
+                } else if value == "stdin" {
+                    let data = FileHandle.standardInput.readDataToEndOfFile()
+                    guard let launch = try? JSONDecoder().decode(ExtrasRunner.Launch.self, from: data),
+                          launch.valid, launch.binding != nil else { throw ExitCode(2) }
+                    settings.launch = launch
+                } else {
+                    // Legacy isolated supervisor fixtures.
+                    guard adaCLIVersion.hasSuffix("-dev") else { throw ExitCode(2) }
+                    settings.launch = try JSONDecoder().decode(ExtrasRunner.Launch.self, from: Data(value.utf8))
+                }
+                if let stopped = ProcessInfo.processInfo.environment[Supervisor.stoppedKey] {
+                    unsetenv(Supervisor.stoppedKey)
+                    settings.stopped = stopped.split(separator: ",").map(String.init)
+                }
+            }
             let supervisor = Supervisor(settings: settings)
             if case .refused(let why) = supervisor.acquire() { print("✖ \(why)"); throw ExitCode(1) }
             supervisor.runForever()
         }
+        guard !extrasOnly else { throw ExitCode(2) }
+        ExtrasWorker.checkAdmission()
         SupervisedLog.redirectIfSupervised()
         AdaCLI.prepareIO()
         // Host contract: who started this daemon, and (after an in-place

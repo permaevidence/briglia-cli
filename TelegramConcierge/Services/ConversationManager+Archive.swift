@@ -43,7 +43,7 @@ extension ConversationManager {
                 return (true, receipt)
             } catch {
                 lastError = error
-                print("[ConversationManager] Archive failed (attempt \(attempt)): \(error)")
+                print("[ConversationManager] Archive failed (attempt \(attempt)): \(LogText.reason(error))")
                 if ArchiveError.isDeterministicFailure(error) { break }
                 if attempt < 3 {
                     try? await Task.sleep(nanoseconds: UInt64(5 * attempt) * 1_000_000_000)
@@ -469,7 +469,7 @@ extension ConversationManager {
         for file in files {
             if file.data.count > Self.descriptionMaxFileSizeBytes {
                 fallbackDescriptions[file.filename] = "Large file (\(file.data.count / 1024)KB)"
-                print("[ConversationManager] Skipping \(file.filename) for description: \(file.data.count) bytes exceeds \(Self.descriptionMaxFileSizeBytes) limit")
+                print("[ConversationManager] Skipping a \(LogText.kind(file.filename)) for description: \(file.data.count) bytes exceeds \(Self.descriptionMaxFileSizeBytes) limit")
                 continue
             }
             if file.mimeType.lowercased() == "application/pdf",
@@ -477,7 +477,7 @@ extension ConversationManager {
                doc.pageCount > Self.descriptionMaxPDFPages {
                 if let slicedData = doc.sliceData(pages: 1...Self.descriptionMaxPDFPages) {
                     cappedFiles.append((filename: file.filename, data: slicedData, mimeType: file.mimeType))
-                    print("[ConversationManager] Capped \(file.filename) from \(doc.pageCount) to \(Self.descriptionMaxPDFPages) pages for description")
+                    print("[ConversationManager] Capped a \(LogText.kind(file.filename)) from \(doc.pageCount) to \(Self.descriptionMaxPDFPages) pages for description")
                 } else {
                     fallbackDescriptions[file.filename] = "PDF document (\(doc.pageCount) pages)"
                 }
@@ -513,7 +513,7 @@ extension ConversationManager {
             )
             await FileDescriptionService.shared.saveMultiple(descriptions)
         } catch {
-            print("[ConversationManager] Failed to generate prune-time file descriptions: \(error)")
+            print("[ConversationManager] Failed to generate prune-time file descriptions: \(LogText.reason(error))")
         }
     }
 

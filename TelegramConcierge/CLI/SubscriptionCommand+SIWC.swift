@@ -80,7 +80,7 @@ enum SIWCTerminal {
         private var lines: [String] = []
         func start() {
             let thread = Thread { [weak self] in
-                while let line = readLine(strippingNewline: true) { self?.push(line) }
+                while let line = WizardIO.nextLine() { self?.push(line) }
             }
             thread.start()
         }

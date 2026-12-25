@@ -223,10 +223,10 @@ final class ProjectsZipAutoExtractor {
             try Self.unzipArchive(archiveURL: archiveURL, destinationURL: projectsDirectory)
             try fileManager.removeItem(at: archiveURL)
             failureTimestamps.removeValue(forKey: archiveURL.path)
-            print("[ProjectsZipAutoExtractor] Extracted and removed \(archiveURL.lastPathComponent)")
+            print("[ProjectsZipAutoExtractor] Extracted and removed an archive")
         } catch {
             failureTimestamps[archiveURL.path] = Date()
-            print("[ProjectsZipAutoExtractor] Failed to process \(archiveURL.lastPathComponent): \(error.localizedDescription)")
+            print("[ProjectsZipAutoExtractor] Failed to process an archive: \(LogText.code(error))")
         }
     }
 

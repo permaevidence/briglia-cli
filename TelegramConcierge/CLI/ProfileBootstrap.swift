@@ -55,10 +55,6 @@ enum ProfileBootstrap {
         guard AssistantProfile.isValidName(name), !AssistantProfile.reservedNames.contains(name) else {
             return .failure(Failure(message: unknownMessage(name, available: available(), invalid: true)))
         }
-        guard environment[AssistantProfile.experimentalKey] == "1" else {
-            return .failure(Failure(message:
-                "Assistant profiles are not available in this version yet (profile ‘\(name)’ was requested)."))
-        }
         guard exists(name) else {
             return .failure(Failure(message: unknownMessage(name, available: available(), invalid: false)))
         }

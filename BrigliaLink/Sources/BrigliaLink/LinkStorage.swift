@@ -157,6 +157,7 @@ struct LinkRecord {
 /// One paired phone, as the assistant keeps it.
 struct DeviceRecord: Sendable {
     var key: String
+    let association: LinkAssociation?
     var name: String
     var pairedAt: Int64
     /// Which pairing this is (plan §4.7 item 1).
@@ -179,7 +180,8 @@ struct DeviceRecord: Sendable {
 
     var json: LinkJSON {
         var fields: [LinkJSON.Member] = [
-            .text("key", key), .text("name", name), .number("paired", pairedAt), .number("pairing", pairing),
+            .text("key", key), .text("name", name), .number("paired", pairedAt),
+            .init("pairing", association?.bound(.integer(pairing)) ?? .integer(pairing)),
             .number("counter", counter), .number("acked", acknowledged), .number("floor", floor),
             .number("cutoff", cutoff), .number("wipeAcked", wipeAcknowledged),
         ]
@@ -187,8 +189,9 @@ struct DeviceRecord: Sendable {
         return .object(fields)
     }
 
-    init(key: String, name: String, pairedAt: Int64, pairing: Int64, wipeAcknowledged: Int64) {
+    init(key: String, name: String, pairedAt: Int64, pairing: Int64, wipeAcknowledged: Int64, association: LinkAssociation? = nil) {
         self.key = key
+        self.association = association
         self.name = name
         self.pairedAt = pairedAt
         self.pairing = pairing
@@ -208,7 +211,11 @@ struct DeviceRecord: Sendable {
         key = try record.key("key")
         name = try record.text("name")
         pairedAt = try record.whole("paired")
-        pairing = try record.whole("pairing")
+        let (epoch, binding) = try LinkAssociation.decodeField(record, "pairing")
+        guard let number = epoch.integerValue, AssistantFields.positive(number) else { throw LinkRecord.Failure() }
+        if let binding, binding.device.hex != key { throw LinkRecord.Failure() }
+        pairing = number
+        association = binding
         counter = try record.whole("counter")
         acknowledged = try record.whole("acked")
         floor = try record.whole("floor")
@@ -282,6 +289,17 @@ struct PairingsDocument: Sendable {
 
     static let maximumRetired = 256
 
+    // Detect a stripped wrapper or a valid-looking identity substituted
+    // in isolation. This is a corruption check, never proof of authority.
+    private var bindingCheck: LinkJSON? {
+        var bindings = devices.compactMap { $0.association?.bound(.integer($0.pairing)) }
+        if let pending, let association = pending.association {
+            bindings.append(association.bound(.array([.string(pending.digest), .integer(pending.expiresAt)])))
+        }
+        guard !bindings.isEmpty else { return nil }
+        return .string(LinkHex.encode(LinkDigest.sha256(LinkJSON.array(bindings).encodedBytes())))
+    }
+
     func encoded() -> [UInt8] {
         var members: [LinkJSON.Member] = [
             .number("v", 1), .number("wipe", wipe), .number("pairings", pairings),
@@ -289,17 +307,20 @@ struct PairingsDocument: Sendable {
         ]
         if !removed.isEmpty { members.append(.init("removed", .array(removed.map { $0.json }))) }
         if let pending {
+            let digest = LinkJSON.string(pending.digest)
             members.append(.init("pending", .object([
-                .text("digest", pending.digest), .number("expires", pending.expiresAt), .number("attempts", Int64(pending.attemptsLeft)),
+                .init("digest", pending.association?.bound(digest) ?? digest),
+                .number("expires", pending.expiresAt), .number("attempts", Int64(pending.attemptsLeft)),
             ])))
         }
+        if let bindingCheck { members.append(.init("bindings", bindingCheck)) }
         return LinkJSON.object(members).encodedBytes()
     }
 
     init() {}
 
     init(bytes: [UInt8]) throws {
-        let record = try LinkRecord.document(bytes, ["wipe", "pairings", "devices", "retired", "removed", "pending"])
+        let record = try LinkRecord.document(bytes, ["wipe", "pairings", "devices", "retired", "removed", "pending", "bindings"])
         retired = try record.items("retired").map { value in
             guard let key = value.stringValue, LinkHex.isLowerHex(key, count: 64) else { throw LinkRecord.Failure() }
             return key
@@ -318,24 +339,58 @@ struct PairingsDocument: Sendable {
         wipe = try record.whole("wipe")
         pairings = try record.whole("pairings")
         devices = try record.items("devices").map { try DeviceRecord($0) }
-        var keys: [String] = []
+        guard retired.count <= Self.maximumRetired, Set(retired).count == retired.count,
+              devices.count <= AssistantLink.maximumDevices else { throw LinkRecord.Failure() }
+        var keys = Set(retired)
+        var epochs = Set<Int64>()
         for device in devices {
-            guard !LinkText.list(keys, has: device.key), device.pairing <= pairings, device.wipeAcknowledged <= wipe else {
+            guard keys.insert(device.key).inserted, epochs.insert(device.pairing).inserted,
+                  device.pairing <= pairings, device.wipeAcknowledged <= wipe else {
                 throw LinkRecord.Failure()
             }
-            keys.append(device.key)
         }
         if let value = record.maybe("pending") {
             let inner = try LinkRecord(value, ["digest", "expires", "attempts"])
-            let digest = try inner.text("digest")
+            let expires = try inner.whole("expires")
+            let (stored, binding) = try LinkAssociation.decodeField(inner, "digest")
             let attempts = try inner.whole("attempts")
-            guard LinkHex.isLowerHex(digest, count: 64), attempts <= Int64(PendingPairing.maximumAttempts) else { throw LinkRecord.Failure() }
-            pending = PendingPairing(digest: digest, expiresAt: try inner.whole("expires"), attemptsLeft: Int(attempts))
+            guard let digest = stored.stringValue, LinkHex.isLowerHex(digest, count: 64),
+                  (1...Int64(PendingPairing.maximumAttempts)).contains(attempts), expires > 0 else { throw LinkRecord.Failure() }
+            pending = PendingPairing(digest: digest, expiresAt: expires, attemptsLeft: Int(attempts), association: binding)
         }
+        guard consistentAssociations, record.maybe("bindings") == bindingCheck else { throw LinkRecord.Failure() }
+    }
+
+    /// One extra per file, one link per main pairing. A pending replacement
+    /// may supersede an earlier offer, never an existing or retired device
+    /// key. The same main phone may ask again with a new key: its earlier
+    /// device stays until that one pairs, and then makes room for it.
+    var consistentAssociations: Bool {
+        var associations = devices.compactMap(\.association)
+        if let offered = pending?.association {
+            guard index(of: offered.device.hex) == nil, !retired.contains(offered.device.hex) else { return false }
+            if let earlier = associations.firstIndex(where: {
+                $0.mainPhone == offered.mainPhone && $0.computer == offered.computer && $0.target == offered.target
+            }) { associations.remove(at: earlier) }
+            associations.append(offered)
+        }
+        guard let first = associations.first else { return true }
+        var phones = Set<LinkPublicKey>()
+        var epochs = Set<Int64>()
+        for association in associations {
+            guard association.computer == first.computer, association.target == first.target,
+                  phones.insert(association.mainPhone).inserted, epochs.insert(association.mainPairing).inserted else { return false }
+        }
+        return true
     }
 
     func index(of key: String) -> Int? {
         devices.firstIndex { LinkText.same($0.key, key) }
+    }
+
+    /// The device a main phone has on this extra.
+    func device(of mainPhone: LinkPublicKey) -> DeviceRecord? {
+        devices.first { $0.association?.mainPhone == mainPhone }
     }
 }
 

@@ -25,6 +25,9 @@ import Darwin
 ///   §5 a reload that began before the exit shutdown and resumes after it
 ///      spawns nothing; a reload after the exit shutdown spawns nothing
 ///      (round 2 R-B).
+///   §7 a language server's output is read in order; a language server or
+///      MCP server that ends by itself: its pipe readers stop, no processor
+///      time is used for it afterwards.
 ///
 /// Negative controls (each must FAIL): `--skip-startup-sweep` skips the
 /// sweep in §1, `--skip-mcp-shutdown` runs §2 with the pre-v0.2.21
@@ -551,6 +554,11 @@ struct MCPLifecycleSelftest: AsyncParsableCommand {
                   "owned \(owned6b) draining \(drained6b) kids \(liveChildren())")
             for pid in liveChildren() { _ = Darwin.kill(pid, SIGKILL) }
         }
+
+        // MARK: 7. Reading what a server writes, to its end
+
+        print("— §7 the readers of a server's output")
+        try await Self.checkServerReaders(python: python, check)
 
         let stragglersAfterCleanup = (LeftoverChildSweep.snapshot() ?? []).filter { $0.ppid == getpid() && !$0.zombie }
         for pid in stragglersAfterCleanup.map(\.pid) { _ = Darwin.kill(pid, SIGKILL) }

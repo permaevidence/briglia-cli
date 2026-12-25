@@ -10,7 +10,9 @@ import Darwin
 /// activity on a timer: even a job entirely between polls breaks the span.
 final class UpgradeWork: @unchecked Sendable {
     static let shared = UpgradeWork()
-    private let lock = NSLock()
+    private let lock: HostContext.LaunchLock
+    init(lock: HostContext.LaunchLock = .init()) { self.lock = lock }
+
     private var generation: UInt64 = 0
     private var last = ProcessInfo.processInfo.systemUptime
     private var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -18,12 +20,35 @@ final class UpgradeWork: @unchecked Sendable {
     // Only enrolled assistant monitors join this clock. Its two words
     // are ephemeral (every image resets the span), protected by work.lock
     // through the decision write. No poll sampling or wall clock involved.
-    private var machine: URL?
+    private var machine: URL? { didSet { coordinationRevision &+= 1 } }
+    private var coordinationRevision: UInt64 = 0
     private var dirty = false
 
+    // A failed machine-clock write also makes participating false. Only
+    // the local clock can attest to an uninterrupted solo session. Regular
+    // work (including the phone request itself) changes generation instead.
+    var soloRevision: UInt64? {
+        guard lock.tryRead() else { return nil }
+        defer { lock.unlock() }
+        guard machine == nil, !dirty else { return nil }
+        return coordinationRevision
+    }
+
     func joinMachine(_ paths: UpgradeBarrier.Paths = .live) {
-        lock.lock(); defer { lock.unlock() }
+        lock.write(); defer { lock.unlock() }
         machine = paths.root.appendingPathComponent("work.lock")
+        increment()
+    }
+
+    var participating: Bool {
+        lock.read(); defer { lock.unlock() }
+        return machine != nil && !dirty
+    }
+
+    func undoFirstJoin() {
+        lock.write(); defer { lock.unlock() }
+        machine = nil
+        dirty = false
         increment()
     }
 
@@ -43,27 +68,29 @@ final class UpgradeWork: @unchecked Sendable {
     }
 
     func changed() {
-        lock.lock(); defer { lock.unlock() }
+        lock.write(); defer { lock.unlock() }
         increment()
     }
 
     func useClockForTesting(_ read: @escaping () -> TimeInterval) {
         guard adaCLIVersion.hasSuffix("-dev") else { return }
-        lock.lock(); defer { lock.unlock() }
+        lock.write(); defer { lock.unlock() }
         clock = read
         if MemberEntry.current == nil { machine = nil; dirty = false }
         increment()
     }
 
     var revision: UInt64 {
-        lock.lock(); defer { lock.unlock() }
+        lock.read(); defer { lock.unlock() }
         return generation
     }
 
     var free: UInt64? { withFree { $0 } }
 
     func withFree<T>(_ body: (UInt64) throws -> T) rethrows -> T? {
-        lock.lock(); defer { lock.unlock() }
+        // Even free can repair the clock. Publication holds this writer
+        // through the decision callback.
+        lock.write(); defer { lock.unlock() }
         if dirty { increment(); return nil }
         guard clock() - last >= 120 else { return nil }
         guard let machine else { return try body(generation) }

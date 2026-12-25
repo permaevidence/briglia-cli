@@ -3,8 +3,8 @@ import Foundation
 // What every user surface says about Sign in with ChatGPT (SIWC plan §3.10,
 // §5, §5.1, D2): labels, the opt-in during the opt-in release, the one-time
 // invitation for legacy ChatGPT users, /status and doctor lines, and the
-// sign-out entry every surface shares. Nothing here prints a token, the
-// host ID or an email address.
+// sign-out entry every surface shares. AccountChoice is for local setup
+// only. Keep it separate from Info and every diagnostic and chat surface.
 
 enum SIWCSurface {
     static let label = "ChatGPT (Sign in with ChatGPT)"
@@ -67,13 +67,66 @@ enum SIWCSurface {
     /// D-R5). Display, re-consent and "Use ChatGPT" target it; it is never
     /// the routing pointer and saving never moves that pointer.
     static func savedTarget(_ store: SIWCStore) -> String? {
-        guard let registrations = try? store.readRegistrations(), !registrations.registrations.isEmpty else { return nil }
-        if let active = registrations.active { return active }
-        let tokens = try? store.readTokens()
+        savedRegistration(try? store.readRegistrations(), tokens: try? store.readTokens())?.clientId
+    }
+
+    private static func savedRegistration(_ registrations: SIWCRegistrationsFile?, tokens: SIWCTokenFile?) -> SIWCRegistration? {
+        guard let registrations else { return nil }
+        if let active = registrations.active { return registrations.registration(active) }
         return registrations.registrations.max { a, b in
             let ta = tokens?.record(a.clientId)?.savedAt ?? a.createdAt, tb = tokens?.record(b.clientId)?.savedAt ?? b.createdAt
             return ta < tb
-        }?.clientId
+        }
+    }
+
+    /// Never fall through from a broken active registration to another account.
+    static func reusableRegistration(_ registrations: SIWCRegistrationsFile?, tokens: SIWCTokenFile?) -> SIWCRegistration? {
+        guard let saved = savedRegistration(registrations, tokens: tokens),
+              tokens?.record(saved.clientId)?.invalidClient != true else { return nil }
+        return saved
+    }
+
+    /// The ordinary resolver may have used a cached settings snapshot. Check
+    /// against disk before choosing a registration or returning local details.
+    static func checkedScope(_ store: SIWCStore) throws -> SubscriptionSharing.Scope {
+        let current = try KeychainHelper.strictSnapshot()
+        let scope = SubscriptionSharing.scope(stored: current)
+        guard (current[SubscriptionSharing.scopeKey] ?? "shared") == scope.rawValue,
+              SubscriptionSharing.storeDirectory(stored: current).standardizedFileURL.path == store.directory.standardizedFileURL.path
+        else { throw SIWCSharedSwitch.refusal }
+        return scope
+    }
+
+    struct AccountChoice {
+        var email: String?
+        var switchRequired = true
+        var proposal: SIWCSharedSwitch.Proposal?
+    }
+
+    static func displayEmail(_ registration: SIWCRegistration) -> String? {
+        guard let email = registration.email, email.contains("@"),
+              email.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        return email
+    }
+
+    /// Local setup only. Required without a proposal disables switching
+    /// until a complete, current roster can be shown and confirmed.
+    static func accountChoice(store: SIWCStore = .resolved()) -> AccountChoice {
+        var choice = AccountChoice()
+        do {
+            let scope = try checkedScope(store)
+            let regs = try store.readRegistrations(), tokens = try store.readTokens()
+            choice.email = reusableRegistration(regs, tokens: tokens).flatMap(displayEmail)
+            guard scope == .shared, let regs, regs.active != nil else {
+                choice.switchRequired = false
+                return choice
+            }
+            choice.switchRequired = try SIWCSharedSwitch.requiresConfirmation()
+            if choice.switchRequired, let tokens {
+                choice.proposal = try SIWCSharedSwitch.proposal(store: store, registrations: regs, file: tokens)
+            }
+        } catch { choice.switchRequired = true }
+        return choice
     }
 
     static func info(stored: [String: String] = KeychainHelper.loadSnapshot(), store: SIWCStore = SIWCStore.resolved()) -> Info {
@@ -85,7 +138,7 @@ enum SIWCSurface {
         let tokens = try? store.readTokens(), registrations = try? store.readRegistrations()
         out.registrations = registrations?.registrations.count ?? 0
         out.pendingSignIn = (tokens?.pendingLogin != nil) && (tokens?.pendingExpiresAt ?? 0) > Int(Date().timeIntervalSince1970)
-        let clientId = savedTarget(store)
+        let clientId = savedRegistration(registrations, tokens: tokens)?.clientId
         guard let clientId, let registration = registrations?.registration(clientId) else {
             out.login = out.registrations > 0 ? "signed_out" : "none"
             return out

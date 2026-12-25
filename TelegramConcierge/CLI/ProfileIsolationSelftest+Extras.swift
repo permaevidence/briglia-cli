@@ -4,7 +4,7 @@ extension ProfileHarness {
     static let defaultToken = "111111111:SYNTHETICdefaultTOKENaaaaaaaaaaaaaaaa"
     static let workToken = "222222222:SYNTHETICworkTOKENbbbbbbbbbbbbbbbbbbb"
 
-    /// `profiles add` (hidden), roots, metadata, registry seeding, copy-keys.
+    /// `profiles add`, roots, metadata, registry seeding, copy-keys.
     func extrasSection() {
         do {
             try writeDefaultSecrets([KeychainHelper.openRouterApiKeyKey: "sk-or-synthetic-default",
@@ -16,21 +16,28 @@ extension ProfileHarness {
                                      KeychainHelper.assistantNameKey: "Bree",
                                      KeychainHelper.openRouterToolSpendLimitDailyUSDKey: "3"])
         } catch { check("seed default secrets", false, "\(error)"); return }
-        let hidden = run(["profiles", "add", "work", "--name", "Work"], removeEnv: [AssistantProfile.experimentalKey])
-        check("profiles add is hidden without the switch", hidden.status != 0 && hidden.out.contains("not available"), hidden.out)
         let fromExtra = run(["profiles", "list"], extraEnv: [AssistantProfile.environmentKey: "nope"])
         check("profiles from an unknown profile refused", fromExtra.status == 2)
 
-        let add = run(["profiles", "add", "work", "--name", "Work", "--bot-token-stdin"], stdin: Self.workToken + "\n")
-        check("add work (own bot)", add.status == 0, add.out)
+        // The first extra, exactly as a user types it: no switch.
+        let add = run(["profiles", "add", "work", "--name", "Work", "--bot-token-stdin"], removeEnv: [AssistantProfile.experimentalKey],
+                      stdin: Self.workToken + "\n")
+        check("add work (own bot) without the old switch, with the note about separate areas",
+              add.status == 0 && add.out.contains(ManagedBots.workAreaNote), add.out)
+        let plain = run(["--profile", "work", "--version"], removeEnv: [AssistantProfile.experimentalKey])
+        check("work is reachable without the old switch", plain.status == 0, plain.out)
         let workConfig = configBase + "/briglia-profiles/work", workData = dataBase + "/briglia-profiles/work"
         check("work roots are 0700 siblings", mode(workConfig) == 0o700 && mode(workData) == 0o700)
         check("work profile.json", readJSON(workConfig + "/profile.json")?["displayName"] as? String == "Work")
-        let addHealth = run(["profiles", "add", "health", "--name", "Health", "--copy-keys"])
+        let odd = run(["profiles", "add", "health", "--name", "Health", "--character", "dragon"])
+        check("an unknown character adds nothing and lists the known ones", odd.status == 2 && odd.out.contains("ginger")
+              && !FileManager.default.fileExists(atPath: configBase + "/briglia-profiles/health"), odd.out)
+        let addHealth = run(["profiles", "add", "health", "--name", "Health", "--copy-keys", "--character", "verdi"])
         check("add health (copy keys)", addHealth.status == 0, addHealth.out)
         let reg = readJSON(dataBase + "/briglia-shared/registry.json")
         let records = (reg?["records"] as? [[String: Any]]) ?? []
         check("registry: default + work + health", records.compactMap { $0["name"] as? String } == ["default", "work", "health"])
+        check("registry: the chosen character", records.last?["character"] as? String == "verdi")
         let defaultRecord = records.first { $0["name"] as? String == "default" }
         check("registry: default named after its persona", defaultRecord?["displayName"] as? String == "Bree")
         let regText = String(decoding: FileManager.default.contents(atPath: dataBase + "/briglia-shared/registry.json") ?? Data(), as: UTF8.self)

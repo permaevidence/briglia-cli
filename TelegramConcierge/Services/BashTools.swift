@@ -279,11 +279,11 @@ enum BashTools {
         /// after the turn persists. Never rendered to the model.
         var receipt: BashCompletionReceipt? = nil
         /// True when this result was a bounded wait that genuinely expired
-        /// with the job still running — ToolExecutor records it in the
-        /// turn's wait ledger (repeat-timeout guard). Never rendered.
+        /// with the job still running: ToolExecutor counts a very short one
+        /// as a check (BashWaitLedger). Never rendered.
         var waitExpired: Bool = false
-        /// The job handle this result concerns (managed/wait paths only),
-        /// for ledger bookkeeping. Never rendered separately.
+        /// The job handle this result concerns (managed/wait paths only).
+        /// Never rendered separately.
         var jobHandle: String? = nil
         /// Set when this call returned while its job keeps running AND the
         /// job's crash record is durable (mid-turn early wake §3.10.1): the
@@ -358,7 +358,7 @@ enum BashTools {
         let clause = reason == .testForced
             ? "because background-detach test mode is on"
             : "because a user message arrived"
-        var text = "Moved to the background \(clause) — the command CONTINUES. Its result is delivered automatically when it exits, once you are idle after this turn (you cannot wait for it inside this turn); manage it with bash_manage(handle: '\(handle)')."
+        var text = "Moved to the background \(clause) — the command CONTINUES. Its result is delivered automatically when it exits, once you are idle after this turn. If this turn still needs it, you can wait again later in the turn; manage it with bash_manage(handle: '\(handle)')."
         if let killAfterSeconds {
             text += " It is still killed at its \(killAfterSeconds)-second execution deadline."
         }
@@ -385,8 +385,11 @@ enum BashTools {
         return value is Bool
     }
 
-    /// Bounds for the lifecycle arguments.
-    static let maxWaitSeconds = 120
+    /// Bounds for the lifecycle arguments. One wait stays below 5 minutes:
+    /// most providers drop the prompt cache that long after the last request,
+    /// and the wait is only part of the time between two requests. It can be
+    /// repeated without limit.
+    static let maxWaitSeconds = 240
     static let maxKillAfterSeconds = 604_800  // 7 days — integer-safety bound, nil means no deadline
 
     /// The quick-command default policy (§3.1): a bash call with no
@@ -552,7 +555,7 @@ enum BashTools {
     /// response snapshot. A snapshot that turns out terminal must render
     /// as a plain terminal result — never `wait_timed_out` or a message
     /// promising a future notification the minted receipt will withdraw —
-    /// and must not arm the repeat-timeout guard. Pure so the selftest can
+    /// and must not count as an expired wait. Pure so the selftest can
     /// pin it directly; cancelled branches never call it (their extras are
     /// truthful regardless of settlement).
     static func normalizeTerminalRender(
@@ -748,7 +751,7 @@ enum BashTools {
         case .woken:
             guard let wakeReason else { return await render(extra: ["waited_seconds": waited]) }
             BashJobsStats.log("managed.woken")
-            // No ledger strike (waitExpired false): the job did not time out.
+            // waitExpired stays false: the job did not time out.
             let defaultDeadline = killAfterSeconds.map { min(max($0, 1), maxKillAfterSeconds) }
             return await render(extra: [
                 "waited_seconds": waited,
@@ -827,7 +830,7 @@ enum BashTools {
 
     /// `bash_manage(mode="wait")`: bounded wait for an existing job's
     /// settlement, returning the same snapshot shape as `output` plus the
-    /// wait fields. `effectiveWaitSeconds` comes from the turn ledger's
+    /// wait fields. `effectiveWaitSeconds` comes from the executor's
     /// admission; a refusal renders an immediate snapshot with
     /// `wait_refused` instead of blocking (§6). Cancelling this wait never
     /// touches the job (§10.2).
@@ -931,8 +934,8 @@ enum BashTools {
             BashJobsStats.log("manage_wait.expired")
             BashJobsStats.logWait(ms: Int(waited * 1000))
             let expiredMessage = owner == BackgroundProcessRegistry.mainOwner
-                ? "Still running — this handle now refuses further waits this turn. End your turn; the result will be delivered automatically."
-                : "Still running — this handle now refuses further waits this turn. Poll mode='output' later or kill the job; there is no automatic exit notification in this context."
+                ? "Still running. Wait again if this turn needs the result; otherwise end your turn, and the result will be delivered automatically."
+                : "Still running. Wait again if you need the result, or kill the job; there is no automatic exit notification in this context."
             // Same rule as the launch expiry (Codex 1a R4): no durable
             // record → the job is stopped and the failure reported.
             let expiredRecord = isMain ? await recordDetachedJob(handle: handle, launch: .waitExpired, owner: owner) : nil
@@ -995,7 +998,8 @@ enum BashTools {
         return "unknown background handle: \(handle)"
     }
 
-    static func output(handle: String, since: Int = 0, sinceStderr: Int = 0, owner: String = BackgroundProcessRegistry.mainOwner) async -> OpResult {
+    static func output(handle: String, since: Int = 0, sinceStderr: Int = 0, owner: String = BackgroundProcessRegistry.mainOwner,
+                       note: String? = nil) async -> OpResult {
         // A settled snapshot delivers the terminal result (final status, exit
         // code, full output) into this turn, so it mints the acknowledgement
         // receipt like a settled wait does (§8): once the turn is durably
@@ -1006,9 +1010,9 @@ enum BashTools {
             .snapshotWithReceipt(handleId: handle, owner: owner) else {
             return OpResult(content: jsonError(await unknownHandleMessage(handle, owner: owner)))
         }
-        return OpResult(content: jsonString(
-            snapshotPayload(snapshot, handle: handle, since: since, sinceStderr: sinceStderr)),
-            receipt: receipt, jobHandle: handle)
+        var payload = snapshotPayload(snapshot, handle: handle, since: since, sinceStderr: sinceStderr)
+        if let note { payload["note"] = note }
+        return OpResult(content: jsonString(payload), receipt: receipt, jobHandle: handle)
     }
 
     static func input(handle: String, text: String, appendNewline: Bool = false, owner: String = BackgroundProcessRegistry.mainOwner) async -> OpResult {
@@ -2412,7 +2416,7 @@ actor BackgroundProcessRegistry {
                 case .noMatch:
                     break
                 case .timedOut:
-                    print("[BackgroundProcessRegistry] watch \(watchRef.id) on \(handleId): regex timeout (>10ms) — auto-unsubscribing (ReDoS protection). pattern: \(watchRef.patternSource)")
+                    print("[BackgroundProcessRegistry] watch \(watchRef.id) on \(handleId): regex timeout (>10ms) — auto-unsubscribing (ReDoS protection)")
                     appendMatchEvent(WatchMatch(
                         watchId: watchRef.id,
                         handle: handleId,

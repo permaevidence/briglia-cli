@@ -401,7 +401,7 @@ actor PhoneSimulator {
     /// link's file cannot be read: the file may hold a pairing, and the
     /// key in the store may be that pairing's. Nothing is awaited between
     /// that check and the last effect.
-    func pair(payload: String) throws {
+    func pair(payload: String, reservedForTesting: LinkSecretKey? = nil) throws {
         let offer: PairingOffer
         do {
             offer = try PairingOffer(payload: payload)
@@ -423,7 +423,7 @@ actor PhoneSimulator {
             throw Failure.chat
         }
         // A key is one pairing: a new one, saved before anything leaves.
-        let fresh = LinkSecretKey.generate(entropy: &entropy)
+        let fresh = reservedForTesting ?? LinkSecretKey.generate(entropy: &entropy)
         do {
             try store.saveKey(fresh)
         } catch {
@@ -467,7 +467,10 @@ actor PhoneSimulator {
     ///   begin with, and nothing was written).
     @discardableResult
     func say(_ text: String) throws -> Int {
-        try submit(.text(text)) { machine, now, entropy in try machine.compose(.chat(text), now: now, entropy: &entropy) }
+        let retryClock = clock
+        try submit(.text(text)) { machine, now, entropy in
+            try machine.compose(.chat(text), now: now, entropy: &entropy, retryClock: { retryClock.now() })
+        }
         return machine.unanswered
     }
 
@@ -475,8 +478,9 @@ actor PhoneSimulator {
     /// in `of` before it is written). The same outcomes as `say`.
     @discardableResult
     func say(_ text: String, itemID: String) throws -> Int {
+        let retryClock = clock
         try submit(.text(text)) { machine, now, entropy in
-            try machine.compose(.chat(text), now: now, entropy: &entropy, itemID: itemID)
+            try machine.compose(.chat(text), now: now, entropy: &entropy, itemID: itemID, retryClock: { retryClock.now() })
         }
         return machine.unanswered
     }
@@ -519,8 +523,10 @@ actor PhoneSimulator {
             body = .inlineFile(description, BlobCipher.base64(sealed.stored))
         }
         let itemID = LinkHex.encode(source.nextBytes(8))
+        let retryClock = clock
         try submit(.text("file " + itemID)) { machine, now, entropy in
-            try machine.compose(body, attachedTo: attachedTo, now: now, entropy: &entropy, itemID: itemID, fileName: name, fileClass: fileClass)
+            try machine.compose(body, attachedTo: attachedTo, now: now, entropy: &entropy, itemID: itemID,
+                                fileName: name, fileClass: fileClass, retryClock: { retryClock.now() })
         }
         return itemID
     }
@@ -929,6 +935,9 @@ actor PhoneSimulator {
                 // also sees what a failed save left without an effect.
                 reconcile()
             case .notice(let message):
+                // Private enrollment controls must never become simulator
+                // diagnostics. The loopback check inspects the sealed event.
+                if message.has("grant") { continue }
                 report(.notice(message.encoded()))
             case .counted(let counter):
                 counted[counter.rawValue, default: 0] += 1

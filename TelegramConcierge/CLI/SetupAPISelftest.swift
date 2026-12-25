@@ -289,6 +289,59 @@ struct SetupAPISelftest: AsyncParsableCommand {
                   errorCode(noName) == "missing_field")
         }
 
+        // 4b. The first assistant: asked for only on a new installation.
+        do {
+            let paths = AssistantRegistry.Paths.live
+            guard paths.firstAssistant.path.contains(tempRoot.lastPathComponent),
+                  StoragePaths.dataRoot.path.contains(tempRoot.lastPathComponent) else {
+                print("✖ refusing to run outside the isolated scratch home")
+                throw ExitCode(1)
+            }
+            func identity() async -> [String: Any] { await SetupAPICore.status()["identity"] as? [String: Any] ?? [:] }
+            func reset() throws {
+                try? FileManager.default.removeItem(at: paths.firstAssistant)
+                try KeychainHelper.delete(key: KeychainHelper.assistantNameKey)
+            }
+            let new = await identity()
+            check("first assistant: a new installation is Bree and still open to a choice",
+                  new["assistant_new"] as? Bool == true && new["assistant_character"] as? String == "bree"
+                  && new["assistant_name"] as? String == "Bree")
+            let bad = await SetupAPICore.apply(["assistant": ["name": "Rex", "character": "dog"]])
+            check("first assistant: an unknown character is refused and nothing is saved",
+                  errorCode(bad) == "invalid_value" && KeychainHelper.load(key: KeychainHelper.assistantNameKey) == nil)
+            let chosen = await SetupAPICore.apply(["assistant": ["name": "Zenzero", "character": "ginger"]])
+            let roster = try MachineDirectory().status()
+            let after = await identity()
+            check("first assistant: the choice is what the list of assistants and the window show, and closes the question",
+                  isOK(chosen) && roster.members.map(\.name) == ["Zenzero"] && roster.members.map(\.character.rawValue) == ["ginger"]
+                  && after["assistant_new"] as? Bool == false && after["assistant_character"] as? String == "ginger"
+                  && HostStoredState.display(settings: .value(KeychainHelper.loadSnapshot()), phones: .value([]))["assistant_character"] as? String == "ginger")
+            let named = await SetupAPICore.apply(["identity": ["user_name": "Sofia"]])
+            let started = try MachineDirectory().prepare()
+            check("first assistant: saving the user's name and the first start keep the choice",
+                  isOK(named) && started.members.map(\.name) == ["Zenzero"] && started.members.map(\.character.rawValue) == ["ginger"])
+            try reset()
+            let skipped = try MachineDirectory().prepare()
+            let existing = await identity()
+            check("first assistant: skipped is Bree, and an installation that has started is never asked",
+                  skipped.members.map(\.name) == ["Bree"] && skipped.members.map(\.character.rawValue) == ["bree"]
+                  && KeychainHelper.load(key: KeychainHelper.assistantNameKey) == nil && existing["assistant_new"] as? Bool == false)
+            try reset()
+            try KeychainHelper.save(key: KeychainHelper.assistantNameKey, value: "Nora")
+            let older = await identity()
+            check("first assistant: an earlier installation with only a name keeps it and is never asked",
+                  older["assistant_new"] as? Bool == false && older["assistant_name"] as? String == "Nora"
+                  && older["assistant_character"] as? String == "bree")
+            try reset()
+            let chat = StoragePaths.dataRoot.appendingPathComponent("conversation.json")
+            try PrivateStorage.ensureDirectory(StoragePaths.dataRoot)
+            try Data("[]".utf8).write(to: chat)
+            let talked = await identity()
+            try FileManager.default.removeItem(at: chat)
+            check("first assistant: a saved chat alone also means an existing installation", talked["assistant_new"] as? Bool == false)
+            _ = await SetupAPICore.apply(["identity": ["remove": true]])
+        }
+
         // 5. Provider apply: first profile auto-activates, catalog fills
         // text_only, runtime slots switch.
         do {
@@ -443,6 +496,9 @@ struct SetupAPISelftest: AsyncParsableCommand {
         // 10. Service verb: platform gate on macOS, Telegram gate on Linux
         // (checked before any systemd call, so it holds in containers too).
         do {
+            check("service: Telegram or a phone is enough, and phones that can't be read are not none",
+                  TelegramConfig.reachable(telegram: true, phones: .value([])) && TelegramConfig.reachable(telegram: false, phones: .value(["Phone"]))
+                    && TelegramConfig.reachable(telegram: false, phones: .notKnown) && !TelegramConfig.reachable(telegram: false, phones: .value([])))
             #if os(Linux)
             try? KeychainHelper.delete(key: KeychainHelper.telegramBotTokenKey)
             let refused = await SetupAPICore.service(["action": "install"])

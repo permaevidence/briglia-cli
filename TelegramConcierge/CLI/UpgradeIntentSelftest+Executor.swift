@@ -433,7 +433,10 @@ extension UpgradeIntentSelftest {
             let env = ProcessInfo.processInfo.environment
             for probe in [["--version"], ["bundle-check"], ["migrate", "--status"]] {
                 let result = HostContractLab.run([HostContractLab.selfPath] + probe, environment: env, timeout: 10)
-                guard result.status == 0 else { throw ExitCode(1) }
+                guard result.status == 0 else {
+                    print("\(probe.joined(separator: " ")) ended with \(result.status): \(result.output)")
+                    throw ExitCode(1)
+                }
             }
             var daemon = env
             daemon["BRIGLIA_INTENT_CRASH_FIXTURE"] = "daemon-entry"

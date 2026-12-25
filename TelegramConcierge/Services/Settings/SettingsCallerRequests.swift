@@ -88,7 +88,7 @@ enum SettingsCallerRequests {
         }
         if let result = doc.lastResults.last(where: { $0.clientRequestId == id }) {
             return Lookup(state: apiState(result.state), ticket: result.ticket, what: result.label, category: result.category,
-                          message: result.message, digest: record?.digest)
+                          message: result.message, code: PickerIntent.isReceipt(id) ? record?.code : nil, digest: record?.digest)
         }
         if let record {
             switch record.state {
@@ -191,6 +191,14 @@ enum SettingsCallerRequests {
         for index in records.indices where records[index].state == "in_flight" {
             let id = records[index].id
             guard !journaled.contains(id) else { continue }
+            if records[index].phonePicker != nil {
+                // Authenticated stage and terminal writes already update
+                // this record atomically. Never reconstruct a lost decision.
+                let stopped = doc.stoppedEarly(records[index])
+                records[index].state = stopped ? "refused" : "uncertain"
+                records[index].code = stopped ? "busy" : nil
+                continue
+            }
             let known = lookup(id, in: doc)
             if known.state == "pending" {
                 records[index].state = "pending"
@@ -223,6 +231,11 @@ enum SettingsCallerRequests {
         let save: (inout SettingsPendingStore.Document) -> Void = { doc in
             guard var records = doc.callerRequests,
                   let index = records.lastIndex(where: { $0.id == change.id && $0.digest == change.requestDigest }) else { return }
+            // Authenticated phone attempts settle only with their journal.
+            guard records[index].phonePicker == nil else { return }
+            // A picker can settle in the journal or be superseded between
+            // staging and recording the initial answer. Settlement wins.
+            if PickerIntent.isReceipt(change.id), records[index].state != "in_flight" { return }
             records[index].state = state
             records[index].ticket = result.ticket
             records[index].message = result.state == .applied ? nil : result.message
@@ -230,7 +243,7 @@ enum SettingsCallerRequests {
             doc.callerRequests = records
         }
         do { try SettingsPendingStore.update(save) } catch {
-            if change.routePickerProvider != nil { try? SettingsPendingStore.update(save) }
+            if change.routePickerProvider != nil || PickerIntent.isReceipt(change.id) { try? SettingsPendingStore.update(save) }
         }
     }
 
@@ -240,6 +253,7 @@ enum SettingsCallerRequests {
         // A still-admissible selector ID must not become new again even
         // under heavy ordinary traffic. Keep its digest until closed.
         let pinned = input.dropLast(replayWindow).filter {
+            if PickerIntent.isReceipt($0.id) { return $0.state == "pending" || $0.state == "in_flight" }
             guard $0.timedSelector == true, let admission = SelectorAdmission($0.id) else { return false }
             return admission.closed() != true
         }
@@ -247,8 +261,8 @@ enum SettingsCallerRequests {
         if records.count > replayWindow { records.removeFirst(records.count - replayWindow) }
         for index in records.indices.dropLast(maxRecords) {
             records[index].message = nil
-            records[index].code = nil
-            records[index].ticket = nil
+            if !PickerIntent.isReceipt(records[index].id) { records[index].code = nil }
+            if records[index].phonePicker == nil { records[index].ticket = nil }
         }
         return pinned + records
     }

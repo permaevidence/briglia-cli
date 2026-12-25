@@ -30,7 +30,39 @@ enum MemberEntry {
     }
 
     /// This process's lease (nil when exempt or coordination is inactive).
-    nonisolated(unsafe) private(set) static var current: MemberLease?
+    // A turn and its tools may already be reading this during first add.
+    private static let memberLock = NSLock()
+    nonisolated(unsafe) private static var member: MemberLease?
+    nonisolated(unsafe) private static var registeredLiveExit = false
+    private(set) static var current: MemberLease? {
+        get { memberLock.lock(); defer { memberLock.unlock() }; return member }
+        set { memberLock.lock(); member = newValue; memberLock.unlock() }
+    }
+
+    /// The caller holds upgrade and enrollment admission. Startup entry can
+    /// park, exec or exit, none of which is appropriate inside a live turn.
+    static func joinRunningDefault(kind: String) throws -> MemberLease {
+        let lease = try MemberLease.create(in: MemberLeases.defaultDirectory(), role: "assistant",
+                                           sessionKind: kind, profile: AssistantProfile.defaultName)
+        memberLock.lock()
+        defer { memberLock.unlock() }
+        guard member == nil, AssistantProfile.isDefault, lease.verifiesCurrentProcess(),
+              registeredLiveExit || atexit({ MemberEntry.releaseAtExit() }) == 0 else {
+            lease.release()
+            throw EnrollmentWait.membership
+        }
+        registeredLiveExit = true
+        member = lease
+        return lease
+    }
+
+    static func undoJoin(_ lease: MemberLease) {
+        memberLock.lock()
+        defer { memberLock.unlock() }
+        guard member === lease else { return }
+        member = nil
+        lease.release()
+    }
     /// This profile's registry generation (extras).
     nonisolated(unsafe) private(set) static var generation: String?
     /// Writer leases this process created (its own registry transactions).
@@ -142,6 +174,9 @@ enum MemberEntry {
 
     static func enter(arguments: [String], settings: UpgradeCoordinator.Settings? = nil) {
         guard let role = classify(arguments) else { return }
+        // The local runner adapter publishes its session after validating
+        // stdin and the starter. Never re-exec it with an unread capability.
+        if arguments.starts(with: ["setup-api", "extras-runner"]) { return }
         // Identification and migration own their own zero-write preflight.
         // Leave pending installs to the command gates (including setup-api's
         // structured refusal). No member or publication directory yet.
@@ -175,7 +210,20 @@ enum MemberEntry {
             guard SoloPublication.enter() else { fail(UpgradeBarrier.updatingMessage, code: 75) }
             recoverBeforeEntry(role: role, settings: settings ?? .init())
         }
-        if CoordinationMode.active { enter(role: role) }
+        // An extra always enters: without a registry it is refused there.
+        if CoordinationMode.active || AssistantProfile.isExtra { enter(role: role) }
+    }
+
+    static func enterRunnerAPI() throws {
+        guard AssistantProfile.isDefault, !IdentityMigration.status().pending,
+              AssistantRegistry.presence() == .present else { throw ExtrasRunner.Failure.unavailable }
+        guard SoloPublication.enter() else { throw ExtrasRunner.Failure.busy }
+        let directory = MemberLeases.defaultDirectory()
+        current = try MemberLease.create(in: directory, role: "session", sessionKind: "setup-api",
+                                         profile: AssistantProfile.defaultName)
+        atexit { MemberEntry.releaseAtExit() }
+        guard UpgradeBarrier.current()?.isActive != true else { throw ExtrasRunner.Failure.busy }
+        startSessionBarrierWatch()
     }
 
     static func enter(role: Role) {

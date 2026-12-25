@@ -30,7 +30,8 @@ struct UserContextStructurer {
         static func fromKeychain() -> Config {
             // The lane here is not dispatched: structure() allocates its own
             // operation lane. All inherited provider fields come from one read.
-            if let native = ResponsesAuxiliary.inheritedSnapshot(lane: .archive) {
+            let stored = KeychainHelper.loadSnapshot()
+            if let native = ResponsesAuxiliary.inheritedSnapshot(lane: .archive, snapshot: stored) {
                 return Config(provider: .openAICompatible, openRouterApiKey: "", openRouterModel: "",
                     openAICompatibleBaseURL: native.endpoint, openAICompatibleModel: native.model,
                     openAICompatibleApiKey: native.affinityKey, lmStudioBaseURL: "", lmStudioModel: "",
@@ -39,14 +40,14 @@ struct UserContextStructurer {
                     subscriptionGeneration: native.subscriptionGeneration, siwc: native.siwc, siwcFailure: native.siwcFailure)
             }
             return Config(
-                provider: LLMProvider.fromStoredValue(KeychainHelper.load(key: KeychainHelper.llmProviderKey)),
-                openRouterApiKey: KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "",
-                openRouterModel: KeychainHelper.load(key: KeychainHelper.openRouterModelKey) ?? "",
-                openAICompatibleBaseURL: KeychainHelper.load(key: KeychainHelper.openAICompatibleBaseURLKey) ?? "",
-                openAICompatibleModel: KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) ?? "",
-                openAICompatibleApiKey: KeychainHelper.load(key: KeychainHelper.openAICompatibleApiKeyKey) ?? "",
-                lmStudioBaseURL: KeychainHelper.load(key: KeychainHelper.lmStudioBaseURLKey) ?? "",
-                lmStudioModel: KeychainHelper.load(key: KeychainHelper.lmStudioModelKey) ?? "",
+                provider: LLMProvider.fromStoredValue(stored[KeychainHelper.llmProviderKey]),
+                openRouterApiKey: stored[KeychainHelper.openRouterApiKeyKey] ?? "",
+                openRouterModel: stored[KeychainHelper.openRouterModelKey] ?? "",
+                openAICompatibleBaseURL: stored[KeychainHelper.openAICompatibleBaseURLKey] ?? "",
+                openAICompatibleModel: stored[KeychainHelper.openAICompatibleModelKey] ?? "",
+                openAICompatibleApiKey: stored[KeychainHelper.openAICompatibleApiKeyKey] ?? "",
+                lmStudioBaseURL: stored[KeychainHelper.lmStudioBaseURLKey] ?? "",
+                lmStudioModel: stored[KeychainHelper.lmStudioModelKey] ?? "",
                 wireProtocol: .chatCompletions
             )
         }
@@ -279,7 +280,7 @@ struct UserContextStructurer {
         try SessionAffinity.decorate(&request, apiKey: credential, lane: .ephemeral(UUID()))
         request.httpBody = try JSONSerialization.data(withJSONObject: requestPayload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await KeyedHTTP.modelData(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw NSError(domain: "StructureAI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Richiesta API non riuscita"])

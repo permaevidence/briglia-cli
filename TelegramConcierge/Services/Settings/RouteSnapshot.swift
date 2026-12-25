@@ -22,26 +22,41 @@ enum SettingsKeyRole: String {
 enum SettingsKeyRoles {
     // MARK: Exact keys
 
-    static let routeKeys: Set<String> = [
+    /// A new key goes into one of these two lists.
+    static let routeKeys = choiceRouteKeys.union(toolRouteKeys)
+
+    /// What a choice of the AI is made of: provider, account, model, effort,
+    /// host and address.
+    static let choiceRouteKeys: Set<String> = [
+        ProviderAccounts.bindingKey,
         KeychainHelper.llmProviderKey, ProviderProfiles.activeProfileKey,
         ProviderProfiles.runtimeProtocolKey, ProviderProfiles.runtimeNativeMediaKey,
         ProviderProfiles.customProtocolKey, ProviderProfiles.customNativeMediaKey,
-        KeychainHelper.openRouterModelKey, KeychainHelper.openRouterWebSearchModelKey,
+        KeychainHelper.openRouterModelKey,
         KeychainHelper.openRouterProvidersKey, OpenRouterPinMap.storageKey, OpenRouterPinMap.corruptBackupKey,
         KeychainHelper.openRouterReasoningEffortKey, ProviderProfiles.openrouterTextOnlyKey,
         KeychainHelper.lmStudioBaseURLKey, KeychainHelper.lmStudioModelKey,
-        KeychainHelper.lmStudioDescriptionModelKey, KeychainHelper.lmStudioDescriptionBaseURLKey,
         ProviderProfiles.localTextOnlyKey, ProviderServers.localBindingKey,
         KeychainHelper.openAICompatibleBaseURLKey, KeychainHelper.openAICompatibleModelKey,
         KeychainHelper.openAICompatibleReasoningEffortKey, KeychainHelper.textOnlyModelEnabledKey,
-        KeychainHelper.visionPreprocessorModelKey, KeychainHelper.visionPreprocessorProviderKey,
-        KeychainHelper.visionPreprocessorBackendKey, KeychainHelper.visionPreprocessorReasoningEffortKey,
         ProviderProfiles.opencodeModelKey, ProviderProfiles.opencodeReasoningEffortKey, ProviderProfiles.opencodeTextOnlyKey,
         ProviderProfiles.customBaseURLKey, ProviderProfiles.customModelKey, ProviderProfiles.customReasoningEffortKey,
         ProviderProfiles.customTextOnlyKey, ProviderServers.customBindingKey, ProviderServers.listKey,
         ProviderProfiles.subscriptionModelKey, ProviderProfiles.subscriptionEffortKey, ProviderProfiles.subscriptionTextOnlyKey,
         ProviderProfiles.subscriptionGenerationKey, SubscriptionSharing.scopeKey, SubscriptionSharing.accountFingerprintKey,
         ProviderProfiles.openaiModelKey, ProviderProfiles.openaiEffortKey, ProviderProfiles.openaiTextOnlyKey,
+        // Sign in with ChatGPT selection (SIWC plan §3.8, §3.9 "Route snapshot").
+        ChatGPTRoute.routeKey, ChatGPTRoute.siwcRegistrationKey, ChatGPTRoute.siwcIdentityKey,
+        ChatGPTRoute.siwcGenerationKey, ChatGPTRoute.siwcModelKey, ChatGPTRoute.siwcEffortKey,
+        ChatGPTRoute.siwcTextOnlyKey,
+    ]
+
+    /// Routes of the tools, the media, the email and the bot.
+    static let toolRouteKeys: Set<String> = [
+        ProviderAccounts.webFallback, KeychainHelper.openRouterWebSearchModelKey,
+        KeychainHelper.lmStudioDescriptionModelKey, KeychainHelper.lmStudioDescriptionBaseURLKey,
+        KeychainHelper.visionPreprocessorModelKey, KeychainHelper.visionPreprocessorProviderKey,
+        KeychainHelper.visionPreprocessorBackendKey, KeychainHelper.visionPreprocessorReasoningEffortKey,
         KeychainHelper.voiceTranscriptionProviderKey,
         KeychainHelper.imageGenerationProviderKey, KeychainHelper.geminiImageModelKey,
         KeychainHelper.openAIImageModelKey, KeychainHelper.openAIImagePreciseModelKey,
@@ -49,23 +64,25 @@ enum SettingsKeyRoles {
         KeychainHelper.keylessSearchKey, WebSearchBackend.secretsSelectionKey,
         KeychainHelper.emailCalendarProviderKey, KeychainHelper.agentMailInboxAddressKey,
         KeychainHelper.telegramBotTokenKey, KeychainHelper.telegramChatIdKey,
-        // Sign in with ChatGPT selection (SIWC plan §3.8, §3.9 "Route snapshot").
-        ChatGPTRoute.routeKey, ChatGPTRoute.siwcRegistrationKey, ChatGPTRoute.siwcIdentityKey,
-        ChatGPTRoute.siwcGenerationKey, ChatGPTRoute.siwcModelKey, ChatGPTRoute.siwcEffortKey,
-        ChatGPTRoute.siwcTextOnlyKey,
     ]
 
-    static let credentialKeys: Set<String> = [
+    static let credentialKeys = Set([
         KeychainHelper.openRouterApiKeyKey, KeychainHelper.openAICompatibleApiKeyKey,
         ProviderProfiles.opencodeApiKeyKey, ProviderProfiles.customApiKeyKey, ProviderProfiles.openaiApiKeyKey,
-        KeychainHelper.serperApiKeyKey, KeychainHelper.jinaApiKeyKey,
-        KeychainHelper.webSearchOpenAIApiKeyKey, KeychainHelper.webSearchOpenCodeApiKeyKey,
-        KeychainHelper.openAITranscriptionApiKeyKey, KeychainHelper.geminiApiKeyKey, KeychainHelper.openAIImageApiKeyKey,
         KeychainHelper.agentMailApiKeyKey,
         KeychainHelper.retiredGwsOAuthClientIDKey, KeychainHelper.retiredGwsOAuthClientSecretKey,
-    ]
+    ]).union(CredentialCatalog.entries.filter { $0.service != nil && $0.treatment == .visible }.map(\.key))
+
+    /// The keys of the accounts that an AI can be chosen from. A named
+    /// server keeps its key in the server list.
+    static let choiceCredentialKeys = Set(ProviderAccounts.fixed + [KeychainHelper.openAICompatibleApiKeyKey,
+                                                                    ProviderProfiles.customApiKeyKey])
+    /// All that a waiting choice of the AI is compared by. What a key is
+    /// computed from belongs here too.
+    static let choiceKeys = choiceRouteKeys.union(choiceCredentialKeys)
 
     static let otherKeys: Set<String> = [
+        ProviderAccounts.backendMigrated,
         KeychainHelper.telegramBotUsernameKey, KeychainHelper.assistantGreetingPendingKey,
         KeychainHelper.telegramPairOperationKey,
         KeychainHelper.retiredWhatsappOwnerPhoneKey,
@@ -152,9 +169,10 @@ enum SettingsKeyRoles {
     /// Digest of the route state of `store` a whole-store preparation was
     /// computed from: route values and credential PRESENCE (a key replaced
     /// by another key does not invalidate it; a key added or removed does).
-    static func routeDigest(_ store: [String: String]) -> String {
+    /// `choice`: only of what a choice of the AI is made of.
+    static func routeDigest(_ store: [String: String], choice: Bool = false) -> String {
         var pairs: [String: String] = [:]
-        for (k, v) in store where !maintenanceKeys.contains(k) {
+        for (k, v) in store where !maintenanceKeys.contains(k) && (!choice || choiceKeys.contains(k)) {
             switch role(k) {
             case .route: pairs[k] = v
             case .credential: if !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { pairs[k] = "present" }

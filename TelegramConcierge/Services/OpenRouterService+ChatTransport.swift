@@ -69,7 +69,7 @@ extension OpenRouterService {
             let attemptStarted = ProcessInfo.processInfo.systemUptime
 
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await KeyedHTTP.modelData(for: request)
 
                 guard let httpResponse = response as? HTTPURLResponse else {
                     throw OpenRouterError.invalidResponse
@@ -107,12 +107,12 @@ extension OpenRouterService {
                     }
                     if oversizedOnOpenCode {
                         let line = "\(providerLabel) chat request refused with HTTP 413 for \(model) on every attempt (\(attempt)/\(Self.oversizedBodyMaxAttempts), body \(Self.formatBytes(bodyBytes)))"
-                        print("[OpenRouterService] \(line). Raw response: \(failure.message)")
+                        print("[OpenRouterService] \(line). Reason: \(LogText.reason(failure.message))")
                         DebugTelemetry.log(.info, summary: "OpenCode 413 exhausted", detail: line, isError: true)
                         throw OpenRouterError.apiError(Self.oversizedBodyExhaustedMessage(
                             bodyBytes: bodyBytes, attempts: attempt, upstream: failure.message))
                     }
-                    print("[OpenRouterService] HTTP \(failure.statusCode) error. Raw response: \(failure.message)")
+                    print("[OpenRouterService] HTTP \(failure.statusCode) error. Reason: \(LogText.reason(failure.message))")
                     // Typed for the main conversational request only (the
                     // text is the one it always was): the turn says it in
                     // plain words (phone polish §5).
@@ -171,7 +171,7 @@ extension OpenRouterService {
                 }
                 if shouldRetryTransportError(error), attempt < Self.chatRequestMaxAttempts {
                     let delay = retryDelay(forAttempt: attempt, retryAfter: nil)
-                    print("[OpenRouterService] \(providerLabel) chat transport error for \(model) (attempt \(attempt)/\(Self.chatRequestMaxAttempts)): \(error.localizedDescription). Retrying in \(String(format: "%.2f", delay))s")
+                    print("[OpenRouterService] \(providerLabel) chat transport error for \(model) (attempt \(attempt)/\(Self.chatRequestMaxAttempts)): \(LogText.reason(error)). Retrying in \(String(format: "%.2f", delay))s")
                     try await sleepForRetry(delay)
                     attempt += 1
                     continue

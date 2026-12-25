@@ -353,8 +353,7 @@ extension ConversationManager {
         }
         var chargedThisTurn: Double { cumulativeToolSpendUSD + (roomSpend?.maintenance ?? 0) }
         var localToolInteractions: [ToolInteraction] = []
-        // Fresh bash-wait window and repeat-timeout guards for this run
-        // (BASH_V2_PLAN §9.2/§9.4 — the ledger is turn-scoped).
+        // Checks of background commands in earlier runs no longer count.
         await toolExecutor.resetBashWaitLedger()
         if let salvageRunId {
             if recoveryBlocked { recoverInterruptedTurnSalvageIfNeeded() }

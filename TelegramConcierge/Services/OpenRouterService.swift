@@ -92,7 +92,11 @@ actor OpenRouterService {
     }
     private let openRouterBaseURL = "https://openrouter.ai/api/v1/chat/completions"
     private let defaultModel = "google/gemini-3-flash-preview"
-    private var apiKey: String = ""
+    private var configuredAPIKey = ""
+    private var apiKey: String {
+        if ProviderAccounts.enabled { return KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "" }
+        return configuredAPIKey
+    }
 
     /// The user's currently selected LLM provider.
     private var currentProvider: LLMProvider {
@@ -726,15 +730,7 @@ actor OpenRouterService {
     /// The single OpenAI key: whichever slot the user filled first (the CLI
     /// wizard writes the same key to all of them).
     static func resolvedOpenAIKey() -> String {
-        for key in [KeychainHelper.webSearchOpenAIApiKeyKey,
-                    KeychainHelper.openAITranscriptionApiKeyKey,
-                    KeychainHelper.openAIImageApiKeyKey] {
-            if let value = KeychainHelper.load(key: key)?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
-                return value
-            }
-        }
-        return ""
+        MediaRouting.openAIKey(stored: KeychainHelper.loadSnapshot())
     }
 
     /// nil when neither an OpenAI nor an OpenRouter key is available.
@@ -792,7 +788,7 @@ actor OpenRouterService {
     }
 
     func configure(apiKey: String) {
-        self.apiKey = apiKey
+        configuredAPIKey = apiKey
     }
     
     // MARK: - Token Management
@@ -1504,7 +1500,7 @@ actor OpenRouterService {
             _ = editingRun.transitionToJSON()
             guard editingRun.config.form == .json else { throw rejection }
             let first = GPTPatchFormStore.shared.recordRejection(GPTPatchRoute.key(context))
-            print("[GPTPatch] freeform apply_patch refused (\(rejection.detail)); switching to the JSON form for this run")
+            print("[GPTPatch] freeform apply_patch refused (\(LogText.reason(rejection.detail))); switching to the JSON form for this run")
             StageMarkers.event("model.gpt_patch_transition", detail: rejection.detail, call: nil)
             CacheDiagnostics.noteTransition("editing-config", lane: lane)
             try Task.checkCancellation()
@@ -1538,9 +1534,10 @@ actor OpenRouterService {
 
     func executionContext(
         modelOverride: String?, providerOverride: [String]?,
-        reasoningEffortOverride: String?, textOnlyOverride: Bool?, lane: AffinityLane
+        reasoningEffortOverride: String?, textOnlyOverride: Bool?, lane: AffinityLane,
+        snapshot: [String: String]? = nil
     ) -> ProviderExecutionContext {
-        let stored = KeychainHelper.loadSnapshot()
+        let stored = snapshot ?? KeychainHelper.loadSnapshot()
         // Per-model protocol: on OpenCode Go the effective model (a lane
         // override or the main model) decides Responses vs chat completions;
         // elsewhere this is the stored runtime flag as before (v0.2.31).
@@ -1573,7 +1570,17 @@ actor OpenRouterService {
                 configurationError: wire == "responses" ? nil : "unsupported explicit provider protocol",
                 subscriptionGeneration: stored[ProviderProfiles.activeProfileKey] == "chatgpt" ? key : nil)
         }
-        // Build request — skip OpenRouter-specific fields when using a custom OpenAI-compatible endpoint
+        // Resolve the legacy chat helpers (including the authorization
+        // header, affinity input and endpoint) against this same snapshot.
+        return SettingsCapture.evaluate(store: stored) {
+            chatExecutionContext(stored: stored, modelOverride: modelOverride, providerOverride: providerOverride,
+                                 reasoningEffortOverride: reasoningEffortOverride, textOnlyOverride: textOnlyOverride, lane: lane)
+        }
+    }
+
+    private func chatExecutionContext(stored: [String: String], modelOverride: String?, providerOverride: [String]?,
+                                      reasoningEffortOverride: String?, textOnlyOverride: Bool?,
+                                      lane: AffinityLane) -> ProviderExecutionContext {
         let usingCustomEndpoint = isCustomEndpoint
 
         let effectiveModel: String = {
@@ -2058,7 +2065,7 @@ actor OpenRouterService {
                     // knows the content is missing and can recover via inspect_media.
                     // Placeholders are never cached, so a later turn retries for real.
                     if case .failure(let error)? = outcomes[idx] {
-                        print("[OpenRouterService] Vision preprocessing call failed after retries: \(error.localizedDescription) — inserting inspect_media placeholders for \(unit.count) item(s)")
+                        print("[OpenRouterService] Vision preprocessing call failed after retries: \(LogText.reason(error)) — inserting inspect_media placeholders for \(unit.count) item(s)")
                     }
                     for ref in unit {
                         replacePartWithText(
@@ -2081,7 +2088,7 @@ actor OpenRouterService {
                         // hand the main agent an explicit, actionable placeholder so it can
                         // re-read that media with inspect_media. Not cached: a retry should
                         // re-attempt rather than reuse the failure.
-                        print("[OpenRouterService] Vision preprocessing: no result for \(ref.label) — inserting inspect_media placeholder")
+                        print("[OpenRouterService] Vision preprocessing: no result for one item — inserting inspect_media placeholder")
                         replacePartWithText(
                             in: &apiMessages,
                             messageIndex: ref.messageIndex,
@@ -2756,7 +2763,7 @@ actor OpenRouterService {
         urlRequest.timeoutInterval = 120
         urlRequest.httpBody = try JSONEncoder().encode(request)
 
-        print("[OpenRouterService] inspect_media: asking \(visionModel) about \(filename)")
+        print("[OpenRouterService] inspect_media: asking \(visionModel) about a \(LogText.kind(filename))")
         let (responseData, _) = try await sendChatRequestWithRetry(
             urlRequest,
             providerLabel: "\(backend.label) vision inspect",
@@ -2870,7 +2877,7 @@ actor OpenRouterService {
         urlRequest.timeoutInterval = 120
         urlRequest.httpBody = try JSONEncoder().encode(request)
 
-        print("[OpenRouterService] inspect_media save_to: transcribing pages \(firstPage)-\(lastPage) of \(filename) via \(visionModel)")
+        print("[OpenRouterService] inspect_media save_to: transcribing pages \(firstPage)-\(lastPage) of a \(LogText.kind(filename)) via \(visionModel)")
         let (responseData, _) = try await sendChatRequestWithRetry(
             urlRequest,
             providerLabel: "\(backend.label) vision transcribe",
@@ -2912,14 +2919,21 @@ actor OpenRouterService {
             return [:]
         }
 
-        let descriptionInheritsResponses = ProviderProfiles.usesResponses && !isTextOnlyModel
-            && (KeychainHelper.load(key: KeychainHelper.lmStudioDescriptionBaseURLKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let stored = KeychainHelper.loadSnapshot()
+        let (currentProvider, baseURL, activeAPIKey, apiKey, model, reasoningEffort, isTextOnlyModel) =
+            SettingsCapture.evaluate(store: stored) {
+                (self.currentProvider, self.baseURL, self.activeAPIKey, self.apiKey, self.model, self.reasoningEffort, self.isTextOnlyModel)
+            }
+        let alternate = (stored[KeychainHelper.lmStudioDescriptionBaseURLKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let descriptionInheritsResponses = SettingsCapture.evaluate(store: stored) { ProviderProfiles.usesResponses }
+            && !isTextOnlyModel && alternate.isEmpty
         let descriptionSnapshot = descriptionInheritsResponses ? executionContext(
-            modelOverride: KeychainHelper.load(key: KeychainHelper.lmStudioDescriptionModelKey),
-            providerOverride: nil, reasoningEffortOverride: nil, textOnlyOverride: false, lane: AffinityLane.ephemeral(UUID())).forOperation(.fileDescription) : nil
+            modelOverride: stored[KeychainHelper.lmStudioDescriptionModelKey],
+            providerOverride: nil, reasoningEffortOverride: nil, textOnlyOverride: false,
+            lane: AffinityLane.ephemeral(UUID()), snapshot: stored).forOperation(.fileDescription) : nil
         defer { descriptionSnapshot?.responsesTurn.close() }
         let usingVisionPreprocessorForDescriptions = isTextOnlyModel
-        let usingCustomEndpointForDescriptions = isCustomEndpoint && !usingVisionPreprocessorForDescriptions
+        let usingCustomEndpointForDescriptions = currentProvider.isCustomEndpoint && !usingVisionPreprocessorForDescriptions
 
         // Text-only mode: descriptions ride the same vision backend as the
         // live OCR proxy (OpenAI by default in the CLI, OpenRouter if chosen).
@@ -2941,12 +2955,11 @@ actor OpenRouterService {
             descriptionModel = visionDescriptionBackend.model
             descriptionURL = visionDescriptionBackend.url
         } else if usingCustomEndpointForDescriptions {
-            let descModel = KeychainHelper.load(key: KeychainHelper.lmStudioDescriptionModelKey)?
+            let descModel = stored[KeychainHelper.lmStudioDescriptionModelKey]?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             descriptionModel = descModel.isEmpty ? model : descModel
 
-            var descBase = KeychainHelper.load(key: KeychainHelper.lmStudioDescriptionBaseURLKey)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var descBase = alternate
             if descBase.isEmpty { descBase = baseURL } else {
                 while descBase.hasSuffix("/") { descBase.removeLast() }
                 if descBase.hasSuffix("/chat/completions") { /* already full */ }
@@ -3008,7 +3021,7 @@ actor OpenRouterService {
         for file in files {
             guard isInlineMimeTypeSupported(file.mimeType) else {
                 descriptions[file.filename] = fallbackDescriptionForUnsupportedFile(filename: file.filename, mimeType: file.mimeType)
-                print("[OpenRouterService] Skipping file description multimodal upload for \(file.filename) due to unsupported MIME type: \(file.mimeType)")
+                print("[OpenRouterService] Skipping file description multimodal upload for a file due to unsupported MIME type: \(file.mimeType)")
                 continue
             }
 
@@ -3100,10 +3113,8 @@ actor OpenRouterService {
             // not the OpenCode runtime: the stored value is sent raw there,
             // as on every other OpenAI-compatible profile (Codex R1,
             // 2026-09-22). Local: nil.
-            let separateDescriptionEndpoint = !(KeychainHelper.load(key: KeychainHelper.lmStudioDescriptionBaseURLKey) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let descriptionOnOpenCode = currentProvider == .openAICompatible && !separateDescriptionEndpoint
-                && ProviderProfiles.isOpenCodeRuntime(stored: KeychainHelper.loadSnapshot())
+            let descriptionOnOpenCode = currentProvider == .openAICompatible && alternate.isEmpty
+                && ProviderProfiles.isOpenCodeRuntime(stored: stored)
             descriptionReasoningEffortField = descriptionOnOpenCode
                 ? Self.openAICompatibleChatReasoning(effort: reasoningEffort, model: descriptionModel,
                                                      onOpenCodeRuntime: true).reasoningEffort
@@ -3147,9 +3158,12 @@ actor OpenRouterService {
         urlRequest.httpMethod = "POST"
         let descriptionCredential: String
         if usingCustomEndpointForDescriptions {
-            // Custom endpoint (local or remote OpenAI-compatible): use its provider-specific auth.
-            urlRequest.setValue(authorizationHeaderValue, forHTTPHeaderField: "Authorization")
-            descriptionCredential = activeAPIKey
+            // A separate description host never receives the main bearer.
+            descriptionCredential = currentProvider == .lmStudio || ProviderAccounts.same(descriptionURL, baseURL)
+                ? activeAPIKey : ""
+            if !descriptionCredential.isEmpty {
+                urlRequest.setValue("Bearer " + descriptionCredential, forHTTPHeaderField: "Authorization")
+            }
         } else if let visionDescriptionBackend {
             // Text-only mode: same credentials as the vision backend.
             urlRequest.setValue("Bearer \(visionDescriptionBackend.bearer)", forHTTPHeaderField: "Authorization")
@@ -3163,7 +3177,7 @@ actor OpenRouterService {
         urlRequest.timeoutInterval = usingCustomEndpointForDescriptions ? 1200 : 360
         urlRequest.httpBody = try JSONEncoder().encode(request)
         
-        let (data, response) = try await URLSession.shared.data(for: urlRequest)
+        let (data, response) = try await KeyedHTTP.modelData(for: urlRequest)
         
         guard let httpResponse = response as? HTTPURLResponse else {
             throw OpenRouterError.invalidResponse

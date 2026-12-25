@@ -11,6 +11,7 @@ extension BrigliaLinkSelfCheck {
         }
         wireFrames(log, event)
         wireRefusals(log, event)
+        wireAdditions(log, event, secret)
         wireFilters(log, event, secret)
         wireSession(log, event, secret)
         wireSessionAuth(log, event, secret)
@@ -100,6 +101,60 @@ extension BrigliaLinkSelfCheck {
         for (index, (what, text, failure)) in clientCases.enumerated() {
             log.refused("RW10 a client frame that is \(what) is refused (case \(index + 1))", failure) { _ = try ClientFrame(frame: bytes(text)) }
         }
+    }
+
+    /// Optional elements a relay may add at the end of three replies: a value
+    /// after the message of `OK` and `CLOSED` (NIP-01, 2026-11-05) and an array
+    /// of hints on `EOSE` (NIP-67). Everything else keeps its exact count.
+    private static func wireAdditions(_ log: CheckLog, _ event: NostrEvent, _ secret: LinkSecretKey) {
+        let id = event.id
+        let slow = "rate-limited: slow down there chief"
+        let longer: [(String, String, RelayFrame)] = [
+            ("EOSE with the hint finish", "[\"EOSE\",\"bl\",[\"finish\"]]", .endOfStored(subscription: "bl")),
+            ("EOSE with the hint more", "[\"EOSE\",\"bl\",[\"more\"]]", .endOfStored(subscription: "bl")),
+            ("EOSE with two hints", "[\"EOSE\",\"bl\",[\"auth\",\"finish\"]]", .endOfStored(subscription: "bl")),
+            ("EOSE with no hint in the array", "[\"EOSE\",\"bl\",[]]", .endOfStored(subscription: "bl")),
+            ("EOSE with a hint nobody has defined yet", "[\"EOSE\",\"bl\",[\"later\",1]]", .endOfStored(subscription: "bl")),
+            ("EOSE with an element after the hints", "[\"EOSE\",\"bl\",[\"finish\"],\"x\"]", .endOfStored(subscription: "bl")),
+            ("OK refused with a wait", "[\"OK\",\"" + id + "\",false,\"" + slow + "\",\"1000\"]", .ok(eventID: id, accepted: false, message: slow)),
+            ("OK accepted with a value", "[\"OK\",\"" + id + "\",true,\"\",\"x\"]", .ok(eventID: id, accepted: true, message: "")),
+            ("OK with two elements after the message", "[\"OK\",\"" + id + "\",true,\"\",\"x\",{\"a\":1}]", .ok(eventID: id, accepted: true, message: "")),
+            ("CLOSED with a wait", "[\"CLOSED\",\"bl\",\"" + slow + "\",\"2500\"]", .closed(subscription: "bl", message: slow)),
+        ]
+        for (what, text, frame) in longer {
+            log.check("RW37 \(what) is read as the reply without it", (try? RelayFrame(frame: bytes(text))) == frame)
+        }
+        let refused: [(String, String, RelayWire.Failure)] = [
+            ("EOSE without a subscription", "[\"EOSE\"]", .arity),
+            ("CLOSED without a message", "[\"CLOSED\",\"bl\"]", .arity),
+            ("EVENT with an element after the event", "[\"EVENT\",\"bl\"," + event.encoded() + ",\"x\"]", .arity),
+            ("NOTICE with an element after the message", "[\"NOTICE\",\"hello\",\"x\"]", .arity),
+            ("AUTH with an element after the challenge", "[\"AUTH\",\"c-1\",\"x\"]", .arity),
+            ("longer EOSE with an empty subscription id", "[\"EOSE\",\"\",[\"finish\"]]", .shape("subscription")),
+            ("longer OK with a text for the flag", "[\"OK\",\"" + id + "\",\"true\",\"\",\"1000\"]", .shape("accepted")),
+            ("longer CLOSED with a number for the message", "[\"CLOSED\",\"bl\",1,\"2500\"]", .shape("message")),
+        ]
+        for (what, text, failure) in refused {
+            log.refused("RW38 a relay frame that is \(what) is refused", failure) { _ = try RelayFrame(frame: bytes(text)) }
+        }
+        log.refused("RW38 a client's CLOSE keeps its exact count", RelayWire.Failure.arity) { _ = try ClientFrame(frame: bytes("[\"CLOSE\",\"bl\",[\"finish\"]]")) }
+        log.refused("RW39 what is read past still counts toward the size limit", RelayWire.Failure.tooLarge) {
+            _ = try RelayFrame(frame: bytes("[\"EOSE\",\"bl\",[\"" + String(repeating: "h", count: RelayWire.maximumFrameBytes) + "\"]]"))
+        }
+        var entropy = ScriptedEntropy(seed: "wire-additions")
+        var session = RelaySession(address: "wss://relay.example", subscription: "bl", filter: RelayFilter(kinds: [1059], recipients: [secret.publicKey.hex]))
+        _ = session.connectionUp()
+        _ = session.publish(event)
+        func feed(_ text: String) -> [RelaySession.Output] {
+            session.received(bytes(text), secret: secret, now: LinkTime(seconds: 1_800_000_000), entropy: &entropy)
+        }
+        var caughtUp = false, answered = false, ended = false
+        if case .caughtUp? = feed("[\"EOSE\",\"bl\",[\"finish\"]]").first { caughtUp = true }
+        if case .published(let got, false, .rateLimited)? = feed("[\"OK\",\"" + id + "\",false,\"" + slow + "\",\"1000\"]").first { answered = sameBytes(got, id) }
+        if case .subscriptionEnded(.rateLimited)? = feed("[\"CLOSED\",\"bl\",\"" + slow + "\",\"2500\"]").first { ended = true }
+        log.check("RW40 the session acts on the longer replies: caught up, publish answered, subscription ended, nothing refused",
+                  caughtUp && answered && ended && session.unanswered == 0 && session.health.refusedFrames == 0,
+                  "caught up \(caughtUp), answered \(answered), ended \(ended), refused \(session.health.refusedFrames)")
     }
 
     private static func wireFilters(_ log: CheckLog, _ event: NostrEvent, _ secret: LinkSecretKey) {

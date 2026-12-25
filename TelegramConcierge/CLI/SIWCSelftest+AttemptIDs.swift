@@ -534,7 +534,7 @@ extension SIWCSelftest {
         gate.release("end")
         let savedReply = await saved.value
         c.check("AI16c: B started before A's paste (saved, not switched) returned: the payload carries A's own outcome, ok (a login was saved)",
-                outcome(savedReply)["ok"] as? Bool == true && (outcome(savedReply)["message"] as? String)?.contains("saved") == true
+                outcome(savedReply)["ok"] as? Bool == true && (outcome(savedReply)["message"] as? String)?.hasPrefix(SIWCFlow.notUsedYet.lead) == true
                     && outcome(savedReply)["pending"] as? String == a2.pending && flow.status.pending == b2.pending, "\(String(describing: savedReply))")
         // B started, or a start refused, after A's paste finished and before
         // the response is built (`afterPerformForTesting`).

@@ -116,7 +116,7 @@ struct PhoneCommand: AsyncParsableCommand {
             if reply["ok"] as? Bool != true { throw ExitCode(1) }
         case "reset":
             if !yes {
-                print("Reset the phone link? Every phone is removed and has to be paired again, and each starts an empty chat.")
+                print("Reset the phone link\(AssistantProfile.isDefault ? " for all assistants on this computer" : "")? Every phone is removed and has to be paired again, and each starts an empty chat.")
                 print("A removed phone that has not been told to erase its chat yet will not be told after the reset.")
                 print("Type yes to go on: ", terminator: "")
                 guard readLine()?.trimmingCharacters(in: .whitespaces).lowercased() == "yes" else {

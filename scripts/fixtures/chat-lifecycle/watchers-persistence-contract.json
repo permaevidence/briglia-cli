@@ -1,0 +1,7 @@
+{
+  "note": "Only ToolModels.swift changed since the room contract: the manage_reminders tool (scripts/manage_reminders_migration.py), the texts of the bash tools (scripts/bash_waits_migration.py) and one log line (scripts/log_text_migration.py). None of them changes a persisted type. Every other persisted file and declaration is still pinned by the room contract.",
+  "sha256": {
+    "TelegramConcierge/Models/ToolModels.swift": "5c41fb60f49af96dd5608b749fcb78351de783541d509db1fcde93e630d310de"
+  },
+  "source": "4dd86133de03b484bed62fb81ce59935b89a7de8"
+}

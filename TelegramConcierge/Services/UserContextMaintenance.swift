@@ -632,7 +632,7 @@ extension ConversationArchiveService {
                 } catch {
                     if Task.isCancelled { return finish(.cancelled) }
                     lastError = error
-                    print("[ArchiveService] User profile maintenance pass \(pass) attempt \(attempt) failed: \(error)")
+                    print("[ArchiveService] User profile maintenance pass \(pass) attempt \(attempt) failed: \(LogText.reason(error))")
                     if UserContextMaintenance.classify(error) == .deterministic { failureKind = .deterministic; break attempts }
                     if error is SendBudgetExhausted || error is AuthBudgetExhausted { break attempts }
                 }

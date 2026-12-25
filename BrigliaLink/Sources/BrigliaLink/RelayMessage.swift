@@ -266,6 +266,12 @@ public enum RelayFrame: Sendable, Equatable {
     }
 
     /// Reads a frame a relay sent. The raw size is checked first.
+    ///
+    /// A relay may add optional elements at the end of three replies: a value
+    /// after the message of `OK` and `CLOSED` (NIP-01, such as the wait after
+    /// `rate-limited`), and an array of hints on `EOSE` (NIP-67). They are
+    /// read past, not used: the frame still says what it said without them,
+    /// and refusing it would leave a publish or a subscription unanswered.
     public init(frame bytes: [UInt8]) throws {
         let elements = try RelayWire.parsed(bytes)
         let label = elements[0].stringValue ?? ""
@@ -273,17 +279,17 @@ public enum RelayFrame: Sendable, Equatable {
             guard elements.count == 3 else { throw RelayWire.Failure.arity }
             self = .event(subscription: try RelayWire.subscription(elements[1]), event: try RelayWire.event(elements[2]))
         } else if LinkText.same(label, "OK") {
-            guard elements.count == 4 else { throw RelayWire.Failure.arity }
+            guard elements.count >= 4 else { throw RelayWire.Failure.arity }
             guard let eventID = elements[1].stringValue, LinkHex.isLowerHex(eventID, count: 64) else {
                 throw RelayWire.Failure.shape("event id")
             }
             guard case .bool(let accepted) = elements[2] else { throw RelayWire.Failure.shape("accepted") }
             self = .ok(eventID: eventID, accepted: accepted, message: try RelayWire.message(elements[3]))
         } else if LinkText.same(label, "EOSE") {
-            guard elements.count == 2 else { throw RelayWire.Failure.arity }
+            guard elements.count == 2 || (elements.count > 2 && elements[2].arrayValue != nil) else { throw RelayWire.Failure.arity }
             self = .endOfStored(subscription: try RelayWire.subscription(elements[1]))
         } else if LinkText.same(label, "CLOSED") {
-            guard elements.count == 3 else { throw RelayWire.Failure.arity }
+            guard elements.count >= 3 else { throw RelayWire.Failure.arity }
             self = .closed(subscription: try RelayWire.subscription(elements[1]), message: try RelayWire.message(elements[2]))
         } else if LinkText.same(label, "NOTICE") {
             guard elements.count == 2 else { throw RelayWire.Failure.arity }

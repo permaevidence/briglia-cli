@@ -29,6 +29,31 @@ final class SIRound1Box: @unchecked Sendable {
     }
 }
 
+/// A phone's right to go on, for SI14 to SI20: the next looks meet a file
+/// in use, and the one after them finds the phone, or that it was removed.
+final class SIRight: @unchecked Sendable {
+    private let lock = NSLock()
+    private var busy = 0
+    private var gone = false
+    private var met = 0
+
+    func hold(_ looks: Int, removed: Bool = false) {
+        lock.lock(); defer { lock.unlock() }
+        busy = looks
+        gone = removed
+    }
+    /// How many looks met a file in use.
+    var inUse: Int { lock.lock(); defer { lock.unlock() }; return met }
+
+    func look() throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard busy > 0 else { return !gone }
+        busy -= 1
+        met += 1
+        throw PhonePrivateFile.Unknown(busy: true)
+    }
+}
+
 extension PhoneManagerLab {
     /// Records of the official store (the logins saved).
     func siLoginRecords() -> Int { ((try? SIWCStore.resolved().readTokens()) ?? nil)?.records.count ?? 0 }
@@ -52,6 +77,162 @@ extension PhoneManagerLab {
         await siClean(saved); await siActivationWindow(saved, remove: true)
         await siClean(saved); await siActivationWindow(saved, remove: false)
         SIWCFlow.shared.commitActivation = { await SettingsClient.commit($0, stillValid: $1) }
+        await siInUse(saved)
+        await siClean(saved)
+    }
+
+    /// How a `finish` ended.
+    private struct SIEnd {
+        var code = "none"
+        var logins = 0
+        var codes = 0
+        var switches = 0
+        var inUse = 0
+        var revoked = 0
+        var route = "none"
+        var text: String {
+            "result \(code) logins +\(logins) codes \(codes) switches \(switches) in use \(inUse) revoked \(revoked) route \(route)"
+        }
+    }
+
+    /// A phone's sign-in from `start` to the end of its `finish`, with
+    /// `right` as the phone's permission. The steps run once the login was
+    /// fetched, before and after it is saved, and when Briglia is about to
+    /// switch to it for the first time.
+    private func siFinish(_ id: String, _ right: SIRight,
+                          fetched: @escaping @Sendable () -> Void = {},
+                          saving: @escaping @MainActor @Sendable (_ attempt: String, _ other: PhoneSignIn) async -> Void = { _, _ in },
+                          saved: @escaping @Sendable () -> Void = {},
+                          switching: @escaping @Sendable () -> Void = {}) async -> SIEnd {
+        var end = SIEnd()
+        let manager = await fresh()
+        let codes = SICodes()
+        let switches = SICodes()
+        let fake = siFlow(manager, codes)
+        let flow = SIWCFlow.shared
+        var entropy = SystemEntropy()
+        let permission = PhonePermission(handoff: { commit in
+            guard (try? right.look()) == true else { return false }
+            commit()
+            return true
+        }, look: { try right.look() })
+        let context = PhoneRequestContext(device: LinkSecretKey.generate(entropy: &entropy).publicKey, requestID: id,
+                                          pairingGeneration: 1, wipeGeneration: 1,
+                                          validity: PhoneRequestValidity(permission: permission))
+        let signIn = PhoneSignIn(manager: manager, context: context)
+        guard let start = siSignIn("\(id)a", "start") else { return end }
+        let started = await signIn.run(start)
+        guard started.code == "waiting", let attempt = flow.status.pending, let url = flow.status.url,
+              let finish = siSignIn(id, "finish", address: SIWCSelftest.callbackURL(SIWCFlow.Status(url: url), code: "\(id)-CODE"),
+                                    attempt: attempt) else {
+            end.code = "not started: \(started.code)"
+            return end
+        }
+        let before = siLoginRecords()
+        let exchange = flow.exchange
+        flow.exchange = { (one: SIWCSignIn, two: SIWCAttempt, code: String, client: String) async throws -> SIWCSignInResult in
+            let result = try await exchange(one, two, code, client)
+            fetched()
+            return result
+        }
+        flow.writer = SIWCWriterAccess(run: { body in
+            await saving(attempt, signIn)
+            let refusal = await SIWCWriterAccess.live.run(body)
+            saved()
+            return refusal
+        })
+        flow.commitActivation = { change, check in
+            switches.add("switch")
+            if switches.all.count == 1 { switching() }
+            return await SettingsClient.commit(change, stillValid: check)
+        }
+        end.code = await signIn.run(finish).code
+        flow.writer = .live
+        flow.commitActivation = { await SettingsClient.commit($0, stillValid: $1) }
+        end.logins = siLoginRecords() - before
+        end.codes = codes.all.count
+        end.switches = switches.all.count
+        end.inUse = right.inUse
+        end.revoked = fake.revoked.count
+        end.route = KeychainHelper.load(key: ChatGPTRoute.routeKey) ?? "none"
+        return end
+    }
+
+    /// SI14 to SI20: the list of assistants, which says whether the phone is
+    /// still allowed, is in use at the moment it is looked at.
+    private func siInUse(_ saved: [String: String]) async {
+        func applied(_ label: String, _ end: SIEnd, inUse: Int, switches: Int = 1) {
+            log.check(label, end.code == "applied" && end.logins == 1 && end.codes == 1 && end.revoked == 0
+                        && end.route == "siwc" && end.inUse == inUse && end.switches == switches, end.text)
+        }
+        await siClean(saved)
+        let one = SIRight()
+        applied("SI14 the list is in use right after ChatGPT gave the login: the sign-in goes on, the login is saved once and Briglia switches to it",
+                await siFinish("si14", one, fetched: { one.hold(2) }), inUse: 2)
+
+        await siClean(saved)
+        let two = SIRight()
+        applied("SI15 the same right before the login is saved",
+                await siFinish("si15", two, saving: { _, _ in two.hold(2) }), inUse: 2)
+
+        await siClean(saved)
+        let three = SIRight()
+        applied("SI16 the same right after the login was saved",
+                await siFinish("si16", three, saved: { three.hold(2) }), inUse: 2)
+
+        await siClean(saved)
+        let four = SIRight()
+        applied("SI17 the same when Briglia is about to switch to the login: only the switch is made again",
+                await siFinish("si17", four, switching: { four.hold(1) }), inUse: 1, switches: 2)
+
+        // The list stays in use until the sign-in was cancelled.
+        await siClean(saved)
+        let five = SIRight()
+        let refused = SIRound1Box()
+        let cancelled = await siFinish("si18", five, saving: { (attempt: String, other: PhoneSignIn) in
+            five.hold(Int.max)
+            Task { @MainActor in
+                if let start = try? ControlMessage(.signIn, [.init("id", .string("si18b")), .init("action", .string("start"))]) {
+                    // This request's own first look must not wait.
+                    let free = PhoneSignIn(manager: other.manager, context: PhoneRequestContext(
+                        device: other.context.device, requestID: "si18b", pairingGeneration: 1, wipeGeneration: 1,
+                        validity: PhoneRequestValidity()))
+                    refused.value = await free.run(start).code == "already_waiting"
+                }
+                let ending = Task { @MainActor in _ = await SIWCFlow.shared.cancelAttempt(attempt) }
+                await transportPause(0.3)
+                five.hold(0)
+                await ending.value
+            }
+        })
+        log.check("SI18 the sign-in is cancelled while its save waits for the list: a second sign-in is refused until then, no login is saved, the one ChatGPT gave is withdrawn and Briglia is not switched",
+                  refused.value && cancelled.code == "cancelled" && cancelled.logins == 0 && cancelled.codes == 1
+                    && cancelled.revoked == 1 && cancelled.switches == 0 && cancelled.route != "siwc" && cancelled.inUse > 1,
+                  "second refused \(refused.value) \(cancelled.text)")
+
+        await siClean(saved)
+        let six = SIRight()
+        let removed = await siFinish("si19", six, saving: { _, _ in six.hold(3, removed: true) })
+        log.check("SI19 the phone was removed meanwhile: once the list can be read, no login is saved and Briglia is not switched",
+                  removed.code == "revoked" && removed.logins == 0 && removed.codes == 1 && removed.revoked == 1
+                    && removed.switches == 0 && removed.route != "siwc" && removed.inUse == 3, removed.text)
+
+        // Another program starts a sign-in in the same place.
+        await siClean(saved)
+        let seven = SIRight()
+        let later = SICodes()
+        let overtaken = await siFinish("si20", seven, saving: { _, _ in
+            let next = SIWCFlow.shared.makeSignIn()
+            guard let attempt = try? await next.start(port: 0, expectedClientId: nil) else { return }
+            later.add(attempt.pending)
+            seven.hold(2)
+        })
+        let waiting = ((try? SIWCStore.resolved().readTokens()) ?? nil)?.pendingLogin
+        log.check("SI20 a later sign-in took this one's place while the list was in use: nothing is saved and the later one still waits",
+                  overtaken.code == "refused" && overtaken.logins == 0 && overtaken.codes == 1 && overtaken.switches == 0
+                    && overtaken.route != "siwc" && overtaken.inUse == 2 && later.all.count == 1 && waiting == later.all.first,
+                  "\(overtaken.text) later \(later.all.count) still waits \(waiting != nil && waiting == later.all.first)")
+        await SIWCActivity.shared.cancelOwned(store: SIWCStore.resolved().directory, pending: later.all.first)
     }
 
     /// SI11 (C1, the save): the save of a phone's `finish` waits for the

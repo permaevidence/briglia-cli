@@ -147,7 +147,7 @@ actor OpenRouterImageService {
     private let endpointURL: URL
     private let timeout: TimeInterval
 
-    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
+    init(transport: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = { try await KeyedHTTP.serviceData(for: $0) },
          endpoint: URL = URL(string: OpenRouterImageService.endpoint)!,
          timeout: TimeInterval = OpenRouterImageService.defaultTimeout) {
         self.transport = transport
@@ -483,6 +483,14 @@ actor OpenRouterImageService {
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse, Ticket) {
         try Task.checkCancellation()
         if let pause = SpendGate.pauseReason() { throw ServiceError.notSent(pause) }
+        if ProviderAccounts.enabled {
+            let store = try ProviderAccounts.serviceSnapshot()
+            guard MediaRouting.servedImageBackend(stored: store) == .openRouter,
+                  ProviderAccounts.same(request.value(forHTTPHeaderField: "Authorization"),
+                                        "Bearer \(MediaRouting.openRouterKey(stored: store))") else {
+                throw ProviderAccounts.Failure()
+            }
+        }
         let chargeId = UUID()
         do { try ToolChargeLedger.beginInFlight(chargeId: chargeId, stage: Self.spendStage) } catch {
             throw ServiceError.notSent("its spend could not be tracked durably (\(error.localizedDescription))")

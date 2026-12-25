@@ -29,8 +29,8 @@ extension PhoneManagerLab {
         let wipe = service.snapshot().wipeGeneration
         let first = UpgradeAuthority.phone(legacy, link: identity, epoch: PhoneLinkEpoch.read(), wipe: wipe)
         let second = UpgradeAuthority.phone(capable, link: identity, epoch: PhoneLinkEpoch.read(), wipe: wipe)
-        log.check("mixed results and restart recipients", service.updateRecipient(first)?.key.hex == legacy.key.hex
-                  && service.updateRecipient(second) == nil
+        log.check("mixed results and restart recipients", service.updateRecipientState(first).value?.key.hex == legacy.key.hex
+                  && service.updateRecipientState(second).value == nil
                   && card?.value("sections")?.member("status")?.member("updates")?.member("schema") == .integer(1))
         let telegram = addTelegram(manager)
         manager.noteUserActivity(on: appChat)

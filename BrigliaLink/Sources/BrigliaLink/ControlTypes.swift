@@ -109,9 +109,10 @@ extension ControlType {
             // capability tokens have no effect. Absence preserves old peers.
             return [F.required("id", W.id), F.required("sections", .list(.choice(W.sections), 8)),
                     F.possible("caps", .list(.token(32), 8)),
-                    F.possible("provider", .token(32)), F.possible("server", .token(64))]
+                    F.possible("provider", .token(32)), F.possible("server", .token(64)), F.possible("host_query", .later)]
         case .state:
-            return [F.required("id", W.id), F.required("v", .integer(1, 1_000)), F.required("sections", .keyed(W.sections))]
+            return [F.required("id", W.id), F.required("v", .integer(1, 1_000)), F.required("sections", .keyed(W.sections)),
+                    F.secret("grant", .later, required: false)]
         case .stateChanged:
             return [F.possible("sections", .list(.choice(W.sections), 8))]
         case .keyAdd:
@@ -146,7 +147,7 @@ extension ControlType {
                     F.possible("status", .choice(["applied", "pending"])), F.possible("state", .later)]
         case .pushRegister:
             return [F.required("id", W.id), F.required("token", .label(200)), F.required("capability", .label(200)),
-                    F.required("environment", .choice(["production", "sandbox"]))]
+                    F.required("environment", .choice(["production", "sandbox"])), F.possible("notification_route", .hex(32))]
         case .relays:
             return [F.required("version", W.positive), F.required("set", .list(W.address, 8))]
         case .unpair:
@@ -163,9 +164,37 @@ extension ControlType {
         }
     }
 
+    /// Disjoint numbered forms. No line can accompany a typed operation,
+    /// and no opaque provider state can ride along with its receipt.
+    func checkedFields(_ members: [LinkJSON.Member]) throws -> [LinkJSON.Member] {
+        typealias F = ControlField
+        let operation = members.contains { LinkText.same($0.name, "operation") }
+        var schema = fields
+        if operation && (self == .command || self == .providerResult) {
+            schema = [F.required("id", ControlWords.id)]
+            if self == .providerResult {
+                schema += [F.required("ok", .flag), F.required("code", .token(32))]
+            }
+            schema += [F.required("pairing", ControlWords.positive), F.required("operation", .later)]
+        }
+        let ordered = try ControlSchema.checked(members, schema)
+        if ordered.count != members.count && (self == .pushRegister || operation || members.contains(where: {
+            LinkText.same($0.name, "host_query") || LinkText.same($0.name, "grant")
+        })) { throw ControlFailure.json(.duplicateName) }
+        return ordered
+    }
+
     /// Rules across fields that the field table cannot say.
     func checkRules(_ message: ControlMessage) throws {
         switch self {
+        case .command where message.has("operation"):
+            _ = try AssistantOperation(request: message)
+        case .providerResult where message.has("operation"):
+            _ = try AssistantOperationResult(message: message)
+        case .stateGet where message.has("host_query"):
+            _ = try PickerHostQuery(request: message)
+        case .state where message.has("grant"):
+            _ = try AssistantEnrollment.parse(message)
         case .ack:
             // Exactly one shape: the phone's cumulative `upto`, or the
             // assistant's answer about one item or request (`mid`, `state`).
@@ -225,6 +254,8 @@ extension ControlType {
     /// when that party may not transmit it at all.
     func transport(of message: ControlMessage, sentBy party: LinkParty) -> ControlTransport? {
         switch (self, party) {
+        case (.state, .assistant) where message.has("grant"):
+            return .ephemeral
         case (.pairRequest, .phone), (.reconcile, .phone), (.unpair, .phone), (.stateGet, .phone),
              (.keyAdd, .phone), (.keyReplace, .phone), (.serverCheck, .phone):
             return .durable

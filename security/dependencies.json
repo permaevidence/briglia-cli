@@ -265,11 +265,11 @@
    "id": "github-release:agentmail-cli",
    "name": "agentmail-to/agentmail-cli",
    "owner": "briglia-private",
-   "pin": "compiled archive SHA-256 per target: aarch64-apple-darwin=01177d7b2d02, aarch64-unknown-linux-musl=2bf5310c9ca5, x86_64-apple-darwin=6c143440548c, x86_64-unknown-linux-musl=993d8ef53b1e",
+   "pin": "compiled archive SHA-256 per target: aarch64-apple-darwin=ca391c251017, aarch64-unknown-linux-musl=5765bde8147f, x86_64-apple-darwin=5fa9df42f722, x86_64-unknown-linux-musl=bc88aaa78a95",
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "TelegramConcierge/Services/AgentMailInstaller.swift",
-   "version": "1.3.0",
+   "version": "1.10.3",
    "watch": "github-repo-advisories"
   },
   {

@@ -101,7 +101,7 @@ final class MenuValidity: @unchecked Sendable {
     private var epoch = 0
     private var revisions: [String: Int] = [:]
     /// The authorizer's generation check (the quick setup's checkpointSync).
-    var authCheck: @Sendable (Int) throws -> Void = { _ in }
+    var authCheck: (@Sendable (Int) throws -> Void)?
 
     /// A ticket for a new action; `claim` makes it the newest on `slot`,
     /// voiding every earlier ticket on that slot.
@@ -121,7 +121,7 @@ final class MenuValidity: @unchecked Sendable {
     }
 
     func check(_ t: Ticket) throws {
-        do { try authCheck(t.generation) } catch { throw Voided.revoked }
+        do { try authCheck?(t.generation) } catch { throw Voided.revoked }
         lock.lock(); defer { lock.unlock() }
         guard t.epoch == epoch else { throw Voided.revoked }
         if let slot = t.slot, revisions[slot, default: 0] != t.revision { throw Voided.superseded }
@@ -181,6 +181,10 @@ final class MenuWorkflow {
         /// (0.2.80) This request's paste's own final outcome, for its
         /// response (`siwc_outcome`): never a field another request can take.
         var pasteOutcome: SIWCFlow.Status?
+        // Only the admitted request may ask for the private card or open
+        // the attempt it started. Never cache account data on the workflow.
+        var wantsSIWCAccount = false
+        var siwcStart: MenuSIWCStart?
     }
 
     /// Stage S8 (Codex round 1, R4): what one phone request carries into
@@ -263,6 +267,13 @@ final class MenuWorkflow {
     private(set) var login: Login?
     /// Sign in with ChatGPT sign-in of the process serving this page (SIWC plan §3.10).
     var siwcFlow: SIWCFlow = .shared
+    // Rotated before starting. An old card cannot be replayed after cancel.
+    var siwcCardNonce = UUID()
+    // Only attempt IDs, never the card or approval. A poll cannot publish
+    // the link ahead of the start reply's checks, and rotating this menu
+    // may cancel only the shared switch it owns.
+    var siwcOpening: String?
+    var siwcMenuSwitch: String?
     private var loginTask: Task<Void, Never>?
     private var loginAttempt: UUID?
 
@@ -321,6 +332,9 @@ final class MenuWorkflow {
     var assistantDetailsAt: Date?
     var assistantDetailsTask: Task<Void, Never>?
     var assistantsBusy: String?
+    /// Turned on from this page, until it is on; and being turned off now.
+    var assistantTurnedOnAt: [String: Date] = [:]
+    var assistantTurningOff: String?
     /// Phone app card (experimental phone channel, stage S6): the pairing
     /// code this page is showing, until it is used, cancelled or expired.
     var phoneCode: MenuPhoneCode?
@@ -400,6 +414,10 @@ final class MenuWorkflow {
         loginTask?.cancel()
         loginAttempt = nil
         login = nil
+        if let attempt = siwcMenuSwitch {
+            siwcMenuSwitch = nil
+            _ = await siwcFlow.cancelAttempt(attempt)
+        }
         await endPairing()
         for t in pending { t.cancel() }
         for t in requestTasks.values { t.cancel() }
@@ -468,7 +486,7 @@ final class MenuWorkflow {
     /// they need it saved first.
     func activationBlocked(_ lane: MenuLane) -> String? {
         guard lane.needsOpenAI, !openAIKeySaved else { return nil }
-        return L("This lane needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it.",
+        return L("This AI provider needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it.",
                  "Questo fornitore richiede una chiave API di OpenAI (Briglia la usa per leggere le pagine web). Aggiungi prima la chiave, poi sceglilo.")
     }
 
@@ -773,7 +791,7 @@ final class MenuWorkflow {
             "platform": env.isLinux ? "linux" : "macos",
             "lang": lang,
             "complete": snapshot.setupComplete || (toolchain != nil && missingRequired.isEmpty),
-            "steps": steps, "name": s.userName, "chatgpt": chatgpt, "ai": aiStatus(), "telegram": tg, "keys": keys, "web": web,
+            "steps": steps, "name": s.userName, "assistant": ["name": s.assistantName, "is_new": s.assistantIsNew, "character": s.assistantCharacter ?? ""] as [String: Any], "chatgpt": chatgpt, "ai": aiStatus(), "telegram": tg, "keys": keys, "web": web,
             "email": ["on": isDone(.email), "inbox": s.agentMailInbox, "tool_installed": s.agentMailCLIInstalled] as [String: Any],
             "computer": ["fda": s.fdaGranted, "terminal_app": s.terminalApp, "keep_awake_ok": s.keepAwakeOK,
                          "keep_awake_summary": env.isLinux ? s.keepAwakeSummary : L("Briglia keeps this Mac awake while it runs (a closed lid or a manual sleep still stops it).", "Briglia tiene sveglio questo Mac mentre è in funzione (chiudere il coperchio o mettere in stop lo ferma comunque)."), "can_fix_gnome": s.keepAwakeGnomeFixable,
@@ -797,7 +815,7 @@ final class MenuWorkflow {
         // Phone app (PHONE_MENU_DEFAULT_ON_PLAN §3.3): always present, except
         // on another assistant's settings page (a pointer there).
         if let phone = phoneStatus() { out["phone"] = phone }
-        if MenuChild.active {
+        if env.otherAssistant {
             out["menu_child"] = true
             out["assistant_name"] = AssistantName.current()
         }
@@ -1027,7 +1045,24 @@ final class MenuWorkflow {
             }
             return nil
         }
+        if action == "siwc_account" {
+            // Read only at delivery, after any suspension. This response
+            // deliberately has no general settings or masked keys.
+            guard validity.isValid(admission) else { return nil }
+            guard pending.wantsSIWCAccount, let card = try? siwcAccountCard(admission) else { return ["ok": false] }
+            guard validity.isValid(admission) else { return nil }
+            return ["ok": true, "siwc_account": card.json]
+        }
+        if let start = pending.siwcStart {
+            if !validity.isValid(admission) || !siwcCanOpen(start, confirmation: body["switch_confirmation"] as? String) {
+                _ = await siwcFlow.cancelAttempt(start.pending)
+                result = (false, siwcAccountRefusal)
+            }
+            if siwcOpening == start.pending { siwcOpening = nil }
+        }
+        if action == "siwc_continue", !validity.isValid(admission) { return nil }
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
+        if result.0, let start = pending.siwcStart { out["siwc_started"] = start.pending }
         if pending.retryLater { out["retry_later"] = true }
         if result.0, let model = pending.unavailableModel {
             out["unavailable_model"] = model
@@ -1037,7 +1072,7 @@ final class MenuWorkflow {
         // (0.2.80) This request's paste's own final outcome, for the page to
         // show when what it renders does not (`pasteOutcomeJSON`).
         if let own = pending.pasteOutcome { out["siwc_outcome"] = pasteOutcomeJSON(own) }
-        if let message = result.1 { out["message"] = message }
+        if let message = result.1 { out["message"] = MenuEnvironment.oneLanguage(message, lang) }
         return out
     }
 
@@ -1062,7 +1097,7 @@ final class MenuWorkflow {
              "server_save", "server_use", "lane_remove", "lane_select": return "ai"
         case "telegram_token", "telegram_wait", "telegram_manual", "telegram_reset", "telegram_confirm": return "telegram"
         case "assistant_add": return "assistant_add"
-        case "assistant_start", "assistant_stop", "assistant_rename":
+        case "assistant_start", "assistant_stop", "assistant_rename", "assistant_delete":
             return "assistant:" + ((body["profile"] as? String) ?? "")
         case "phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset", "phone_relay_add", "phone_relay_reset": return "phone"
         default: return nil
@@ -1094,14 +1129,17 @@ final class MenuWorkflow {
             try validity.check(admission)
             try checkpoint()
         }) { return result }
-        if Self.siwcActions.contains(action) { return await performSIWC(action, body) }
+        if Self.siwcActions.contains(action) {
+            try validity.check(admission)
+            return await performSIWC(action, body, admission)
+        }
         // On the Sign in with ChatGPT route the legacy ChatGPT writes would
         // switch the route back; model/effort go through an SIWC activation.
         if let handled = await performSIWCRouteEdit(action, body) { return handled }
         // A settings page opened for another assistant (§28.3) has no Start
         // or Stop: that assistant is started and stopped from the first
         // assistant's Assistants page.
-        if MenuChild.active, action == "finish", ["start", "stop"].contains((body["what"] as? String) ?? "") {
+        if env.otherAssistant, action == "finish", ["start", "stop"].contains((body["what"] as? String) ?? "") {
             return (false, L("Start and stop this assistant from your first assistant\u{2019}s menu (Assistants).",
                              "Avvia e ferma questo assistente dal menu del tuo primo assistente (Assistenti)."))
         }
@@ -1118,8 +1156,14 @@ final class MenuWorkflow {
         case "name":
             let name = str(body, "name")
             guard !name.isEmpty, name.count <= 100 else { return (false, L("Type your name first.", "Scrivi prima il tuo nome.")) }
+            var request: [String: Any] = ["identity": ["user_name": name]]
+            // The first assistant, chosen in the same step of a new installation.
+            let assistant = str(body, "assistant_name"), character = str(body, "character")
+            if !assistant.isEmpty {
+                request["assistant"] = character.isEmpty ? ["name": assistant] : ["name": assistant, "character": character]
+            }
             try checkpoint()
-            let result = await env.apply(["identity": ["user_name": name]], checkpoint)
+            let result = await env.apply(request, checkpoint)
             try checkpoint()
             await reload()
             return result["ok"] as? Bool == true ? (true, L("Nice to meet you, \(name)!", "Piacere di conoscerti, \(name)!")) : (false, applyError(result))
@@ -1434,20 +1478,29 @@ final class MenuWorkflow {
     /// collide with Briglia's own polling); jobs that ask for a password
     /// need the terminal, which a running Briglia doesn't have.
     private func liveRefusal(_ action: String, _ body: [String: Any]) -> String? {
+        /// This page has no Stop for another assistant.
+        let wholeComputer = L("This applies to the whole computer. Do it in your first assistant\u{2019}s menu.",
+                              "Questo vale per tutto il computer. Fallo nel menu del tuo primo assistente.")
         switch action {
         case "telegram_token", "telegram_wait", "telegram_manual", "telegram_confirm":
             if underApp {
                 return L("Briglia is running, and meanwhile a Telegram bot can\u{2019}t be connected or changed on this page. To change the bot, send /switchbot to Briglia on Telegram. Telegram is set up before the Briglia app takes over, or while Briglia is off.",
                          "Briglia è in funzione, e intanto da questa pagina non si può collegare né cambiare un bot Telegram. Per cambiare bot, invia /switchbot a Briglia su Telegram. Telegram si configura prima che l\u{2019}app Briglia ne prenda il controllo, oppure mentre Briglia non è in funzione.")
             }
+            if env.otherAssistant {
+                return L("This assistant is on, and meanwhile its Telegram bot can\u{2019}t be connected or changed here. Turn it off in your first assistant\u{2019}s menu (Assistants), then open its settings again. If it already has a bot, you can also send it /switchbot on Telegram.",
+                         "Questo assistente è acceso, e intanto da qui non si può collegare né cambiare il suo bot Telegram. Spegnilo nel menu del tuo primo assistente (Assistenti), poi riapri le sue impostazioni. Se ha già un bot, puoi anche inviargli /switchbot su Telegram.")
+            }
             return L("Briglia is using this Telegram bot right now. To connect a different one, press Stop, then open briglia menu again \u{2014} or send /switchbot to Briglia on Telegram.",
                      "Briglia sta usando questo bot Telegram. Per collegarne un altro premi Ferma, poi riapri briglia menu, oppure invia /switchbot a Briglia su Telegram.")
         case "keepawake" where str(body, "how") == "mask":
+            if env.otherAssistant { return wholeComputer }
             return L("This asks for your password in the terminal. Press Stop, then open briglia menu again to do it.",
                      "Questo chiede la password nel terminale. Premi Ferma, poi riapri briglia menu per farlo.")
         case "tools_install":
             #if os(Linux)
             if let status = toolchain, env.quick.toolchainJobs(status).contains(where: { $0.mode == .terminalHandoff }) {
+                if env.otherAssistant { return wholeComputer }
                 return L("Installing these asks for your password in the terminal. Press Stop, then open briglia menu again to install them.",
                          "L\u{2019}installazione chiede la password nel terminale. Premi Ferma, poi riapri briglia menu per installarli.")
             }
@@ -1754,7 +1807,7 @@ final class MenuWorkflow {
         try checkpoint()
         await reload()
         guard selected["ok"] as? Bool == true else {
-            return (false, L("Signed in, but Briglia couldn\u{2019}t switch to ChatGPT: ", "Accesso fatto, ma Briglia non è riuscita a passare a ChatGPT: ") + applyError(selected))
+            return (false, L("Signed in, but Briglia couldn\u{2019}t switch to ChatGPT: ", "Accesso fatto, ma Briglia non è riuscito a passare a ChatGPT: ") + applyError(selected))
         }
         return (true, nil)
     }
@@ -1843,7 +1896,7 @@ final class MenuWorkflow {
         case .activeLogin: return loginBlockMessage(.activeLogin)
         case .busy:
             return L("Briglia stayed busy answering, so the new sign-in wasn\u{2019}t saved. Sign in again when it has answered.",
-                     "Briglia è rimasta occupata a rispondere, quindi il nuovo accesso non è stato salvato. Accedi di nuovo quando ha risposto.")
+                     "Briglia è rimasto occupato a rispondere, quindi il nuovo accesso non è stato salvato. Accedi di nuovo quando ha risposto.")
         }
     }
 
@@ -2245,7 +2298,7 @@ final class MenuWorkflow {
 
     /// Switch to a saved named server.
     private func useServer(_ id: String, basis: MenuAIState, checkpoint: @escaping @Sendable () throws -> Void) async throws -> (Bool, String?) {
-        guard let target = server(id) else { return (false, L("That server was removed. The page now shows your current lanes.", "Quel server è stato rimosso. Ora la pagina mostra le tue AI attuali.")) }
+        guard let target = server(id) else { return (false, L("That server was removed. The page now shows your current AI providers.", "Quel server è stato rimosso. Ora la pagina mostra le tue AI attuali.")) }
         if activeServer?.id == id { return (true, nil) }
         if let blocked = activationBlocked(.local) { return (false, blocked) }
         try checkpoint()
@@ -2291,7 +2344,7 @@ final class MenuWorkflow {
         guard !snapshot.serversDamaged else { return (false, L(ProviderServers.Failure.damaged.message, "L\u{2019}elenco dei server salvati non si legge (provider_servers in secrets.json è danneggiato). Correggilo o rimuovilo, poi riprova.")) }
         let id = str(body, "id")
         let existing = id.isEmpty ? nil : server(id)
-        if !id.isEmpty && existing == nil { return (false, L("That server was removed. The page now shows your current lanes.", "Quel server è stato rimosso. Ora la pagina mostra le tue AI attuali.")) }
+        if !id.isEmpty && existing == nil { return (false, L("That server was removed. The page now shows your current AI providers.", "Quel server è stato rimosso. Ora la pagina mostra le tue AI attuali.")) }
         if existing == nil && snapshot.servers.count >= ProviderServers.maxServers {
             return (false, L("You can save up to \(ProviderServers.maxServers) servers. Remove one first.", "Puoi salvare al massimo \(ProviderServers.maxServers) server. Rimuovine prima uno."))
         }

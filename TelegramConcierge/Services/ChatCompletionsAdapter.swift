@@ -57,8 +57,8 @@ struct ChatCompletionsAdapter {
         } catch {
             // Log the raw response for debugging
             let rawResponse = String(data: data, encoding: .utf8) ?? "Unable to decode response as string"
-            print("[OpenRouterService] JSON decode failed. Raw response: \(rawResponse.prefix(1000))")
-            print("[OpenRouterService] Decode error: \(error)")
+            print("[OpenRouterService] JSON decode failed (\(LogText.size(rawResponse)))")
+            print("[OpenRouterService] Decode error: \(LogText.reason(error))")
             // Surface a useful message up the call stack. Swift's default
             // DecodingError description is "The data couldn't be read because
             // it is missing." — generic and actionable to nobody. Include

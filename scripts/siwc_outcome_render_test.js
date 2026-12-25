@@ -96,7 +96,7 @@ function findText(root, text) {
 function count(haystack, needle) { return haystack.split(needle).length - 1; }
 
 const REFUSED = 'Sign-in was cancelled in the browser.';
-const SAVED = 'Your ChatGPT sign-in is saved, but switching to it was not applied: not now. Use /subscription use, or Use ChatGPT in briglia menu.';
+const SAVED = "You're signed in, but this assistant doesn't use ChatGPT yet: not now. Choose “Use ChatGPT for Briglia” in briglia menu, or send /subscription use.";
 function signInStatus(siwc) {
   return {
     lang: 'en', complete: false, running: true,

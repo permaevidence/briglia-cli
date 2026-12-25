@@ -55,6 +55,12 @@ enum IdentityChange {
         }
 
         var reserved: Bool { tx != nil }
+        var holdsIdentityLock: Bool { identityLock != nil }
+
+        func didCommitWithName() {
+            tx?.didCommitCutover()
+            committed = true
+        }
 
         func commit(_ write: () throws -> Void) throws {
             precondition(!ended, "identity ticket already ended")

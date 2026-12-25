@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 
 /// `briglia setup-api discover`: what a managing program needs to know about
@@ -5,8 +6,8 @@ import Foundation
 ///
 /// Strictly read-only: no migration, no write (not even a folder or a
 /// lease), no program run, no lock held longer than one probe. One JSON
-/// object, every key always present; a value that cannot be read is the
-/// string "not_known" in its place, never zero, false or empty.
+/// object with every top-level key always present. An unreadable value
+/// is "not_known", never zero, false or empty.
 enum HostDiscover {
     static func reply() -> [String: Any] {
         let notKnown = HostStoredState.notKnown
@@ -43,12 +44,39 @@ enum HostDiscover {
             phones = .notKnown
         }
         out["phones_paired"] = phones.value.map { $0.count as Any } ?? notKnown
-        out["assistants"] = [
-            "registry": HostStoredState.json(HostStoredState.registryPresent(), absent: false),
-            "supervisor": HostStoredState.json(HostStoredState.supervisorRunning(), absent: false),
-        ] as [String: Any]
+        let assistants = HostStoredState.assistants()
+        #if os(macOS)
+        out["assistants"] = withDisplayOffer(assistants, isDefault: AssistantProfile.isDefault,
+                                             responderCDHash: ResponderIdentity.cdhash)
+        #else
+        out["assistants"] = assistants
+        #endif
         out["display"] = HostStoredState.display(settings: settings, phones: phones, provider: provider)
         out["email"] = HostStoredState.email(settings)
         return out
+    }
+
+    /// Advertise only the read-only assistant-roster verb. A read can still fail.
+    /// The Mac must independently match the responder, host_api 1 and exact
+    /// data_root, then match the default generation on every roster for display only.
+    static func withDisplayOffer(_ facts: [String: Any], isDefault: Bool,
+                                 responderCDHash: String?) -> [String: Any] {
+        // These are native runner facts. A cast alone can bridge NSNumber
+        // between a boolean and an integer.
+        func fact<T>(_ key: String, as _: T.Type) -> T? {
+            guard let value = facts[key], type(of: value) == T.self else { return nil }
+            return value as? T
+        }
+
+        guard isDefault, let responderCDHash, responderCDHash.utf8.count == 40,
+              LinkHex.decode(responderCDHash) != nil,
+              fact("runner_api", as: Int.self) == 1,
+              fact("registry", as: Bool.self) == true,
+              let generation = fact("main_generation", as: String.self),
+              MachineDirectory.validGeneration(generation),
+              fact("has_extras", as: Bool.self) != nil else { return facts }
+        var result = facts
+        result["display_roster_api"] = 1
+        return result
     }
 }

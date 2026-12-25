@@ -110,18 +110,37 @@ enum SIWCSelection {
         return out
     }
 
-    /// The new binary's `isConfigured(.chatgpt)` on the SIWC route: a complete
-    /// selection whose registration is the store's active one with the same
-    /// verified identity and a usable record (its generation, or a newer one
-    /// of the same registration that the next operation rebinds to).
+    static func binding(_ stored: [String: String]) -> ChatGPTRoute.Selection? {
+        guard reactivationDelta(stored: stored) != nil,
+              let fp = stored[ChatGPTRoute.siwcRegistrationKey], SIWCStore.wellFormedMAC(fp),
+              let identity = stored[ChatGPTRoute.siwcIdentityKey], SIWCStore.wellFormedMAC(identity),
+              let generation = stored[ChatGPTRoute.siwcGenerationKey], UUID(uuidString: generation) != nil else { return nil }
+        return .init(registrationFingerprint: fp, identityFingerprint: identity, generation: generation)
+    }
+
+    /// The saved choice can follow only its own verified registration or
+    /// this profile's exact binding on the last approved machine switch.
+    static func matches(_ stored: [String: String], store: SIWCStore,
+                        registrations: SIWCRegistrationsFile, file: SIWCTokenFile) -> Bool {
+        guard let id = registrations.active, let registration = registrations.registration(id),
+              let selection = binding(stored) else { return false }
+        if selection.registrationFingerprint == SIWCEndpoint.registrationFingerprint(clientId: id),
+           selection.identityFingerprint == SIWCEndpoint.identityFingerprint(clientId: id, sub: registration.sub) { return true }
+        return SubscriptionSharing.scope(stored: stored) == .shared &&
+            SIWCSharedSwitch.permits(selection, store: store, registrations: registrations, file: file)
+    }
+
     static func isConfigured(_ selection: [String: String], store: SIWCStore = .resolved()) -> Bool {
-        guard reactivationDelta(stored: selection) != nil,
-              let registrations = try? store.readRegistrations(), let active = registrations.active,
-              let registration = registrations.registration(active),
-              selection[ChatGPTRoute.siwcRegistrationKey] == SIWCEndpoint.registrationFingerprint(clientId: active),
-              selection[ChatGPTRoute.siwcIdentityKey] == SIWCEndpoint.identityFingerprint(clientId: active, sub: registration.sub),
-              let file = try? store.readTokens(), let record = file.record(active) else { return false }
-        return store.usability(record, registration: registration, key: try? store.integrityKey(create: false)) == .usable
+        (try? configuredOrThrow(selection, store: store)) == true
+    }
+
+    /// Before the first operation, removal checks still protect the newly
+    /// approved account. Do not treat an arbitrary stale generation as ready.
+    static func approvedLogin(_ selection: ChatGPTRoute.Selection, store: SIWCStore) -> Bool {
+        guard let regs = try? store.readRegistrations(), regs.sharedSwitch != nil, let id = regs.active,
+              let file = try? store.readTokens(), SIWCSharedSwitch.permits(selection, store: store, registrations: regs, file: file)
+        else { return false }
+        return store.usability(file.record(id), registration: regs.registration(id), key: try? store.integrityKey(create: false)) == .usable
     }
 
     /// `isConfigured` for a reader that must keep "could not be read" apart
@@ -133,12 +152,10 @@ enum SIWCSelection {
         let registrations = try store.readRegistrations()
         let tokens = try store.readTokens()
         let key = try store.integrityKey(create: false)
-        guard reactivationDelta(stored: selection) != nil,
-              let registrations, let active = registrations.active,
+        guard let registrations, let active = registrations.active,
               let registration = registrations.registration(active),
-              selection[ChatGPTRoute.siwcRegistrationKey] == SIWCEndpoint.registrationFingerprint(clientId: active),
-              selection[ChatGPTRoute.siwcIdentityKey] == SIWCEndpoint.identityFingerprint(clientId: active, sub: registration.sub),
-              let record = tokens?.record(active) else { return false }
+              let tokens, let record = tokens.record(active),
+              matches(selection, store: store, registrations: registrations, file: tokens) else { return false }
         return store.usability(record, registration: registration, key: key) == .usable
     }
 
@@ -147,18 +164,15 @@ enum SIWCSelection {
 
     /// `profiles add --copy-keys` from a default on the SIWC route (§3.8
     /// "Adding an assistant"): the route and the SIWC selection keys, bound
-    /// to the shared store's CURRENT record of the same registration and
-    /// verified identity, from one validated read. No token is ever copied.
-    /// An unusable login, a different active registration or an incomplete
-    /// selection binds nothing (the extra is shared and unbound).
+    /// to the shared store's current verified login, including a confirmed
+    /// switch main hasn't used yet. No token is ever copied.
     static func copyForNewExtra(defaultStored: [String: String], machineStore: SIWCStore) -> [String: String] {
-        guard case .siwc(let selection) = ChatGPTRoute.resolve(stored: defaultStored),
+        guard case .siwc = ChatGPTRoute.resolve(stored: defaultStored),
               let model = defaultStored[ChatGPTRoute.siwcModelKey], !model.isEmpty,
               let registrations = try? machineStore.readRegistrations(), let active = registrations.active,
               let registration = registrations.registration(active),
-              SIWCEndpoint.registrationFingerprint(clientId: active) == selection.registrationFingerprint,
-              SIWCEndpoint.identityFingerprint(clientId: active, sub: registration.sub) == selection.identityFingerprint,
               let file = try? machineStore.readTokens(), let record = file.record(active),
+              matches(defaultStored, store: machineStore, registrations: registrations, file: file),
               machineStore.usability(record, registration: registration, key: try? machineStore.integrityKey(create: false)) == .usable,
               file.pendingLogin == nil else { return [:] }
         var out: [String: String] = [:]

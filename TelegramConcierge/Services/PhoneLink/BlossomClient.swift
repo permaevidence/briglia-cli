@@ -27,6 +27,7 @@ struct BlossomClient: Sendable {
     let endpoint: @Sendable (String) -> BlobEndpoint?
     let group: EventLoopGroup
     var timing = Timing()
+    var permission: PhonePermission?
 
     enum UploadFailure: Error, Equatable, Sendable {
         case address
@@ -50,7 +51,7 @@ struct BlossomClient: Sendable {
             response = try await BlobHTTP.exchange(
                 .PUT, host.with(path: "/upload"),
                 headers: [("Authorization", authorization), ("Content-Type", "application/octet-stream"), ("X-SHA-256", sha256Hex)],
-                body: stored, maximumBody: 16_384, timeoutSeconds: timing.uploadSeconds, group: group)
+                body: stored, maximumBody: 16_384, timeoutSeconds: timing.uploadSeconds, group: group, permission: permission)
         } catch let failure as BlobHTTP.Failure {
             switch failure {
             case .refused, .forbiddenResolution: return .failure(.address)
@@ -85,7 +86,7 @@ struct BlossomClient: Sendable {
         guard let target = endpoint(url) else { return .refusedAddress }
         do {
             let response = try await BlobHTTP.exchange(
-                .GET, target, maximumBody: maximumBytes, timeoutSeconds: timing.downloadSeconds, group: group)
+                .GET, target, maximumBody: maximumBytes, timeoutSeconds: timing.downloadSeconds, group: group, permission: permission)
             switch response.status {
             case 200: return .bytes(response.body)
             case 404, 410: return .gone

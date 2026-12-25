@@ -657,8 +657,18 @@ actor MindExportService {
             KeychainHelper.userContextKey: config.persona.userContext,
             KeychainHelper.structuredUserContextKey: config.persona.structuredUserContext,
         ]
-        if !CoordinationMode.multi { batch[KeychainHelper.assistantNameKey] = config.persona.assistantName }
-        try KeychainHelper.saveBatch(batch)
+        if AssistantProfile.isDefault, !CoordinationMode.multi {
+            // First add must either seed the restored persona or finish
+            // first, in which case the registry keeps its reserved name.
+            let identity = try MachineDirectory.identityLock(.live)
+            defer { identity.release() }
+            if !CoordinationMode.multi {
+                batch[KeychainHelper.assistantNameKey] = .some(config.persona.assistantName)
+            }
+            try KeychainHelper.saveBatch(batch)
+        } else {
+            try KeychainHelper.saveBatch(batch)
+        }
 
         try FileDescriptionsStore.storeData(try JSONEncoder().encode(config.fileDescriptions))
     }

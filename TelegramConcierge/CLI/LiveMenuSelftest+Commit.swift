@@ -157,6 +157,20 @@ extension LiveMenuHarness {
             try? KeychainHelper.save(key: KeychainHelper.voiceTranscriptionProviderKey, value: "local")
             check("supersede: a route change elsewhere drops a staged whole-store change", pendingDoc().slots["ai"] == nil)
         }
+        // A model saved together with its hosts goes by the AI's own values.
+        reset(Self.routeBase)
+        SettingsSupersede.install()
+        if let model = await prepare(label: "AI model", {
+            try KeychainHelper.transaction { $0[KeychainHelper.openRouterModelKey] = "a/hosts" }
+        }) {
+            let t = await writer.commit(model).ticket
+            try? KeychainHelper.saveBatch([KeychainHelper.structuredUserContextKey: "a new fact", KeychainHelper.serperApiKeyKey: "serper-new",
+                                           KeychainHelper.voiceTranscriptionProviderKey: "local"])
+            check("supersede: new memories and a tool's settings keep a waiting AI model",
+                  t != nil && model.storeDigest != nil && pendingDoc().slots["ai"]?.staged?.ticket == t)
+            try? KeychainHelper.save(key: KeychainHelper.openRouterApiKeyKey, value: "sk-or-synthetic-new-0002")
+            check("supersede: another key of its provider drops a waiting AI model", pendingDoc().slots["ai"] == nil)
+        }
         // A subscription login supersedes a change prepared against it.
         reset(Self.routeBase)
         SettingsSupersede.install()

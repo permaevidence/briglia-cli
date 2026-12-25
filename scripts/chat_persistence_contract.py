@@ -22,7 +22,9 @@ WEB_SUBAGENT_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/web-subagent-per
 ORPROVIDER_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/orprovider-persistence-contract.json'
 GPT_PATCH_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/gpt-patch-persistence-contract.json'
 ROOM_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/room-persistence-contract.json'
+WATCHERS_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/watchers-persistence-contract.json'
 ROOM_FILES = ['TelegramConcierge/Services/RoomDelivery.swift', 'TelegramConcierge/Services/AssistantRoom.swift']
+_TOOL_MODELS_WATCHERS = '5c41fb60f49af96dd5608b749fcb78351de783541d509db1fcde93e630d310de'
 _TOOL_MODELS_ROOM = '84dbf7a68029b3da7cce2388f410e95a727abf337c67c1a797fb676129040d6b'
 _TOOL_MODELS_ROOM_BEFORE_DISCOVERY = '657317ae4c5ac771c2328585e4a82b975ea12034e22d8f5628e2827417252e71'
 _TOOL_MODELS_0284 = '270183317f9b37326d91d1260e43bb4ceb6b3423aa013d59c30b30cd3f4167d4'
@@ -118,6 +120,28 @@ def _reverse_discovery(tool_models):
     return hashlib.sha256(tool_models.replace(AFTER, BEFORE, 1)).hexdigest()
 
 
+def _watchers_reference(root, current, tool_models, source):
+    # 0.2.87 changed only ToolModels.swift: the manage_reminders tool, the
+    # texts of the bash tools and one log line. No persisted type changed.
+    # Pin the raw candidate first, then undo the reviewed hunks and require
+    # the exact room file; everything else goes through the room contract.
+    failure = 'Persisted model contract changed (nil fields count): watchers'
+    try:
+        watchers = json.loads(WATCHERS_MANIFEST.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError(failure) from error
+    if (not isinstance(watchers, dict) or watchers.get('source') != source
+            or watchers.get('sha256') != {FILES[1]: current[FILES[1]]}):
+        raise RuntimeError(failure)
+    from manage_reminders_migration import reverse_swift
+    from bash_waits_migration import reverse_swift as reverse_waits
+    from log_text_migration import reverse_swift as reverse_log
+    original = reverse_swift(reverse_waits(reverse_log(tool_models)))
+    if hashlib.sha256(original).hexdigest() != _TOOL_MODELS_ROOM:
+        raise RuntimeError('The 0.2.87 tool migrations did not restore the room ' + FILES[1])
+    return _room_reference(root, {**current, FILES[1]: _TOOL_MODELS_ROOM}, original, source)
+
+
 def _room_reference(root, current, tool_models, source):
     # Require the complete raw candidate before reversing even the grep sentence.
     # Keep the new files out of digest() so historical trees need neither file.
@@ -155,7 +179,10 @@ def verify(root=ROOT):
     # P0 remains immutable. P2's additive optional fields have a separate exact
     # candidate manifest, reviewed with the P2 implementation, never a rewritten
     # baseline. Raw no-Responses fixture bytes must still match the old binary.
-    if current[FILES[1]] == _TOOL_MODELS_ROOM:
+    if current[FILES[1]] == _TOOL_MODELS_WATCHERS:
+        comparison = _watchers_reference(root, current, tool_models, SOURCE)
+        manifests = (GPT_PATCH_MANIFEST,)
+    elif current[FILES[1]] == _TOOL_MODELS_ROOM:
         comparison = _room_reference(root, current, tool_models, SOURCE)
         manifests = (GPT_PATCH_MANIFEST,)
     elif current[FILES[1]] == _TOOL_MODELS_DISCOVERY:

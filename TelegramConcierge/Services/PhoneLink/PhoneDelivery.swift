@@ -296,18 +296,53 @@ struct PhoneDeliveryDocument: Codable, Equatable {
 
 /// A phone's push registration (plan §7.1), for the phone's current
 /// pairing only.
-struct PhonePushRegistration: Codable, Equatable, Sendable {
+struct PhonePushRegistration: Codable, Equatable, Sendable, CustomStringConvertible {
     var key: String
     var pairing: Int64
     var token: String
     var capability: String
     var environment: String
     var at: Int64
+    var notificationRoute: String? = nil
+
+    var description: String { "PhonePushRegistration(redacted)" }
+
+    static func validRoute(_ value: String?) -> String? {
+        guard let value, value.utf8.count == 32, LinkHex.decode(value) != nil else { return nil }
+        return value
+    }
+}
+
+extension PhonePushRegistration {
+    /// A damaged optional hint must not disable otherwise usable phones.
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        key = try fields.decode(String.self, forKey: .key)
+        pairing = try fields.decode(Int64.self, forKey: .pairing)
+        token = try fields.decode(String.self, forKey: .token)
+        capability = try fields.decode(String.self, forKey: .capability)
+        environment = try fields.decode(String.self, forKey: .environment)
+        at = try fields.decode(Int64.self, forKey: .at)
+        notificationRoute = Self.validRoute(try? fields.decode(String.self, forKey: .notificationRoute))
+    }
 }
 
 struct PhonePushDocument: Codable, Equatable {
     var v = 1
     var phones: [PhonePushRegistration] = []
+
+    static func registrations(in files: PhoneSideFiles) -> [PhonePushRegistration]? {
+        switch files.read(PhoneSideFiles.pushFileName) {
+        case .absent: return []
+        case .unreadable: return nil
+        case .value(let bytes):
+            // JSONDecoder alone can silently pick one of two duplicate keys.
+            guard (try? LinkJSON.parse(bytes: bytes, maximumBytes: bytes.count)) != nil,
+                  let document = try? JSONDecoder().decode(Self.self, from: Data(bytes)),
+                  document.v == 1 else { return nil }
+            return document.phones
+        }
+    }
 }
 
 /// An address the relay connections keep although it is not in the relay
@@ -426,8 +461,7 @@ final class PhoneDeliverySupervisor {
     /// again.
     func load() {
         records = readRecords()
-        let pushes = files.load(PhonePushDocument.self, PhoneSideFiles.pushFileName, empty: PhonePushDocument())
-        push = (pushes?.v == 1) ? pushes?.phones : nil
+        push = PhonePushDocument.registrations(in: files)
         let state = files.load(PhoneRelayStateDocument.self, PhoneSideFiles.relayStateFileName, empty: PhoneRelayStateDocument())
         relayState = (state?.v == 1) ? state : nil
         fresh = [:]
@@ -608,16 +642,20 @@ final class PhoneDeliverySupervisor {
 
     // MARK: Push registration and presence
 
-    func register(device: LinkDevice, token: String, capability: String, environment: String, now: LinkTime) -> Bool {
-        guard var list = push else {
+    func register(device: LinkDevice, token: String, capability: String, environment: String,
+                  notificationRoute: String? = nil, now: LinkTime) -> Bool {
+        guard var list = push, PhonePushRegistration.validRoute(notificationRoute) == notificationRoute else {
             counts.registrationsRefused += 1
             return false
         }
         list.removeAll { LinkText.same($0.key, device.key.hex) }
         list.append(PhonePushRegistration(
             key: device.key.hex, pairing: device.pairingGeneration, token: token, capability: capability, environment: environment,
-            at: now.seconds))
+            at: now.seconds, notificationRoute: notificationRoute))
         guard files.save(PhonePushDocument(phones: list), PhoneSideFiles.pushFileName) else {
+            // A directory barrier can fail after replacement. Never keep
+            // sending the previous registration when the file has moved on.
+            push = PhonePushDocument.registrations(in: files)
             counts.registrationsRefused += 1
             return false
         }
@@ -627,14 +665,16 @@ final class PhoneDeliverySupervisor {
     }
 
     func registration(for device: LinkDevice) -> PhonePushRegistration? {
-        push?.first { LinkText.same($0.key, device.key.hex) && $0.pairing == device.pairingGeneration }
+        guard let matches = push?.filter({ LinkText.same($0.key, device.key.hex) && $0.pairing == device.pairingGeneration }),
+              matches.count == 1 else { return nil }
+        return matches.first
     }
 
     /// Registrations of phones no longer paired under that pairing go.
-    func dropUnpaired(_ devices: [LinkDevice]) {
+    func dropUnpaired(_ devices: [LinkDevice], preserving: Set<String> = []) {
         guard let list = push else { return }
         let kept = list.filter { registration in
-            devices.contains { LinkText.same($0.key.hex, registration.key) && $0.pairingGeneration == registration.pairing }
+            preserving.contains(registration.key) || devices.contains { LinkText.same($0.key.hex, registration.key) && $0.pairingGeneration == registration.pairing }
         }
         if kept.count != list.count, files.save(PhonePushDocument(phones: kept), PhoneSideFiles.pushFileName) { push = kept }
         for key in Array(seen.keys) where !devices.contains(where: { LinkText.same($0.key.hex, key) }) {
@@ -648,6 +688,9 @@ final class PhoneDeliverySupervisor {
     func notePresence(_ device: LinkPublicKey, state: String) {
         presenceState[device.hex] = state
     }
+
+    /// The app said that it is in front, and not since that it left.
+    func isOpen(_ device: LinkPublicKey) -> Bool { presenceState[device.hex] == "active" }
 
     func isPresent(_ device: LinkDevice, heard: LinkTime?, now: LinkTime) -> Bool {
         if let state = presenceState[device.key.hex], state == "background" || state == "away" { return false }
@@ -783,11 +826,17 @@ enum PhonePush {
         return endpoint.with(path: base.hasSuffix("/") ? base + "ping" : base + "/ping")
     }
 
-    static func ping(_ registration: PhonePushRegistration, endpoint: BlobEndpoint, group: EventLoopGroup) async -> Bool {
+    static func ping(_ registration: PhonePushRegistration, endpoint: BlobEndpoint, group: EventLoopGroup,
+                     permission: PhonePermission?, current: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
         do {
+            var headers = [("Content-Type", "application/json")]
+            if let route = PhonePushRegistration.validRoute(registration.notificationRoute) {
+                headers.append(("Briglia-Route", route))
+            }
             let response = try await BlobHTTP.exchange(
-                .POST, pingEndpoint(endpoint), headers: [("Content-Type", "application/json")], body: body(registration),
-                maximumBody: 4_096, timeoutSeconds: PhoneDelivery.pingTimeoutSeconds, group: group)
+                .POST, pingEndpoint(endpoint), headers: headers, body: body(registration),
+                maximumBody: 4_096, timeoutSeconds: PhoneDelivery.pingTimeoutSeconds, group: group,
+                permission: permission, currentPing: current)
             return (200..<300).contains(response.status)
         } catch {
             return false

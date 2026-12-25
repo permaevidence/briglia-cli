@@ -148,15 +148,22 @@ extension ConversationManager {
 
     static let updatingRefusal = "Briglia is updating — try again in a minute."
 
-    func startUpgradeMonitor(poll: TimeInterval = 2) {
-        guard !upgradeWorkerClosing, CoordinationMode.active, let lease = MemberEntry.current, lease.sidecar.role == "assistant",
+    func startUpgradeMonitor(poll: TimeInterval = 2, joining: MemberLease? = nil) {
+        guard !upgradeWorkerClosing, let lease = MemberEntry.current, lease.sidecar.role == "assistant",
+              CoordinationMode.active || joining === lease,
               upgradeMonitorTask == nil else { return }
         UpgradeWork.shared.joinMachine()
         upgradeMonitorTask = upgradeShutdown.task { [weak self] in
+            var passes = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(poll * 1_000_000_000))
                 guard let self, !self.upgradeWorkerClosing, !Task.isCancelled else { return }
+                // First enrollment installs this monitor before publishing.
+                // No barrier can open until its admission locks are released.
+                if joining != nil && self.enrollmentPending { continue }
                 await self.upgradeMonitorTick(lease: lease)
+                passes += 1
+                if passes % 30 == 0, !self.upgradeWorkerClosing { ExtrasBoot.reconcile(watching: true) }
             }
         }
     }

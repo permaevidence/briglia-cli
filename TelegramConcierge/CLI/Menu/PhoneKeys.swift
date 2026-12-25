@@ -585,14 +585,7 @@ struct PhoneKeys {
         switch result.state {
         case .applied: return .saved("applied")
         case .pending: return .saved("pending")
-        case .busy: return .failed("busy")
-        case .uncertain: return .failed("uncertain")
-        case .partial: return .failed("partial")
-        case .refused:
-            if result.code == "conflict" { return .failed("conflict") }
-            if result.code == "admission" { return .failed(validity.isValid ? "busy" : "revoked") }
-            return .failed(validity.isValid ? "refused" : "revoked")
-        case .error: return .failed("error")
+        default: return .failed(result.code == "conflict" ? "conflict" : PhoneSignIn.writerCode(result, validity: validity))
         }
     }
 }

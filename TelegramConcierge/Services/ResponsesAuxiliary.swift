@@ -76,8 +76,9 @@ extension ProviderExecutionContext {
 }
 
 enum ResponsesAuxiliary {
-    static func inheritedSnapshot(lane: AffinityLane, effortOverride: String? = nil) -> ProviderExecutionContext? {
-        let stored = KeychainHelper.loadSnapshot()
+    static func inheritedSnapshot(lane: AffinityLane, effortOverride: String? = nil,
+                                  snapshot: [String: String]? = nil) -> ProviderExecutionContext? {
+        let stored = snapshot ?? KeychainHelper.loadSnapshot()
         guard stored[KeychainHelper.llmProviderKey] == LLMProvider.openAICompatible.rawValue,
               let wire = ProviderProfiles.runtimeProtocolValue(stored: stored, model: nil), !wire.isEmpty, wire != "chatCompletions" else { return nil }
         let model = stored[KeychainHelper.openAICompatibleModelKey] ?? ""

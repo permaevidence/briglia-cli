@@ -534,7 +534,8 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         let root = "/tmp/srp-" + String(UUID().uuidString.prefix(8))      // short: socket paths are limited
         defer { try? fm.removeItem(atPath: root) }
         var env: [String: String] = ["HOME": root + "/h", "CFFIXED_USER_HOME": root + "/h", "XDG_CONFIG_HOME": root + "/c", "XDG_DATA_HOME": root + "/d",
-                                     "TMPDIR": root + "/t/", "PATH": "/usr/bin:/bin", "BRIGLIA_EXPERIMENTAL_PROFILES": "1"]
+                                     "TMPDIR": root + "/t/", "PATH": "/usr/bin:/bin", "BRIGLIA_EXPERIMENTAL_PROFILES": "1",
+                                     "BRIGLIA_TEST_ADD_ONLY": "1"]
         for d in ["h", "c", "d", "t"] { try? fm.createDirectory(atPath: root + "/" + d, withIntermediateDirectories: true) }
         // A real extra assistant, made the way a person makes one.
         let add = Process()

@@ -324,13 +324,13 @@ extension ConversationManager {
             do {
                 if mimeType.hasPrefix("image/") {
                     try await sendPhoto(documentData, caption, mimeType)
-                    print("[ConversationManager] Sent image as photo: \(filename) (\(documentData.count) bytes)")
+                    print("[ConversationManager] Sent an image as photo (\(documentData.count) bytes)")
                 } else {
                     try await sendDocument(documentData, filename, caption, mimeType)
-                    print("[ConversationManager] Sent document: \(filename) (\(documentData.count) bytes)")
+                    print("[ConversationManager] Sent a \(LogText.kind(filename)) (\(documentData.count) bytes)")
                 }
             } catch {
-                print("[ConversationManager] Failed to send document \(filename): \(error)")
+                print("[ConversationManager] Failed to send a \(LogText.kind(filename)): \(LogText.reason(error))")
             }
         }
         return true
@@ -789,7 +789,7 @@ extension ConversationManager {
         do {
             try PrivateStorage.writeAtomically(data, to: documentsDirectory.appendingPathComponent(safeName))
         } catch {
-            print("[ConversationManager] Failed to persist app-channel document: \(error)")
+            print("[ConversationManager] Failed to persist app-channel document: \(LogText.code(error))")
             return
         }
         let message = Message(

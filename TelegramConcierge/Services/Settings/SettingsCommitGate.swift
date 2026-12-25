@@ -18,6 +18,7 @@ import Foundation
 /// task-local values — never match and queue as usual.
 @MainActor
 final class SettingsCommitGate {
+    nonisolated let renameAdmission = LiveRename.Admission()
     struct Token: Equatable, Sendable { fileprivate let id: UInt64 }
 
     /// `interrupting` (SIWC plan §3.9 R2): an SIWC sign-out has fenced this
@@ -51,6 +52,18 @@ final class SettingsCommitGate {
 
     /// Reentrant acquires refused (diagnostics and selftests).
     private(set) var reentryRefusals = 0
+
+    /// An owner rendezvous cannot queue behind a settings transaction.
+    func acquireIfIdle() -> Token? {
+        guard admissionClosedReason == nil, holder == nil, waiters.isEmpty else { return nil }
+        counter &+= 1
+        let token = Token(id: counter)
+        holder = token
+        holderTask = Self.currentTaskKey()
+        holderPhase = .preCommit
+        holderCancel = nil
+        return token
+    }
 
     /// Ordinary writers: nil = admission is closed (refused at once).
     func acquire() async -> Token? {
@@ -121,6 +134,7 @@ final class SettingsCommitGate {
     /// B.4b steps 1–3: refuse new writers, settle every queued writer with
     /// a refusal, cancel the holder's write-free wait.
     func closeAdmission(reason: String) {
+        renameAdmission.invalidate()
         admissionClosedReason = reason
         var kept: [(id: UInt64, lifecycle: Bool, task: Int?, resume: CheckedContinuation<Token?, Never>)] = []
         for w in waiters {

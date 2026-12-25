@@ -264,6 +264,24 @@ enum UpgradeBarrier {
         return rec
     }
 
+    /// `installed.json` for whoever needs the running program to be the
+    /// installed one. Only an update writes that file, the installer does
+    /// not: over a program that was installed by hand since, it still has
+    /// the lower number of the last update. Then it says nothing about the
+    /// running program and reads as absent.
+    static func recordOfRunning(_ paths: Paths = .live, running: Int = ReleaseSequence.compiled) -> ReadResult<Installed> {
+        let result = readFile(paths.installed, as: Installed.self)
+        if case .value(let record) = result, isOutdated(record, paths, running: running) { return .absent }
+        return result
+    }
+
+    /// An unfinished update has yet to write its record, or to take its
+    /// program out again. Until then the old record stands as it is.
+    static func isOutdated(_ record: Installed, _ paths: Paths = .live, running: Int = ReleaseSequence.compiled) -> Bool {
+        guard record.sequence > 0, record.sequence < running, case .absent = journal(paths) else { return false }
+        return current(paths)?.isActive != true
+    }
+
     /// The installed release sequence: from a validated `installed.json`,
     /// else from the disk binary itself (`__release-identity`), else this
     /// binary's own compiled sequence when the disk binary is this image.

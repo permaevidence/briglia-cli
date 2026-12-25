@@ -230,7 +230,18 @@ struct GPTProfileSelftest: AsyncParsableCommand {
     static let standardFileToolsSHA256 = "4b9a1c7cf23893842cd96ff4527b4e2878a1528823b66f138e285767b87e926b"
     #endif
 
-    // Pin both literals independently of the tool definition. Neither needs JSON escaping.
+    /// The reviewed 0.2.87 wording of the main agent's bash tools (longer,
+    /// repeatable waits), pinned like the grep sentence below.
+    static let bashWaitWording: [(original: String, approved: String)] = [
+        ("set wait_seconds 1-120. If the wait expires", "set wait_seconds 1-240. If the wait expires"),
+        ("(0-120; values above 120 clamp to 120).", "(0-240; values above 240 clamp to 240)."),
+        ("- wait: wait 1-120 seconds for settlement.", "- wait: wait 1-240 seconds for settlement."),
+        ("seconds to wait for settlement (1-120).", "seconds to wait for settlement (1-240)."),
+        ("Only one wait may time out per handle in a turn. Explicit waits share a 120-second wall-clock window per turn — implicit default waits (calls without wait_seconds) never count. An expired window refuses waits but still returns an immediate snapshot.",
+         "You can wait again as often as needed. One wait lasts at most 240 seconds, because most providers drop the prompt cache about 5 minutes after the last request. Wait instead of checking again and again: from the third check with nothing new, an answer comes at most once a minute. If several waits bring nothing new, check whether the command is stuck, then decide: keep waiting, stop it and try another way, or tell the user."),
+    ]
+
+    // Pin the literals independently of the tool definitions. None needs JSON escaping.
     static func frozenFileToolsBytes(_ tools: [ToolDefinition]) -> Data? {
         let original = Data("The result's 'backend' field says which engine ran; a 'warnings' array flags any degradation on the native fallback (type filter ignored, multiline matched per-line, .gitignore not honored).".utf8)
         let approved = Data("The result's 'backend' field says which engine ran. The 'type' filter requires ripgrep. Native search does not support multiline content or honor .gitignore.".utf8)
@@ -249,6 +260,12 @@ struct GPTProfileSelftest: AsyncParsableCommand {
         var wire = Data(encoded(tools).utf8)
         guard let range = approvedRange(in: wire) else { return nil }
         wire.replaceSubrange(range, with: original)
+        for (original, approved) in bashWaitWording {
+            let new = Data(approved.utf8), old = Data(original.utf8)
+            guard wire.range(of: old) == nil, let range = wire.range(of: new),
+                  wire.range(of: new, options: .backwards) == range else { return nil }
+            wire.replaceSubrange(range, with: old)
+        }
         return wire
     }
 
@@ -272,9 +289,9 @@ struct GPTProfileSelftest: AsyncParsableCommand {
                         patch?.function.parameters.required == ["input"] && patch?.function.parameters.properties.keys.sorted() == ["input"])
             }
         }
-        // I1/P14: reverse only the approved grep wording and verify every other byte.
+        // I1/P14: reverse only the approved grep and bash wait wording and verify every other byte.
         let frozen = frozenFileToolsBytes(AvailableTools.filesystemTools).map(CodexPatchFS.sha256)
-            ?? "Expected the approved fallback wording exactly once in grep and nowhere else"
+            ?? "Expected the approved grep and bash wait wording exactly once"
         t.check("U standard file-tool definitions match the frozen hash (I1, P14)", frozen == standardFileToolsSHA256, frozen)
         // Legacy preference on: .standard keeps the legacy patch_text tool;
         // .gpt ignores it (D7).

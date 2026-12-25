@@ -940,7 +940,8 @@ def load_shards():
 REVIEWED_SKIPS = {
     "node-render-linux": {
         "mode": "release", "platform": "linux", "section": "menu",
-        "labels": ["siwc menu render test", "phone menu render test", "siwc outcome render test"],
+        "labels": ["siwc menu render test", "phone menu render test", "siwc outcome render test",
+                   "assistant character menu test", "assistant account menu test"],
         "why": "Release CI installs no Node on Linux; these host-independent DOM-shim renders run in the macOS release shards.",
     },
     # Private toolchain plan v7.11 §34.5: the official macOS apps have no Linux code path.
@@ -1036,6 +1037,45 @@ def check_section_isolation(text=None):
     return errs
 
 
+def _own_folder_tests(st, td):
+    """The suite never uses the folders of a Briglia installed on this computer."""
+    errs = []
+    names = ("XDG_CONFIG_HOME", "XDG_DATA_HOME")
+    saved = {n: os.environ.pop(n, None) for n in names}
+    try:
+        bare, used = os.path.join(td, "bare-home"), os.path.join(td, "used-home")
+        os.makedirs(bare)
+        os.makedirs(os.path.join(used, ".local", "share", "briglia"))
+        st._own_folders([bare])
+        if any(n in os.environ for n in names):
+            errs.append("folders: changed on a computer without Briglia")
+        os.environ["XDG_CONFIG_HOME"] = "/the/callers/own"
+        st._own_folders([used])
+        data = os.environ.get("XDG_DATA_HOME", "")
+        if os.environ["XDG_CONFIG_HOME"] != "/the/callers/own":
+            errs.append("folders: the caller's own folder was replaced")
+        if not os.path.isdir(data) or data.startswith(used):
+            errs.append("folders: with Briglia installed, a missing one must become a private folder")
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(used, ".config")
+        os.environ["XDG_DATA_HOME"] = os.path.join(used, ".local", "share")
+        st._own_folders([used])
+        if any(os.environ[n].startswith(used) or not os.path.isdir(os.environ[n]) for n in names):
+            errs.append("folders: the installed Briglia's folders set by name must become private ones")
+        elsewhere = os.path.join(td, "elsewhere")
+        os.makedirs(os.path.join(elsewhere, "briglia"))
+        for n in names:
+            os.environ[n] = elsewhere
+        st._own_folders([bare])
+        if any(os.environ[n] == elsewhere for n in names):
+            errs.append("folders: a folder that already holds a Briglia must be replaced, also without an install at home")
+    finally:
+        for n in names:
+            os.environ.pop(n, None)
+            if saved[n] is not None:
+                os.environ[n] = saved[n]
+    return errs
+
+
 def selection_tests():
     """§9.5 selection controls, executed against scripts/smoke_test.py."""
     import importlib
@@ -1068,6 +1108,7 @@ def selection_tests():
             sel = st._select_sections(a)
             if "playwright-live" in sel or "playwright" not in sel:
                 errs.append("selection: release mode must exclude playwright-live by name and keep the offline playwright section")
+            errs += _own_folder_tests(st, td)
         finally:
             os.environ["PATH"] = old_path
             if old_ci is not None:

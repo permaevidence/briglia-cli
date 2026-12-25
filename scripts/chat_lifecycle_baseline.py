@@ -261,6 +261,11 @@ REVIEWED_DEFAULTS_DELTAS = {
     # chat). The same key as stage S6's; no existing key is touched, and an
     # import with no phone message reaches no access.
     "TelegramConcierge/Services/ConversationManager+PhoneLifecycle.swift:defaults": (None, 1),
+    # Several assistants: what older versions saved about web reading is read
+    # from exactly one assistant's own preferences (`legacyBackend`: two reads
+    # of the existing `WebSearchBackend.selectionKey`, one for an additional
+    # assistant and one for the first). No key is new and none is written.
+    "TelegramConcierge/Utilities/ProviderAccountStorage.swift:defaults": (None, 2),
 }
 
 
@@ -474,7 +479,9 @@ def main():
             from drop_gws_whatsapp_migration import reverse_candidate as reverse_drop_gws_whatsapp_candidate
             from toolchain_hint_migration import reverse_candidate as reverse_toolchain_hint_candidate
             from grep_description_migration import reverse_candidate as reverse_grep_description
-            candidate = reverse_grep_description(results["candidate"])
+            from manage_reminders_migration import reverse_candidate as reverse_manage_reminders
+            from bash_waits_migration import reverse_candidate as reverse_bash_waits
+            candidate = reverse_grep_description(reverse_manage_reminders(reverse_bash_waits(results["candidate"])))
             # toolchain-hint step (0.2.76, follow-up 11) removes exactly the
             # reviewed shell-tools bullet from the candidate before drop-gws-wa.
             # drop-gws-wa step (gws / WhatsApp removed, 2026-10-24) restores

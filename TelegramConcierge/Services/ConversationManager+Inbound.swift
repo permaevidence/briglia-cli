@@ -20,6 +20,8 @@ extension ConversationManager {
     func configure() async {
         // Seed provider profiles from pre-profile runtime slots (idempotent)
         // so /provider works immediately after an upgrade.
+        do { try KeychainHelper.migrateProviderAccounts() }
+        catch { FileHandle.standardError.write(Data("Provider account migration deferred. Check assistant settings.\n".utf8)) }
         ProviderProfiles.ensureMigrated()
         // Per-model OpenRouter hosts (v0.2.56): non-blocking; a busy store
         // just defers it (every pin/model mutation migrates first anyway).
@@ -33,12 +35,18 @@ extension ConversationManager {
         let apiKey = (providerSnapshot[KeychainHelper.openRouterApiKeyKey] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // Get optional web search keys
-        let serperKey = KeychainHelper.load(key: KeychainHelper.serperApiKeyKey) ?? ""
-        let jinaKey = KeychainHelper.load(key: KeychainHelper.jinaApiKeyKey) ?? ""
+        let serperKey = providerSnapshot[KeychainHelper.serperApiKeyKey] ?? ""
+        let jinaKey = providerSnapshot[KeychainHelper.jinaApiKeyKey] ?? ""
 
         // Several assistants (§28.6): the name follows the registry, and an
         // interrupted token rotation is completed before Telegram starts.
         if CoordinationMode.multi { AssistantName.reconcile() }
+        // The local directory is optional for chat. Errors are surfaced to
+        // directory callers, without preventing an existing chat from starting.
+        if AssistantProfile.isDefault {
+            MachineDirectory.begin()
+            _ = try? MachineDirectory().prepare(wait: 0)
+        }
         await recoverManagedRotationIfNeeded()
         await updateTelegramChannelRegistration()
 
@@ -95,24 +103,9 @@ extension ConversationManager {
         if runMode == .full { startPoint("email") }
         await startEmailProvider()
         
-        // Configure Gemini image service if API key is available
-        if let geminiApiKey = KeychainHelper.load(key: KeychainHelper.geminiApiKeyKey), !geminiApiKey.isEmpty {
-            await GeminiImageService.shared.configure(
-                apiKey: geminiApiKey,
-                model: configuredGeminiImageModel(),
-                pricing: configuredGeminiImagePricing()
-            )
-        }
-        if let openAIImageApiKey = KeychainHelper.load(key: KeychainHelper.openAIImageApiKeyKey), !openAIImageApiKey.isEmpty {
-            await OpenAIImageService.shared.configure(
-                apiKey: openAIImageApiKey,
-                model: KeychainHelper.load(key: KeychainHelper.openAIImageModelKey),
-                preciseModel: KeychainHelper.load(key: KeychainHelper.openAIImagePreciseModelKey),
-                quality: KeychainHelper.load(key: KeychainHelper.openAIImageQualityKey),
-                outputFormat: KeychainHelper.load(key: KeychainHelper.openAIImageOutputFormatKey),
-                moderation: KeychainHelper.load(key: KeychainHelper.openAIImageModerationKey)
-            )
-        }
+        let imageSettings = KeychainHelper.loadSnapshot()
+        await GeminiImageService.shared.configure(settings: imageSettings)
+        await OpenAIImageService.shared.configure(settings: imageSettings)
         
         error = nil
     }
@@ -490,6 +483,7 @@ extension ConversationManager {
                     consecutivePollFailures = 0
                     lastLoggedPollError = nil
                     await flushParkedOutbound()
+                    await tellIfPhoneListUnreadable()
 
                     upgradePollingProducers = false
                     // Poll every 1 second

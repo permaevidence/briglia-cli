@@ -198,6 +198,7 @@ struct SIWCRegistrationsFile: Codable, Equatable {
     /// D21: the store's one active registration, followed by every sharer.
     var active: String? = nil
     var activeLastEffect: SIWCEffectMark? = nil
+    var sharedSwitch: SIWCSharedSwitch.Receipt? = nil
     var lastAttempt: String? = nil
     var valid: Bool {
         version == 1 && registrations.count <= 64 && Set(registrations.map(\.clientId)).count == registrations.count

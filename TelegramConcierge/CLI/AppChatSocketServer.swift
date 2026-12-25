@@ -14,8 +14,10 @@ import Glibc
 ///
 /// Like TerminalSession, this is a FRONT-END over ConversationManager, not a
 /// transport: input enters via `sendFromApp` (origin channel `.app`), and
-/// output is the observed published conversation history — so nothing here
-/// touches channel routing, tool schemas, or any model-visible surface.
+/// output is the observed published conversation history. The private
+/// enrollment branch leaves chat before parsing its first frame and uses
+/// only the authenticated owner's descriptor. Neither protocol introduces
+/// a tool schema or model-visible authorization surface.
 /// Several clients may connect at once (each gets a history snapshot plus
 /// live events), and the terminal REPL can be open at the same time.
 ///
@@ -31,6 +33,75 @@ import Glibc
 @MainActor
 final class AppChatSocketServer {
     static let shared = AppChatSocketServer()
+    nonisolated static let enrollmentImage = FirstAddAdmission.executableIdentity
+    private var enrollmentFixture: PhoneEnrollmentHost?
+    private var boundPath: String?
+    private var renameSocket: HostDir.FileIdentity?
+    /// Where a running extra is told its new name (never the first one).
+    private var renames: AppChatSocketServer?
+    private var renameTask: Task<Void, Never>?
+
+    /// Opens as soon as this extra has its member, instance and settings
+    /// writer, which may be a moment after its start.
+    private func openRenames(_ manager: ConversationManager) {
+        guard AssistantProfile.isExtra, renameTask == nil else { return }
+        renameTask = Task { [weak self, weak manager] in
+            while !Task.isCancelled {
+                guard let current = manager else { return }
+                if let server = try? await Self.liveRenameListener(for: current) {
+                    guard let self, !Task.isCancelled else { return server.stop() }
+                    self.renames = server
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    /// Retained until stop(), which comes before this process gives back its
+    /// member, instance or writer. A distinct endpoint keeps even the
+    /// unsolicited chat hello off this connection.
+    private static func liveRenameListener(for manager: ConversationManager) async throws -> AppChatSocketServer {
+        let writer = try LiveRename.writer(manager, settingUp: true)
+        let ticket = writer.renameAdmission.ticket()
+        let folder = manager.appFolder
+        let (fd, url, identity) = try await PhoneEnrollmentSocket.io { try bindRename(in: folder) }
+        guard ticket.current, (try? LiveRename.writer(manager, settingUp: true)) === writer else {
+            close(fd)
+            if (try? LiveRename.socketIdentity(url)) == identity { unlink(url.path) }
+            throw LiveRename.Denied()
+        }
+        let server = AppChatSocketServer()
+        server.manager = manager
+        server.boundPath = url.path
+        server.renameSocket = identity
+        server.listenerFD = fd
+        let token = AcceptToken()
+        server.acceptToken = token
+        server.startAcceptLoop(listenerFD: fd, token: token, renameWriter: writer)
+        return server
+    }
+
+    nonisolated private static func bindRename(in folder: URL) throws -> (Int32, URL, HostDir.FileIdentity) {
+        guard AssistantProfile.isExtra, let member = MemberEntry.current,
+              member.verifiesCurrentProcess(), member.sidecar.role == "assistant",
+              let generation = MemberEntry.generation, InstanceLease.verifiedLocalOwner,
+              let image = enrollmentImage, image == FirstAddAdmission.executableIdentity,
+              let owners = try? PhoneEnrollmentOwners.live(profile: AssistantProfile.selectedName,
+                                                           generation: generation, main: false),
+              folder.path == owners.extra.data.path,
+              case .admitted(let replacement) = MemoryReplacementLock.shared(waitSeconds: 0)
+        else { throw LiveRename.Denied() }
+        defer { replacement.release() }
+        _ = try owners.directory(owners.extra.data)
+        let url = LiveRename.endpoint(owners)
+        unlink(url.path)  // from a crashed predecessor: this process holds the instance
+        guard let fd = makeListener(path: url.path, privateOwner: true) else { throw LiveRename.Denied() }
+        let identity: HostDir.FileIdentity
+        do { identity = try LiveRename.socketIdentity(url) }
+        catch { close(fd); throw LiveRename.Denied() }
+        return (fd, url, identity)
+    }
 
     nonisolated static let protocolVersion = 1
     /// History snapshot size on connect — fills any phone screen many times
@@ -76,6 +147,7 @@ final class AppChatSocketServer {
     func start(manager: ConversationManager) {
         guard listenerFD < 0 else { return }
         self.manager = manager
+        openRenames(manager)
         // Seed dedup with existing history so startup doesn't re-broadcast
         // the whole conversation (clients receive it via their snapshot).
         broadcastFinalIds = Set(manager.messages.map(\.id))
@@ -83,6 +155,7 @@ final class AppChatSocketServer {
 
         let path = Self.socketURL.path
         guard let fd = Self.makeListener(path: path) else { return }
+        boundPath = path
         listenerFD = fd
         subscribe(to: manager)
         // (The listener is non-blocking and close-on-exec, or there is
@@ -90,6 +163,16 @@ final class AppChatSocketServer {
         if RuntimeSeams.isDev, let raw = ProcessInfo.processInfo.environment[Self.acceptGapKey], let ms = UInt32(raw), ms > 0, ms <= 5_000 {
             Self.acceptGapMicrosecondsForTesting = ms * 1_000
         }
+        let token = AcceptToken()
+        acceptToken = token
+        startAcceptLoop(listenerFD: fd, token: token)
+    }
+
+    func startForEnrollmentTesting(_ fixture: PhoneEnrollmentHost, path: String) throws {
+        guard listenerFD < 0, let fd = Self.makeListener(path: path) else { throw PhonePrivateFile.Unknown() }
+        boundPath = path
+        enrollmentFixture = fixture
+        listenerFD = fd
         let token = AcceptToken()
         acceptToken = token
         startAcceptLoop(listenerFD: fd, token: token)
@@ -118,6 +201,10 @@ final class AppChatSocketServer {
     /// Close the listener and every client. Used by shutdown and tests; a
     /// crashed process instead relies on the next start()'s stale unlink.
     func stop() {
+        renameTask?.cancel()
+        renameTask = nil
+        renames?.stop()
+        renames = nil
         if listenerFD >= 0 {
             acceptToken?.stop()
             acceptToken = nil
@@ -125,7 +212,17 @@ final class AppChatSocketServer {
             close(listenerFD)
             listenerFD = -1
         }
-        unlink(Self.socketURL.path)
+        if let boundPath {
+            if let renameSocket {
+                manager?.settingsWriterStorage?.renameAdmission.invalidate()
+                if (try? LiveRename.socketIdentity(URL(fileURLWithPath: boundPath))) == renameSocket {
+                    unlink(boundPath)
+                }
+                self.renameSocket = nil
+            } else { unlink(boundPath) }
+        }
+        boundPath = nil
+        enrollmentFixture = nil
         for client in clients { client.shutdownConnection() }
         clients.removeAll()
         cancellables.removeAll()
@@ -134,7 +231,7 @@ final class AppChatSocketServer {
         heldWhilePrivate.removeAll()
     }
 
-    nonisolated static func makeListener(path: String) -> Int32? {
+    nonisolated static func makeListener(path: String, privateOwner: Bool = false) -> Int32? {
         // sockaddr_un caps the path (104/108 bytes). The production path
         // (~/.local/share/briglia/app-chat.sock) is far below it; exotic
         // $XDG_DATA_HOME overrides get a readable refusal, not a crash.
@@ -142,10 +239,11 @@ final class AppChatSocketServer {
         let capacity = MemoryLayout.size(ofValue: addr.sun_path)
         let pathBytes = path.utf8CString
         guard pathBytes.count <= capacity else {
+            if privateOwner { return nil }
             print("[AppChatSocket] ✖ socket path too long for sockaddr_un (\(path)) — app chat disabled")
             return nil
         }
-        unlink(path)  // stale socket from a crashed predecessor
+        if !privateOwner { unlink(path) }  // stale chat socket from a crashed predecessor
 
         #if canImport(Glibc)
         let streamType = Int32(SOCK_STREAM.rawValue)
@@ -182,7 +280,7 @@ final class AppChatSocketServer {
             }
         }
         guard bindResult == 0 else {
-            print("[AppChatSocket] ✖ bind(\(path)) failed (errno \(errno)) — app chat disabled")
+            if !privateOwner { print("[AppChatSocket] ✖ bind(\(path)) failed (errno \(errno)) — app chat disabled") }
             close(fd)
             return nil
         }
@@ -198,8 +296,11 @@ final class AppChatSocketServer {
         return fd
     }
 
-    private nonisolated func startAcceptLoop(listenerFD: Int32, token: AcceptToken) {
+    private nonisolated func startAcceptLoop(listenerFD: Int32, token: AcceptToken, renameWriter: SettingsWriter? = nil) {
         Thread.detachNewThread { [weak self] in
+            // Pin the running installation before accepting the first
+            // connection, on the listener's existing worker thread.
+            _ = AppChatSocketServer.enrollmentImage
             while true {
                 // Wait for a connection without the lock; take it with it.
                 var waiting = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
@@ -257,11 +358,19 @@ final class AppChatSocketServer {
                 // process-wide ignore. (Linux has no SO_NOSIGPIPE; the
                 // daemon's SIG_IGN covers it there.)
                 var noSigpipe: Int32 = 1
-                _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE,
-                               &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
+                let suppressed = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE,
+                                            &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
+                if renameWriter != nil && suppressed != 0 { close(fd); continue }
                 #endif
                 Task { @MainActor [weak self] in
-                    self?.addClient(fd: fd)
+                    guard let self, self.acceptToken === token, !token.stopped else { close(fd); return }
+                    if let renameWriter {
+                        defer { close(fd) }
+                        guard let manager = self.manager else { return }
+                        await LiveRename.serve(fd, token: token, manager: manager, writer: renameWriter)
+                    } else {
+                        self.addClient(fd: fd, token: token)
+                    }
                 }
             }
         }
@@ -300,7 +409,7 @@ final class AppChatSocketServer {
 
     // MARK: - Client management
 
-    private func addClient(fd: Int32) {
+    private func addClient(fd: Int32, token: AcceptToken) {
         let handle = ClientHandle(id: nextClientId, fd: fd)
         nextClientId += 1
         clients.append(handle)
@@ -313,6 +422,7 @@ final class AppChatSocketServer {
         let maxBytes = Self.maxInboundLineBytes
         Thread.detachNewThread {
             var buffer = Data()
+            var first = true
             var overflowed = false
             reading: while true {
                 var chunk = [UInt8](repeating: 0, count: 65536)
@@ -322,6 +432,14 @@ final class AppChatSocketServer {
                     if errno == EINTR { continue }
                     break
                 }
+                // A record separator as the very first byte switches this
+                // connection permanently out of the chat protocol. No
+                // private input ever reaches the general command parser.
+                if first && chunk[0] == PhoneEnrollmentSocket.start {
+                    if n == 1 { continuation.yield("") }
+                    break reading
+                }
+                first = false
                 buffer.append(contentsOf: chunk[0..<n])
                 while let nl = buffer.firstIndex(of: 0x0A) {
                     let lineData = buffer.subdata(in: buffer.startIndex..<nl)
@@ -336,6 +454,11 @@ final class AppChatSocketServer {
                     break reading
                 }
             }
+            #if os(macOS)
+            // The request loop can still be awaiting a mutation when the
+            // reader sees EOF. Revoke that connection before draining it.
+            handle.readEnded.stop()
+            #endif
             if overflowed {
                 handle.send(["type": "error",
                              "message": "request line exceeds \(maxBytes) bytes — closing connection"])
@@ -344,9 +467,18 @@ final class AppChatSocketServer {
         }
         Task { @MainActor [weak self] in
             for await line in stream {
+                if line.isEmpty {
+                    guard let self, !token.stopped else { break }
+                    self.clients.removeAll { $0 === handle }
+                    let fixture = self.enrollmentFixture
+                    let manager = self.manager
+                    guard await handle.flushedForEnrollment(), !token.stopped else { break }
+                    await PhoneEnrollmentSocket.serve(fd, token: token, manager: manager, fixture: fixture)
+                    break
+                }
                 await self?.handle(line: line, from: handle)
             }
-            self?.removeClient(handle)
+            if let self { self.removeClient(handle) } else { handle.closeConnection() }
         }
     }
 
@@ -604,6 +736,19 @@ final class AppChatSocketServer {
             return
         }
         let ref = object["ref"] as? String
+        #if os(macOS)
+        if type == "assistant_create_prepare" || type == "assistant_create_hosts" || type == "assistant_create" ||
+            type == "assistant_delete_prepare" || type == "assistant_delete" || type == "assistant_edit" ||
+            HostLocalPicker.operation(type) != nil {
+            // Keep the accepted handle alive in its ordered request loop.
+            // Never authorize from Foundation's collapsed dictionary.
+            guard let token = acceptToken, !token.stopped, clients.contains(where: { $0 === client }),
+                  boundPath == Self.socketURL.path else { return }
+            await HostLocalCreation.serve(data, type: type, ref: ref, manager: manager,
+                                          client: client, listener: token)
+            return
+        }
+        #endif
         if ["host_updates_report", "upgrade_authorize", "upgrade_request", "upgrade_cancel", "upgrade_get"].contains(type),
            ref == nil {
             client.send(["type": type + "_result", "ok": false, "refused": "request_unreadable"])
@@ -780,7 +925,25 @@ final class AppChatSocketServer {
             client.send(reply)
 
         case "host_status":
+            #if os(macOS)
+            var event: [String: Any]
+            if HostDisplayActivity.requested(object) {
+                let token = acceptToken
+                event = await HostDisplayActivity.reply(session: {
+                    guard token?.stopped == false else { return nil }
+                    return HostDisplayActivity.live(manager)
+                }, status: {
+                    HostStatus.reply(manager: manager)
+                })
+                if token?.stopped != false || self.manager !== manager || Task.isCancelled {
+                    event.removeValue(forKey: "display_activity")
+                }
+            } else {
+                event = HostStatus.reply(manager: manager)
+            }
+            #else
             var event = HostStatus.reply(manager: manager)
+            #endif
             event["type"] = "host_status_result"
             if let ref { event["ref"] = ref }
             client.send(event)
@@ -922,6 +1085,9 @@ final class AppChatSocketServer {
 final class ClientHandle: @unchecked Sendable {
     let id: Int
     let fd: Int32
+    #if os(macOS)
+    let readEnded = AppChatSocketServer.AcceptToken()
+    #endif
     private let writeQueue: DispatchQueue
     private var writeFailed = false
     private var closed = false
@@ -949,6 +1115,17 @@ final class ClientHandle: @unchecked Sendable {
         }
     }
 
+    /// Once removed from the chat audience no more writes can be queued.
+    /// A stalled hello must never interleave with a private reply.
+    func flushedForEnrollment() async -> Bool {
+        let flushed = AppChatSocketServer.AcceptToken()
+        writeQueue.async { [self] in
+            if !closed && !writeFailed { flushed.stop() }
+        }
+        await whenWritten(timeout: 1)
+        return flushed.stopped
+    }
+
     /// The same, for at most `timeout` seconds.
     func whenWritten(timeout: Double) async {
         final class Once: @unchecked Sendable {
@@ -971,6 +1148,10 @@ final class ClientHandle: @unchecked Sendable {
     }
 
     func send(_ event: [String: Any]) {
+        send(event, whileCurrent: { true })
+    }
+
+    func send(_ event: [String: Any], whileCurrent: @escaping @Sendable () -> Bool) {
         writeQueue.async { [self] in
             guard !writeFailed, !closed else { return }
             guard JSONSerialization.isValidJSONObject(event),
@@ -979,6 +1160,13 @@ final class ClientHandle: @unchecked Sendable {
                 return
             }
             data.append(0x0A)
+            // A queued reply can outlive its owner. End the stream without
+            // claiming the operation failed or redirecting it to a new peer.
+            guard whileCurrent() else {
+                writeFailed = true
+                shutdown(fd, Int32(SHUT_RDWR))
+                return
+            }
             let ok = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
                 var offset = 0
                 while offset < raw.count {

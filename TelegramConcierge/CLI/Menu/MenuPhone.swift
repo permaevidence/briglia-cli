@@ -143,10 +143,10 @@ extension MenuWorkflow {
                      "L\u{2019}elenco dei telefoni non si pu\u{00f2} leggere in questo momento. Riprova tra un momento.")
         case "storage":
             return L("Could not save to disk. Nothing was changed. Try again.",
-                     "Non sono riuscita a salvare su disco. Non \u{00e8} cambiato nulla. Riprova.")
+                     "Impossibile salvare su disco. Non \u{00e8} cambiato nulla. Riprova.")
         case "code_storage":
             return L("Could not save to disk, so no new code was made. A code that was showing before may have stopped working. Try again.",
-                     "Non sono riuscita a salvare su disco, quindi non \u{00e8} stato creato un nuovo codice. Un codice mostrato prima potrebbe non funzionare pi\u{00f9}. Riprova.")
+                     "Impossibile salvare su disco, quindi non \u{00e8} stato creato un nuovo codice. Un codice mostrato prima potrebbe non funzionare pi\u{00f9}. Riprova.")
         case "busy":
             return L("A message from the phone is arriving right now. Try again in a moment.",
                      "Sta arrivando un messaggio dal telefono. Riprova tra un momento.")
@@ -178,7 +178,7 @@ extension MenuWorkflow {
         guard env.phone.enabled() else { return (false, nil) }
         guard let remote = env.phone.remote else {
             return (false, L("Briglia is not running. Start it (top right), then pair the phone.",
-                             "Briglia non \u{00e8} in funzione. Avviala (in alto a destra), poi abbina il telefono."))
+                             "Briglia non \u{00e8} in funzione. Avvialo (in alto a destra), poi abbina il telefono."))
         }
         /// A request that changes the assistant: checked, then made.
         func change(_ request: [String: Any]) throws -> [String: Any] {
@@ -218,10 +218,10 @@ extension MenuWorkflow {
             let reply = try change(["action": "unpair", "pairing": str(body, "pairing"), "erase": erase])
             guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
             return (true, erase
-                ? L("Removed \u{201c}\(name)\u{201d}. When that phone is next online, Briglia tells it to erase its chat. Briglia keeps trying for 30 days, unless you reset the phone link.",
-                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. Quando quel telefono torner\u{00e0} online, Briglia gli dir\u{00e0} di cancellare la chat. Briglia continua a provarci per 30 giorni, a meno che tu non azzeri il collegamento con i telefoni.")
-                : L("Removed \u{201c}\(name)\u{201d}. The chat stays readable on that phone.",
-                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. La chat resta leggibile su quel telefono."))
+                ? L("Removed \u{201c}\(name)\u{201d}. When that phone is next online, Briglia tells it to erase its messages. Briglia keeps trying for 30 days, unless you reset the phone link.",
+                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. Quando quel telefono torner\u{00e0} online, Briglia gli dir\u{00e0} di cancellare i suoi messaggi. Briglia continua a provarci per 30 giorni, a meno che tu non azzeri il collegamento con i telefoni.")
+                : L("Removed \u{201c}\(name)\u{201d}. What it has received stays readable on that phone.",
+                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. Ci\u{00f2} che ha ricevuto resta leggibile su quel telefono."))
         case "phone_relay_add", "phone_relay_reset":
             // (Stage S11) The user's own relay: the running assistant
             // announces the new list to the paired phones first.
@@ -260,8 +260,9 @@ extension MenuWorkflow {
                 return (false, phoneRefusalText(reply))
             }
             phoneCode = nil
-            return (true, L("The phone link was reset. Every phone was removed; pair them again to use the app.",
-                            "Il collegamento con i telefoni \u{00e8} stato azzerato. Tutti i telefoni sono stati rimossi: abbinali di nuovo per usare l\u{2019}app."))
+            let everywhere = env.phone.isExtra ? "" : L(" for all assistants on this computer", " per tutti gli assistenti su questo computer")
+            return (true, L("The phone link was reset\(everywhere). Every phone was removed; pair them again to use the app.",
+                            "Il collegamento con i telefoni \u{00e8} stato azzerato\(everywhere). Tutti i telefoni sono stati rimossi: abbinali di nuovo per usare l\u{2019}app."))
         }
     }
 }

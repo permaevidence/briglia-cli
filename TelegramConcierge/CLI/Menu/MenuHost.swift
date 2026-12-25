@@ -232,7 +232,9 @@ final class MenuHost {
         #if os(Linux)
         if mode == "service" {
             Thread.detachNewThread {
-                _ = AgentServiceSupport.run("systemctl", ["--user", "disable", "--now", AgentServiceSupport.userUnitName])
+                // This systemctl is part of the service that it stops: waiting
+                // for the end, it would keep the service from ending.
+                _ = AgentServiceSupport.run("systemctl", ["--user", "disable", "--now", "--no-block", AgentServiceSupport.ownUnitName])
             }
             return
         }

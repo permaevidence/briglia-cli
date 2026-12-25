@@ -59,8 +59,37 @@ enum KeyedHTTP {
         return allows(to)
     }
 
+    /// A computer account is authorized for one endpoint. Use the same
+    /// single-hop transport as the probes, preserving the model sender's
+    /// existing response size policy and retry decisions.
+    static func modelData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard ProviderAccounts.enabled, request.value(forHTTPHeaderField: "Authorization") != nil else {
+            return try await URLSession.shared.data(for: request)
+        }
+        return try await singleHop(request)
+    }
+
     /// Selftest seam: answers one hop in place of the network.
     nonisolated(unsafe) static var hopForTesting: ((URLRequest) async throws -> (Data, URLResponse))?
+
+    typealias ServiceTransport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    @TaskLocal static var serviceTransportForTesting: ServiceTransport?
+
+    /// Service credentials can also be query parameters or X-API-KEY.
+    static func serviceData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        if let test = serviceTransportForTesting { return try await test(request) }
+        guard ProviderAccounts.enabled else { return try await URLSession.shared.data(for: request) }
+        return try await singleHop(request)
+    }
+
+    private static func singleHop(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let result = try await NoticeHTTPTransport.sendCancellable(request, bodyLimit: Int.max)
+        if let http = result.1 as? HTTPURLResponse, (300..<400).contains(http.statusCode) {
+            throw Refusal.insecureRedirect
+        }
+        return result
+    }
+
     /// Selftest seam: when on, every hop handed to the transport is noted in
     /// `sentForTesting` (off in production: no address is kept).
     nonisolated(unsafe) static var recordsHopsForTesting = false
@@ -91,6 +120,7 @@ enum KeyedHTTP {
                   let target = URL(string: location, relativeTo: from)?.absoluteURL else {
                 return (data, response)
             }
+            if ProviderAccounts.enabled { throw Refusal.insecureRedirect }
             hops += 1
             guard hops <= maxRedirects, redirectAllowed(from: from, to: target) else { throw Refusal.insecureRedirect }
             var next = current

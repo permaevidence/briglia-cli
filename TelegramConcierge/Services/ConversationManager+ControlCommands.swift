@@ -183,7 +183,13 @@ extension ConversationManager {
         // stopped or recovered) runs nothing. Checked here, at the entry,
         // which a settings command passes a second time after its wait for
         // the settings token. Nothing without a phone's capture.
-        if let capture = Self.commandCapture, capture.isOpen, let validity = capture.validity, !validity.isValid { return true }
+        // That second pass holds the token, so only the first one waits.
+        if let capture = Self.commandCapture, capture.isOpen, let validity = capture.validity {
+            guard await Self.settingsCommandInline ? validity.isValid : validity.settled() else {
+                if !validity.isRevoked { Self.phoneUpgradeCode("busy") }
+                return true
+            }
+        }
         let token = commandToken(from: text)
         // (Codex Part B R3) A command is recognised as dispatch recognises
         // it: on the trimmed first word, so leading whitespace or newlines
@@ -236,6 +242,7 @@ extension ConversationManager {
                 }
                 // Stage S8 (R2): after the wait, before anything is written.
                 if let validity = Self.commandCapture?.validity, !validity.isValid {
+                    if !validity.isRevoked { Self.phoneUpgradeCode("busy") }
                     settingsWriter.gate.release(settingsToken)
                     kickSettingsApply()
                     return true
@@ -379,8 +386,7 @@ extension ConversationManager {
             return true
         case "/commands", "/comandi":
             var list = ChatCommandRegistry.commandsListText()
-            // Several assistants (§28): listed only while they are available.
-            if CoordinationMode.active { list += "\n\n" + ChatCommandRegistry.assistantsCommandLines(isDefault: AssistantProfile.isDefault) }
+            list += "\n\n" + ChatCommandRegistry.assistantsCommandLines(isDefault: AssistantProfile.isDefault, several: CoordinationMode.multi, phone: hasConnectedPhone)
             if roomViewAvailable(telegramUpdateId), RoomTool.current != nil { list += "\n/room — Read recent messages between assistants" }
             // Experimental phone channel: listed only with the switch on.
             if PhoneExperiment.isEnabled() { list += "\n\n" + Self.phoneCommandLines }
@@ -453,14 +459,10 @@ extension ConversationManager {
             await handleSetNameCommand(argument: commandArgument(from: text))
             return true
         case "/assistantname", "/nomeassistente":
-            // Several assistants (§28.2): hidden until coordination is active,
-            // so a never-multi install keeps today's behaviour for this text.
-            guard CoordinationMode.active else { return false }
             await handleAssistantNameCommand(argument: commandArgument(from: text))
             return true
         case "/newassistant", "/nuovoassistente":
-            guard CoordinationMode.active else { return false }
-            await handleNewAssistantCommand(argument: commandArgument(from: text))
+            await handleNewAssistantCommand(argument: newAssistantCommandArgument(from: text))
             return true
         case "/rotateaffinity":
             await handleRotateAffinityCommand()
@@ -1665,6 +1667,10 @@ extension ConversationManager {
 
     private func handleRestartCommand(telegramUpdateId: Int?) async {
         guard await awaitStartupArchiveRecovery() else { return }
+        guard !enrollmentPending else {
+            try? await sendText("An assistant is being added. Try /restart again when setup finishes.")
+            return
+        }
         guard activeRunId == nil, activeProcessingTask == nil else {
             try? await sendText("⏳ A turn is running — send /restart again when Briglia is idle (or /stop first).")
             return
@@ -1752,28 +1758,34 @@ extension ConversationManager {
             return
         }
         let lock: ProfileFileLock
-        switch UpgradeCoordinator.acquire() {
-        case .success(let l): lock = l
-        case .failure(let why): try? await sendText("✖ \(why)"); return
+        var epoch: UpgradeGeneration?
+        do {
+            // Another assistant can hold either lock for a moment. An
+            // update of this process holds them until it ends.
+            guard let held = try await AssistantChanges.pause(seconds: ordinaryUpgradeRunning ? 0 : 2, {
+                // Briglia can begin to close between two tries.
+                if upgradeWorkerClosing { throw CancellationError() }
+                return try UpgradeCoordinator.ordinaryStart(now: upgradeClock(), capture: { epoch = $0 })
+            }) else {
+                _ = await routeUpgrade("")
+                return
+            }
+            lock = held
+        } catch is CancellationError {
+            return
+        } catch let why as UpgradeJournal.Failure {
+            try? await sendText("✖ \(why)")
+            return
+        } catch {
+            let again = error as? UpgradeRefusal == .busy ? " Try again in a moment." : ""
+            try? await sendText("Update request refused (\(error))." + again)
+            return
         }
         var transferred = false
         defer { if !transferred { lock.release(); upgradeStarting = false } }
         upgradeStarting = true
         upgradeCancelFlag.reset()
         upgradeWaitingFor = []
-        var epoch: UpgradeGeneration?
-        do {
-            guard try UpgradeCoordinator.ordinaryAdmission(now: upgradeClock(), capture: { epoch = $0 }) else {
-                upgradeStarting = false
-                lock.release()
-                transferred = true
-                _ = await routeUpgrade("")
-                return
-            }
-        } catch {
-            try? await sendText("Update request refused (\(error)).")
-            return
-        }
         let result = epoch.map {
             OrdinaryUpgradeResult(epoch: $0, origin: replyAddress?.kind == .telegram ? .telegram : .terminal, started: upgradeClock())
         }
@@ -2097,6 +2109,17 @@ extension ConversationManager {
     /// its own confirmation line.
     func announceUpgradeCompletion(version: String, channel: ChannelAddress? = nil) async {
         await sendUpdateAnnouncement("✅ Update \(version) installed — Briglia restarted and is back online.", to: restartNoticeAddress(carried: channel))
+    }
+
+    /// Keep single-line extraction unchanged. For multiline input, skip the
+    /// full token (including @bot) and only one separator. ManagedBots trims
+    /// the name but needs every subsequent line break and option space.
+    private func newAssistantCommandArgument(from text: String) -> String {
+        let command = text.drop(while: \.isWhitespace)
+        guard command.contains(where: \.isNewline) else { return commandArgument(from: text) }
+        let tail = command.drop(while: { !$0.isWhitespace })
+        if tail.first == " " || tail.first == "\n" { return String(tail.dropFirst()) }
+        return String(tail)
     }
 
     /// Everything after the command token, e.g. "/model kimi-k3" -> "kimi-k3".

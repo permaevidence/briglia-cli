@@ -107,6 +107,7 @@ extension MidturnHarness {
             case "manager-files-replace": await lab.s10FilesReplace()
             case "manager-fallback": await lab.s11Fallback()
             case "manager-presence": await lab.s11Presence()
+            case "manager-status": await lab.workStatus()
             case "manager-phoneswitch": await lab.phoneSwitch()
             case "manager-guards": await lab.guards()
             case "manager-hosts": await lab.s12Hosts()

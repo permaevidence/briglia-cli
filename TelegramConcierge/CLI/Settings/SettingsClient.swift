@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -29,6 +30,10 @@ enum OwnerSocket {
     nonisolated(unsafe) static var transportForTesting: (([String: Any]) throws -> [String: Any])?
 
     static func request(_ object: [String: Any], timeout: Double = 45) throws -> [String: Any] {
+        try request(object, timeout: timeout, expectedPID: nil)
+    }
+
+    static func request(_ object: [String: Any], timeout: Double, expectedPID: Int32?) throws -> [String: Any] {
         if let transport = transportForTesting { return try transport(object) }
         var addr = sockaddr_un()
         let path = AppChatSocketServer.socketURL.path.utf8CString
@@ -47,6 +52,17 @@ enum OwnerSocket {
         withUnsafeMutableBytes(of: &addr.sun_path) { dst in path.withUnsafeBytes { dst.copyBytes(from: $0) } }
         let connected = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         guard connected == 0, AppChatSocketServer.peerUID(of: fd) == getuid() else { throw Failure.unavailable }
+        if let expectedPID {
+            #if os(macOS)
+            var token = audit_token_t()
+            var size = socklen_t(MemoryLayout<audit_token_t>.size)
+            guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+                  size == MemoryLayout<audit_token_t>.size, Int32(bitPattern: token.val.5) == expectedPID
+            else { throw Failure.unavailable }
+            #else
+            throw Failure.unavailable
+            #endif
+        }
         let ref = UUID().uuidString
         var body = object
         body["ref"] = ref
@@ -162,7 +178,9 @@ enum SettingsClient {
     nonisolated(unsafe) static var inProcessOwner: (@MainActor (PreparedChange, (@Sendable () throws -> Void)?) async -> SettingsCommitResult)?
     /// The running owner's writer itself (SIWC save, cancel and sign-out are
     /// writer entry points that are never a `PreparedChange`).
-    nonisolated(unsafe) static var inProcessWriter: SettingsWriter?
+    nonisolated(unsafe) static var inProcessWriter: SettingsWriter? {
+        didSet { if oldValue !== inProcessWriter { oldValue?.renameAdmission.invalidate() } }
+    }
 
     /// `stillValid` reaches the decision point of an in-process commit (the
     /// running owner of this process, or a short offline commit); a
@@ -227,6 +245,36 @@ enum SettingsClient {
         defer { if installed { SettingsSupersede.uninstall() } }
         // One writer (one commit token) per process for every local commit.
         return await OfflineOwner.writer.commit(change, stillValid: stillValid)
+    }
+
+    /// Standalone local adapter. A live owner must receive the typed
+    /// operation itself. Never send a v2 capture over a legacy commit verb.
+    @MainActor
+    static func applyPickerOffline(_ operation: AssistantOperation, access: PickerService.Access,
+                                   service: PickerService) async throws -> AssistantOperationResult {
+        guard access.authority == .app else { return try .init(for: operation, code: .revoked) }
+        await OfflineCommitQueue.acquire()
+        defer { OfflineCommitQueue.release() }
+        guard inProcessOwner == nil, inProcessWriter == nil,
+              case .admitted(let replacement) = MemoryReplacementLock.shared(waitSeconds: MemoryReplacementLock.standaloneWaitSeconds)
+        else { return try .init(for: operation, code: .busy) }
+        defer { replacement.release() }
+        guard case .success(let lease) = InstanceLease.acquire(label: "picker-commit") else {
+            return try .init(for: operation, code: .busy)
+        }
+        defer { lease.release() }
+        beginLocal()
+        defer { endLocal() }
+        do { try SettingsRecovery.run() }
+        catch { return try .init(for: operation, code: .unavailable) }
+        let installed = KeychainHelper.writeObserver == nil
+        if installed { SettingsSupersede.install() }
+        defer { if installed { SettingsSupersede.uninstall() } }
+        let writer = OfflineOwner.writer
+        let previous = writer.pickerService
+        writer.pickerService = service
+        defer { writer.pickerService = previous }
+        return try await writer.applyPicker(operation, access: access)
     }
 
     /// Forward to the live owner; retried up to 20 s while a daemon starts

@@ -1,4 +1,5 @@
 import ArgumentParser
+import BrigliaLink
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -50,35 +51,76 @@ struct SetupAPI: AsyncParsableCommand {
         // Redirect fd 1 → stderr for the whole run and write the JSON
         // response to the ORIGINAL stdout at the end, so callers always
         // read exactly one JSON object no matter what the internals print.
-        fflush(stdout)
+        let flushed = fflush(stdout) == 0
         // (0.2.80) Descriptor 2 was closed when this process started: the
         // entry gave it /dev/null (so the saved stdout below can never be
         // descriptor 2). Wait mode has no progress channel then and cancels
         // its attempt.
         if AdaCLI.stderrWasClosedAtStart { SIWCSetupAPI.progressChannelClosedAtStart = true }
-        let realStdout = dup(1)
-        dup2(2, 1)
-        func respond(_ payload: [String: Any], exitCode: Int32 = 0) -> Never {
-            fflush(stdout)
-            // (0.2.80) One decision with the session's barrier watcher
-            // (`SessionExitGate`): a forced barrier exit under way ends the
-            // process and nothing is written; otherwise the answer, then the
-            // exit status the gate chooses (75 when the barrier is ending a
-            // registered wait mode, this answer's own otherwise).
-            let gate = SessionExitGate.shared
-            guard gate.beginAnswer() else { while true { Thread.sleep(forTimeInterval: 60) } }
+        let realStdout = Self.saveOutput(STDOUT_FILENO)
+        let redirected = dup2(STDERR_FILENO, STDOUT_FILENO) == STDOUT_FILENO
+        let answer = ProtectedAnswer(output: realStdout, gate: SessionExitGate.shared, flush: { fflush(stdout) }) {
             if adaCLIVersion.hasSuffix("-dev"), let ms = Double(ProcessInfo.processInfo.environment["BRIGLIA_TEST_ANSWER_PAUSE_MS"] ?? ""), ms > 0 {
                 // Dev-only seam (the barrier opening mid-answer): a line on
                 // stderr says the writing interval has begun, then the pause.
                 FileHandle.standardError.write(Data("{\"event\":\"test_answer_writing\"}\n".utf8))
                 Thread.sleep(forTimeInterval: ms / 1000)
             }
-            SetupAPICore.emit(payload, toFileDescriptor: realStdout)
-            Foundation.exit(gate.answerWritten(normal: exitCode))
+        }
+        Self.finish(await dispatch(originalArguments: Array(CommandLine.arguments.dropFirst()),
+                                   input: flushed && redirected ? STDIN_FILENO : -1, answer: answer,
+                                   registration: { HostDisplayRoster.registration() }))
+    }
+
+    static func saveOutput(_ fd: Int32) -> Int32 {
+        fcntl(fd, F_DUPFD_CLOEXEC, 3)
+    }
+
+    struct ProtectedAnswer {
+        let output: Int32
+        let gate: SessionExitGate
+        let flush: () -> Void
+        let pause: () -> Void
+
+        // nil leaves shutdown to the forcing watcher. Keep the last
+        // authorization synchronous and inside the writing interval.
+        func write(_ payload: [String: Any]?, exitCode: Int32 = 0,
+                   refusal: () -> [String: Any]? = { nil }) -> Int32? {
+            flush()
+            guard gate.beginAnswer() else { return nil }
+            pause()
+            if let payload, output > STDERR_FILENO {
+                SetupAPICore.emit(refusal() ?? payload, toFileDescriptor: output)
+            }
+            return gate.answerWritten(normal: exitCode)
+        }
+    }
+
+    private static func finish(_ status: Int32?) -> Never {
+        guard let status else { while true { Thread.sleep(forTimeInterval: 60) } }
+        Foundation.exit(status)
+    }
+
+    func dispatch(originalArguments: [String], input: Int32, answer: ProtectedAnswer,
+                  registration: @escaping HostDisplayRoster.Registration) async -> Int32? {
+        let realStdout = answer.output
+        func respond(_ payload: [String: Any], exitCode: Int32 = 0) -> Never {
+            Self.finish(answer.write(payload, exitCode: exitCode))
         }
 
+        if verb == HostDisplayRoster.verb {
+            return HostDisplayRoster.live(registration: registration)
+                .handle(self, arguments: originalArguments, input: input, answer: answer)
+        }
+        if verb == "extras-runner" {
+            guard extra.isEmpty else { return answer.write(ExtrasAPI.error(.invalid), exitCode: 64) }
+            guard fcntl(realStdout, F_SETFD, FD_CLOEXEC) == 0 else { respond(ExtrasAPI.error(.unavailable)) }
+            guard let data = try? ExtrasAPI.readInput(.standardInput) else { respond(ExtrasAPI.error(.invalid), exitCode: 64) }
+            let reply = ExtrasAPI.handle(data, isDefault: AssistantProfile.isDefault, execute: ExtrasAPI.execute)
+            respond(reply.payload, exitCode: reply.exit)
+        }
         guard extra.isEmpty else {
-            respond(SetupAPICore.transportError(SetupAPICore.argvRefusalMessage), exitCode: 64)
+            return answer.write(SetupAPICore.transportError(SetupAPICore.argvRefusalMessage), exitCode: 64)
         }
         switch verb {
         case "status":
@@ -174,6 +216,9 @@ struct SetupAPI: AsyncParsableCommand {
                 // replacement lock or lease is held while the human waits.
                 // (A request id was refused above: `subscription` takes none.)
                 if verb == "subscription", let action = object["action"] as? String, SIWCSetupAPI.actions.contains(action) {
+                    guard SIWCSetupAPI.validEnvelope(object, data: data) else {
+                        respond(SetupAPICore.errorResponse(code: "invalid_value", message: SIWCRemote.invalidStart))
+                    }
                     let answer = await SIWCSetupAPI.perform(object)
                     // (0.2.80) An upgrade barrier decided before wait mode
                     // started anything: no answer; the barrier watcher's
@@ -273,7 +318,7 @@ struct SetupAPI: AsyncParsableCommand {
             }
             respond(PackSetupAPI.setupLayer())
         default:
-            respond(SetupAPICore.transportError(
+            return answer.write(SetupAPICore.transportError(
                 "unknown verb '\(verb)' — expected status | probe | apply | service | migrate | packs.status | packs.ensure | packs.remove"), exitCode: 64)
         }
     }
@@ -394,6 +439,9 @@ enum SetupAPICore {
 
     static func status() async -> [String: Any] {
         let base = KeychainHelper.loadSnapshot()
+        if base[ProviderAccounts.bindingKey] != nil {
+            return errorResponse(code: "settings_unreadable", message: ProviderAccounts.unavailable)
+        }
         let projected = RoutePicker.projectedStore(base)
         return await SettingsCapture.$current.withValue(SettingsCaptureBox(base: projected)) {
             await projectedStatus(migratingFrom: base)
@@ -527,10 +575,17 @@ enum SetupAPICore {
         if let via = MediaRouting.voiceAndImagesVia(stored: mediaSnapshot) { media["via"] = via }
         payload["media"] = media
 
-        payload["identity"] = [
+        var identity: [String: Any] = [
             "user_name": KeychainHelper.load(key: KeychainHelper.userNameKey) ?? "",
             "assistant_name": KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "Bree",
         ]
+        // `assistant_new`: setup may still ask for the first assistant's name
+        // and character. Both fields are left out when they can't be read.
+        if let first = MachineDirectory().firstAssistant() {
+            identity["assistant_character"] = first.character.rawValue
+            identity["assistant_new"] = first.isNew
+        }
+        payload["identity"] = identity
 
         var email: [String: Any] = ["provider": EmailCalendarProvider.current.rawValue]
         let inbox = EmailCalendarProvider.agentMailInboxAddress
@@ -552,12 +607,13 @@ enum SetupAPICore {
         }
         payload["telegram"] = telegram
 
-        let storedBackend = KeychainHelper.load(key: WebSearchBackend.secretsSelectionKey) ?? defaults.string(forKey: WebSearchBackend.selectionKey)
+        let storedBackend = webSnapshot[WebSearchBackend.secretsSelectionKey]
+            ?? (ProviderAccounts.enabled ? nil : defaults.string(forKey: WebSearchBackend.selectionKey))
         let resolvedBackend = WebSearchBackend.resolve(
             override: nil,
             stored: storedBackend,
-            hasOpenAIKey: !WebSearchBackend.storedKey(for: .openai).isEmpty,
-            hasLegacyOpenRouterKey: !(KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "").isEmpty)
+            hasOpenAIKey: WebSearchBackend.usesOpenAI(webSnapshot),
+            hasLegacyOpenRouterKey: !(webSnapshot[KeychainHelper.openRouterApiKeyKey] ?? "").isEmpty)
         // `active` keeps its meaning for existing clients (the stored or
         // inferred choice, one of the selectable backends). `serving` is what
         // answers now: "chatgpt" while the main provider is the ChatGPT
@@ -1284,6 +1340,10 @@ enum SetupAPICore {
             guard baseURL != nil else {
                 throw APIError(code: "missing_field", message: "provider.base_url is required")
             }
+            if nonEmptyString(section["api_key"]) == nil,
+               !ProviderAccounts.same(baseURL, KeychainHelper.load(key: ProviderProfiles.customBaseURLKey)) {
+                throw APIError(code: "missing_field", message: ProviderAccounts.endpointChange)
+            }
         case .local:
             if baseURL == nil {
                 baseURL = nonEmptyString(KeychainHelper.load(key: KeychainHelper.lmStudioBaseURLKey))
@@ -1631,7 +1691,8 @@ enum SetupAPICore {
         // a name the user chose (menu, /assistantname, MULTI_ASSISTANT_PLAN
         // §28.2) is never overwritten by saving the user's name.
         var batch: [String: String?] = [KeychainHelper.userNameKey: name]
-        if (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if AssistantProfile.isDefault, !CoordinationMode.multi,
+           (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             batch[KeychainHelper.assistantNameKey] = AssistantName.defaultName
         }
         do {
@@ -1639,14 +1700,22 @@ enum SetupAPICore {
         } catch { throw saveFailed(error) }
     }
 
-    /// `{"assistant": {"name": "Work"}}`: the assistant's own name (§28.2),
-    /// unique among the assistants on this computer; refused while another
-    /// process runs this assistant (rename it there).
+    /// `{"assistant": {"name": "Work", "character": "ginger"}}`: the
+    /// assistant's own name (§28.2) and, optionally, its character, both
+    /// unique among the assistants on this computer. A running assistant
+    /// saves them itself, like every other setting.
     private static func applyAssistantName(_ section: [String: Any]) throws {
         guard let name = nonEmptyString(section["name"]) else {
             throw APIError(code: "missing_field", message: "assistant.name is required")
         }
-        do { try AssistantName.set(name) } catch let refusal as AssistantName.Refusal {
+        var character: AssistantCharacter?
+        if let raw = section["character"] {
+            guard let known = (raw as? String).flatMap(AssistantCharacter.init(rawValue:)) else {
+                throw APIError(code: "invalid_value", message: "assistant.character is not one of the characters")
+            }
+            character = known
+        }
+        do { try AssistantName.set(name, character: character) } catch let refusal as AssistantName.Refusal {
             throw APIError(code: "name_refused", message: refusal.description)
         } catch { throw identityRefused(error) }
     }
@@ -1872,15 +1941,21 @@ enum SetupAPICore {
     static func service(_ request: [String: Any]) async -> [String: Any] {
         if let refusal = migrationRefusal() { return refusal }
         #if os(Linux)
+        // This verb writes and removes the first assistant's service.
+        guard AssistantProfile.isDefault else {
+            return errorResponse(code: "first_assistant_only",
+                                 message: "setup-api service belongs to the first assistant; use "
+                                 + "`\(AssistantProfile.commandPrefix) service install|status|uninstall`")
+        }
         let action = nonEmptyString(request["action"])
         let wantScripts = request["keepawake_script"] as? Bool == true
         var payload: [String: Any]
         switch action {
         case "install":
-            guard TelegramConfig.isConfigured else {
+            guard TelegramConfig.reachable() else {
                 return errorResponse(code: "telegram_required",
-                                     message: "the service runs `briglia daemon`, which needs the "
-                                     + "Telegram channel — apply the telegram section first")
+                                     message: "nobody could write to the service: "
+                                     + "apply the telegram section or connect a phone first")
             }
             // Non-interactive: a GUI has no terminal to lend sudo, so the
             // linger root-fallback is skipped; the response carries the
@@ -2074,18 +2149,16 @@ enum SetupAPICore {
     #if os(Linux)
     static func serviceStatusBlock() -> [String: Any] {
         var block: [String: Any] = ["supported": true]
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let unitPath = AgentServiceSupport.userUnitDirectory(home: home)
-            + "/" + AgentServiceSupport.userUnitName
-        let installed = FileManager.default.fileExists(atPath: unitPath)
+        let unit = AgentServiceSupport.ownUnitName
+        let installed = AgentServiceSupport.ownUnitInstalled
         block["unit_installed"] = installed
         let session = AgentServiceSupport.systemdUserSessionAvailable()
         block["systemd_user_session"] = session
         if installed && session {
             block["enabled"] = AgentServiceSupport.run(
-                "systemctl", ["--user", "is-enabled", AgentServiceSupport.userUnitName]).output
+                "systemctl", ["--user", "is-enabled", unit]).output
             block["active"] = AgentServiceSupport.run(
-                "systemctl", ["--user", "is-active", AgentServiceSupport.userUnitName]).output
+                "systemctl", ["--user", "is-active", unit]).output
         }
         if session {
             let linger = AgentServiceSupport.lingerEnabled()

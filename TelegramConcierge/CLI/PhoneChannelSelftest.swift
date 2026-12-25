@@ -40,9 +40,12 @@ import Darwin
 /// OAuth answered in process, Telegram a recording transport).
 /// Host picker groups: `manager-hosts`, `manager-hosts2` (the priced
 /// OpenRouter host listing and a named host from the phone).
+/// `phone-assistant-changes`: a phone creates, renames and deletes the
+/// computer's assistants; first a chain of processes killed inside a change.
 /// `off`: the switch forced off (`BRIGLIA_EXPERIMENTAL_PHONE=0`), with phone
 /// files present.
 /// `manager-phoneswitch`: the switch left to the setting (ON by default).
+/// `manager-status`: the phone is told when a task begins and ends.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
 /// once with `BRIGLIA_EXPERIMENTAL_PHONE=1` and once (group `off`) without.
@@ -64,6 +67,21 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "host-blobs",
         // Stage S11 (delivery supervision).
         "host-delivery", "host-push", "host-relays", "host-presence",
+        "host-push-route",
+        "host-membership", "host-grants", "host-computer-reset", "phone-access-moments", "host-own-runner",
+        "host-enrollment", "host-enrollment-failures",
+        "host-operation-ledger",
+        "host-operation-activation",
+        "host-operations",
+        "host-delegated-access",
+        "host-inquiry",
+        "host-discovery",
+        "manager-enrollment",
+        "host-picker-owner",
+        "host-picker-writer",
+        "host-picker-admission",
+        "host-picker-dispatch",
+        "phone-assistant-changes",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
@@ -89,7 +107,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S10 (files and voice).
         "manager-files", "manager-files-in", "manager-files-copy", "manager-files-held", "manager-files-replace",
         // Stage S11 (delivery supervision).
-        "manager-fallback", "manager-presence",
+        "manager-fallback", "manager-presence", "manager-status",
         // The OpenRouter host picker (the phone's listing, a named host).
         "manager-hosts", "manager-hosts2",
         // 0.2.80: the checked phone removal (pairing id, keep_a_way).
@@ -106,6 +124,19 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     /// `BRIGLIA_EXPERIMENTAL_PHONE` unset: the switch is the setting.
     static let defaultGroups = ["manager-phoneswitch"]
     static let groups = hostGroups + managerGroups + ["off"] + defaultGroups
+    // The controls below are explicit singletons: neither a smoke batch
+    // nor a plain invocation runs them.
+    static let pickerReadControlsGroup = "host-management-picker-read-controls"
+    static let pickerAssociationControlsGroup = "host-management-picker-association-controls"
+    static let mainPickerControlsGroup = "host-main-picker-controls"
+    static let mainPickerPreparationGroup = "host-main-picker-preparation-controls"
+    static let mainPickerHostsGroup = "host-main-proposed-hosts"
+    static let mainPickerRefreshGroup = "host-main-picker-refresh"
+    static let mainPickerHostedGroup = "host-main-picker-hosted"
+    static let mainEnrollmentLiveGroup = "host-main-enrollment-live"
+    static let mainStoreReadGroup = "host-main-store-read"
+    static let mainDirectoryGroup = "host-main-directory"
+    static let extraPickerLiveGroup = "host-extra-picker-live"
 
     /// (Stage S7, second session.) Not among the groups a plain run makes:
     /// asked for with `--only manager-kill`. Its first child ends itself
@@ -115,6 +146,12 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     /// (`afterKillGroup`, never asked for by hand).
     static let killGroup = "manager-kill"
     static let afterKillGroup = "manager-afterkill"
+    // `assistantInterruptedGroup` neither, for the same reason: `--only
+    // assistant-change-interrupted`, processes killed inside a change of the
+    // assistants, one after the other.
+    // `ownRunnerSavesGroup` neither: `--only host-own-runner-saves`, one
+    // question of `host-own-runner` forty times. `ownRunnerLinksGroup` neither:
+    // `--only host-own-runner-links`, one installation for each kind of link.
 
     enum SmokeBatch: String, ExpressibleByArgument { case main, tail }
     @Option(name: .long, help: .hidden) var smokeBatch: SmokeBatch?
@@ -130,6 +167,171 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             print("✖ development build required"); throw ExitCode(1)
         }
         setvbuf(stdout, nil, _IOLBF, 0)
+        // Neither the private peer nor its controls participate in a batch.
+        let environment = ProcessInfo.processInfo.environment
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainEnrollmentLiveGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainEnrollmentLiveGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainEnrollmentLiveArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.mainEnrollmentLive(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainEnrollmentLiveGroup)
+            guard log.counts.total == 27, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainDirectoryGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainDirectoryGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainDirectoryArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.mainDirectory(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainDirectoryGroup)
+            guard log.counts.total == 29, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainStoreReadGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainStoreReadGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainStoreReadArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.mainStoreRead(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainStoreReadGroup)
+            guard log.counts.total == 34, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.extraPickerLiveGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.extraPickerLiveGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.extraPickerLiveArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.extraPickerLive(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.extraPickerLiveGroup)
+            guard log.counts.total == 24, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainPickerHostedGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainPickerHostedGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainPickerHostedArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            Self.mainPickerHosted(log)
+            Self.networkGuardCheck(log, Self.mainPickerHostedGroup)
+            guard log.counts.total == 17, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainPickerRefreshGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainPickerRefreshGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainPickerRefreshArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.mainPickerRefresh(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainPickerRefreshGroup)
+            guard log.counts.total == 15, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainPickerHostsGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainPickerHostsGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainPickerHostsArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.mainPickerHosts(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainPickerHostsGroup)
+            guard log.counts.total == 21, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainPickerControlsGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainPickerControlsGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainPickerArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try Self.mainPickerControls(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainPickerControlsGroup)
+            guard log.counts.total == 11, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.mainPickerPreparationGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.mainPickerPreparationGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.mainPickerPreparationArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.mainPickerPreparationControls(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.mainPickerPreparationGroup)
+            guard log.counts.total == 17, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.pickerAssociationControlsGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.pickerAssociationControlsGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.pickerAssociationArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try Self.pickerAssociationControls(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.pickerAssociationControlsGroup)
+            guard log.counts.total == 13, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        if CommandLine.arguments.dropFirst().contains(where: { $0.contains(Self.pickerReadControlsGroup) }) {
+            let image = UpgradeService.executableURL
+            guard !child, stopAfter == nil, smokeBatch == nil, only == Self.pickerReadControlsGroup,
+                  AssistantProfile.isDefault, AssistantControl.executableOverride == nil,
+                  image.lastPathComponent == ProcessInfo.processInfo.processName,
+                  ProcessIdentity.executable(getpid()) == image.path, BlobHTTP.networkGuard,
+                  Self.pickerReadArguments(CommandLine.arguments, image: image.path, environment: environment)
+            else { throw ExitCode(1) }
+            let log = TransportLog()
+            do { try await Self.pickerReadControls(log) } catch { throw ExitCode(1) }
+            Self.networkGuardCheck(log, Self.pickerReadControlsGroup)
+            guard log.counts.total == 19, Self.summary(log) == 0 else { throw ExitCode(1) }
+            return
+        }
+        // These two selectors never enter batch selection or the child launcher.
+        if ComputerPeer.selected(only) || ComputerPeer.selected(stopAfter) ||
+            ProcessInfo.processInfo.environment[ComputerPeer.guardKey] != nil {
+            guard !child, smokeBatch == nil, stopAfter == nil, let only,
+                  let mode = ComputerPeer(rawValue: only) else { throw ExitCode(1) }
+            do { try await mode.run() }
+            catch { throw ExitCode(1) }
+            return
+        }
         let wanted: [String]
         if let smokeBatch {
             guard !child, only == nil, stopAfter == nil else {
@@ -144,7 +346,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         }
         guard child else {
             // Switch on, default setting, one child per exec group, then off.
-            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup && !Self.execGroups.contains($0) && !Self.defaultGroups.contains($0) }
+            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup && $0 != Self.assistantInterruptedGroup
+                && !Self.execGroups.contains($0) && !Self.defaultGroups.contains($0) }
             if !on.isEmpty { try Self.reexecIsolated(only: on, stopAfter: stopAfter, phone: true) }
             let byDefault = wanted.filter { Self.defaultGroups.contains($0) }
             if !byDefault.isEmpty { try Self.reexecIsolated(only: byDefault, stopAfter: stopAfter, phone: nil) }
@@ -152,20 +355,32 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
                 try Self.reexecIsolated(only: [exec], stopAfter: stopAfter, phone: true)
             }
             if wanted.contains(Self.killGroup) { try Self.reexecKilled(stopAfter: stopAfter) }
+            if wanted.contains(Self.assistantInterruptedGroup) { try Self.reexecAssistantInterrupted() }
             if wanted.contains("off") { try Self.reexecIsolated(only: ["off"], stopAfter: stopAfter, phone: false) }
             return
         }
-        let data = StoragePaths.dataRoot.path
-        guard data.contains(Self.rootPrefix), ProcessInfo.processInfo.processName.hasPrefix(Self.linkName) else {
-            print("✖ refusing to run outside the isolated scratch home / private preference domain (data root \(data))")
+        if wanted.contains("host-picker-dispatch"), wanted != ["host-picker-dispatch"] {
+            throw SelftestOwnerImage.failure("picker isolation")
+        }
+        for alone in [Self.assistantChangesGroup, Self.assistantInterruptedGroup] where wanted.contains(alone) && wanted != [alone] {
+            throw SelftestOwnerImage.failure("assistant changes isolation")
+        }
+        if SelftestOwnerImage.required(phone: wanted) { try SelftestOwnerImage.verify() }
+        guard StoragePaths.dataRoot.path.contains(Self.rootPrefix),
+              ProcessInfo.processInfo.processName.hasPrefix(Self.linkName) else {
+            print("✖ refusing to run outside the isolated scratch home / private preference domain")
             throw ExitCode(1)
+        }
+        if let step = ProcessInfo.processInfo.environment[Self.assistantChangesStepKey].flatMap({ Int($0) }) {
+            if wanted == [Self.assistantChangesGroup] { return try await Self.assistantChangesStep(step) }
+            if wanted == [Self.assistantInterruptedGroup] { return try await Self.assistantInterruptedStep(step) }
         }
         let log = TransportLog()
         log.stopAfter = stopAfter
         // (Stage S10) No blob request of this process leaves loopback.
         BlobHTTP.networkGuard = true
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
-        for name in wanted.filter({ Self.hostGroups.contains($0) || $0 == "off" }) {
+        for name in wanted.filter({ Self.hostGroups.contains($0) || [Self.ownRunnerSavesGroup, Self.ownRunnerLinksGroup, "off"].contains($0) }) {
             print("— \(name)")
             switch name {
             case "host-exchange": await Self.hostExchange(log, group)
@@ -200,8 +415,33 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-blobs": await Self.hostBlobs(log, group)
             case "host-delivery": await Self.hostDelivery(log, group)
             case "host-push": await Self.hostPush(log, group)
+            case "host-push-route": await Self.hostPushRoute(log, group)
             case "host-relays": await Self.hostRelays(log, group)
             case "host-presence": await Self.hostPresence(log, group)
+            case "host-membership": await Self.hostMembership(log, group)
+            case "host-grants": await Self.hostGrants(log, group)
+            case "host-computer-reset": await Self.hostComputerReset(log, group)
+            case "phone-access-moments": await Self.phoneAccessMoments(log, group)
+            case "host-own-runner":
+                Self.hostOwnRunner(log)
+                Self.hostListWatch(log)
+                await Self.hostOwnPrograms(log, group)
+            case Self.ownRunnerSavesGroup: await Self.ownRunnerSaves(log, group)
+            case Self.ownRunnerLinksGroup: await Self.ownRunnerLinks(log, group)
+            case "host-enrollment": await Self.hostEnrollment(log, group, failures: false)
+            case "host-enrollment-failures": await Self.hostEnrollment(log, group, failures: true)
+            case "host-operation-ledger": await Self.hostOperationLedger(log, group)
+            case "host-operation-activation": await Self.hostOperationActivation(log)
+            case "host-operations": await Self.hostOperations(log, group)
+            case "host-delegated-access": await Self.hostDelegatedAccess(log, group)
+            case "host-inquiry": await Self.hostInquiry(log, group)
+            case "host-discovery": await Self.hostDiscovery(log, group)
+            case "manager-enrollment": await Self.managerEnrollment(log, group)
+            case "host-picker-owner": await Self.hostPickerOwner(log, group)
+            case "host-picker-writer": await Self.hostPickerWriter(log, group)
+            case "host-picker-admission": await Self.hostPickerAdmission(log, group)
+            case "host-picker-dispatch": await Self.hostPickerDispatch(log, group)
+            case Self.assistantChangesGroup: await Self.phoneAssistantChanges(log, group)
             case "menu-phone": await Self.menuPhone(log)
             case "off": await Self.switchOff(log, group)
             default: break
@@ -244,8 +484,33 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     /// with `=0` (off: unset means the setting, ON by default, since the
     /// phone-menu plan), nil with it unset.
     static func reexecIsolated(only: [String], stopAfter: String?, phone: Bool?) throws {
+        if only.contains(assistantChangesGroup) {
+            let others = only.filter { $0 != assistantChangesGroup }
+            if !others.isEmpty { try reexecIsolated(only: others, stopAfter: stopAfter, phone: phone) }
+            return try reexecAssistantChanges(stopAfter: stopAfter)
+        }
+        if only.contains("host-picker-dispatch"), only.count > 1 {
+            let others = only.filter { $0 != "host-picker-dispatch" }
+            if !others.isEmpty { try reexecIsolated(only: others, stopAfter: stopAfter, phone: phone) }
+            return try reexecIsolated(only: ["host-picker-dispatch"], stopAfter: stopAfter, phone: true)
+        }
+        if only.contains("host-discovery") {
+            let others = only.filter { $0 != "host-discovery" }
+            if !others.isEmpty { try reexecIsolated(only: others, stopAfter: stopAfter, phone: phone) }
+            return try reexecDiscovery(stopAfter: stopAfter)
+        }
+        if only.contains("manager-enrollment") {
+            let others = only.filter { $0 != "manager-enrollment" }
+            if !others.isEmpty { try reexecIsolated(only: others, stopAfter: stopAfter, phone: phone) }
+            return try reexecManagerEnrollment(stopAfter: stopAfter)
+        }
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
+        let root: URL
+        if needsPhysicalRoot(only) {
+            root = try SelftestOwnerImage.phoneRoot()
+        } else {
+            root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
+        }
         defer { try? fm.removeItem(at: root) }
         let domain = linkName + "-" + UUID().uuidString.prefix(8).lowercased()
         let ended = try runChild(only: only, stopAfter: stopAfter, phone: phone, root: root, domain: domain)
@@ -278,14 +543,24 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         if second.status != 0 || second.signalled { throw ExitCode(second.status == 0 ? 1 : second.status) }
     }
 
+    private static func needsPhysicalRoot(_ groups: [String]) -> Bool {
+        SelftestOwnerImage.required(phone: groups) || groups.contains {
+            ["host-picker-writer", "host-operation-ledger", "host-discovery", "manager-enrollment"].contains($0)
+        }
+    }
+
     /// One child in the scratch home `root` (made here if it is not
     /// there), under the process name `domain` (its preference domain).
     /// Says how the child ended; the caller removes the home and the
     /// domain.
-    static func runChild(only: [String], stopAfter: String?, phone: Bool?, root: URL, domain: String) throws -> (status: Int32, signalled: Bool) {
+    static func runChild(only: [String], stopAfter: String?, phone: Bool?, root: URL, domain: String,
+                         adding: [String: String] = [:]) throws -> (status: Int32, signalled: Bool) {
         let fm = FileManager.default
+        let needsCopy = SelftestOwnerImage.required(phone: only)
+        let physical = needsPhysicalRoot(only)
         for sub in ["home", "home/.config", "home/.local/share", "tmp"] {
-            try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
+            do { try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true) }
+            catch where physical { throw SelftestOwnerImage.failure("phone scratch layout") }
         }
         let home = root.appendingPathComponent("home").path
         var env = ProcessInfo.processInfo.environment
@@ -297,6 +572,27 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         env.removeValue(forKey: "BRIGLIA_TELEGRAM_API_BASE")
         env.removeValue(forKey: AssistantProfile.experimentalKey)
         env.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
+        if only == ["host-picker-dispatch"] {
+            env["BRIGLIA_RELEASE_TRUST_FILE"] = root.appendingPathComponent("picker-trust/release_trust.json").path
+            env.removeValue(forKey: AssistantProfile.environmentKey)
+        }
+        if only == [assistantChangesGroup] || only == [assistantInterruptedGroup] {
+            // Its changes make and remove whole assistants: their folders,
+            // preference domains and services stay inside this scratch root.
+            env["BRIGLIA_RELEASE_TRUST_FILE"] = root.appendingPathComponent("changes-trust/release_trust.json").path
+            env["BRIGLIA_TELEGRAM_API_BASE"] = "http://127.0.0.1:9/bot"
+            env[ReleaseSequence.testKey] = "1"
+            env[LandingZone.testRootKey] = root.appendingPathComponent("landing").path
+            env[Prefs.testSuitePrefixKey] = linkName + "-"
+            env.removeValue(forKey: AssistantProfile.environmentKey)
+            env.removeValue(forKey: assistantChangesStepKey)
+        }
+        if only == ["host-discovery"] {
+            env["BRIGLIA_RELEASE_TRUST_FILE"] = root.appendingPathComponent("discovery-trust/release_trust.json").path
+        }
+        if only == ["manager-enrollment"] {
+            env["BRIGLIA_RELEASE_TRUST_FILE"] = root.appendingPathComponent("enrollment-trust/release_trust.json").path
+        }
         if only.contains("manager-settings") || only.isEmpty {
             env["BRIGLIA_RELEASE_TRUST_FILE"] = root.appendingPathComponent("sg-trust/release_trust.json").path
         }
@@ -306,19 +602,26 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         case false?: env[PhoneExperiment.key] = "0"
         case nil: env.removeValue(forKey: PhoneExperiment.key)
         }
+        env.merge(adding) { $1 }
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         // The preference domain is the process name: one per run, so that
         // runs at the same time (the load and stress runs) do not read each
         // other's saved latest channel.
         let linked = root.appendingPathComponent(domain)
-        if !fm.fileExists(atPath: linked.path), link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        if needsCopy {
+            try SelftestOwnerImage.copy(source, to: linked, environment: &env)
+        } else if !fm.fileExists(atPath: linked.path), link(source.path, linked.path) != 0 {
+            do { try fm.copyItem(at: source, to: linked) }
+            catch where physical { throw SelftestOwnerImage.failure("phone staging") }
+        }
         SelftestBundle.linkBeside(linked, source: source)
         let process = Process()
         process.executableURL = linked
         process.arguments = ["__phone-channel-selftest", "--child", "--only", only.joined(separator: ",")]
             + (stopAfter.map { ["--stop-after", $0] } ?? [])
         process.environment = env
-        try process.run()
+        do { try process.run() }
+        catch where physical { throw SelftestOwnerImage.failure("phone launch") }
         process.waitUntilExit()
         return (process.terminationStatus, process.terminationReason == .uncaughtSignal)
     }

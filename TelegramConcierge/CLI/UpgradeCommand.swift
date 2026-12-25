@@ -39,15 +39,14 @@ struct Upgrade: AsyncParsableCommand {
         }
         try IdentityMigration.gateMutatingEntry()
         let lock: ProfileFileLock
-        switch UpgradeCoordinator.acquire() {
-        case .success(let held): lock = held
-        case .failure(let why): print("✖ \(why)"); throw ExitCode(1)
-        }
-        defer { lock.release() }
         do {
-            guard try UpgradeCoordinator.ordinaryAdmission(now: Int(Date().timeIntervalSince1970)) else {
-                throw UpgradeRefusal.stale
-            }
+            guard let held = try AssistantChanges.wait(seconds: 2, {
+                try UpgradeCoordinator.ordinaryStart(now: Int(Date().timeIntervalSince1970))
+            }) else { throw UpgradeRefusal.stale }
+            lock = held
+        } catch let why as UpgradeJournal.Failure {
+            print("✖ \(why)")
+            throw ExitCode(1)
         } catch UpgradeRefusal.stale {
             print("An update is already running. Check /upgrade status.")
             throw ExitCode(1)
@@ -58,6 +57,7 @@ struct Upgrade: AsyncParsableCommand {
             print("Update request refused (request_unreadable).")
             throw ExitCode(1)
         }
+        defer { lock.release() }
         if CoordinationMode.active {
             try await runCoordinated(holding: lock)
             return

@@ -85,10 +85,30 @@ struct SIWCSignIn {
         try? SIWCHost.release(hostPaths, attemptId: attempt.id)
     }
 
-    /// The authorize URL (§1, §3.2 step 3). `localHint` = the link is opened
-    /// locally by Briglia itself: only then may `id_token_hint` be added.
-    /// Telegram links never carry any hint (§3.4).
-    static func authorizeURL(_ attempt: SIWCAttempt, idTokenHint: String? = nil) -> String {
+    /// Only for the immediate local browser opener. Recheck after the
+    /// pending write. Use the bound current credential, never a staged or
+    /// checkpoint token. Expiration doesn't affect this display hint.
+    func localAuthorizeURL(_ attempt: SIWCAttempt, registration: SIWCRegistration) -> String? {
+        guard SIWCDevIssuer.state() == .unset, registration.issuer == SIWCEndpoint.productionIssuer,
+              registration.clientId == attempt.expectedClientId, registration.hostFingerprint == attempt.hostFingerprint,
+              attempt.storeDirectory == store.directory, (try? SIWCSurface.checkedScope(store)) != nil,
+              let file = try? store.readTokens(), store.pendingIsCurrent(file, attempt.pending),
+              (file.pendingLoginBy ?? AssistantProfile.defaultName) == AssistantProfile.selectedName,
+              let regs = try? store.readRegistrations(), SIWCSurface.reusableRegistration(regs, tokens: file) == registration,
+              let record = file.record(registration.clientId),
+              SIWCStore.bindingProblem(record, registration: registration, key: try? store.integrityKey(create: false)) == nil
+        else { return nil }
+        if let tokens = record.tokens, tokens.issuer == nil, record.identity != nil, let id = tokens.idToken {
+            return Self.authorizeURL(attempt, idTokenHint: id)
+        }
+        // Only a signed-out record may fall back to the saved email.
+        guard record.tokens == nil, record.identity == nil, record.staged == nil, record.pendingRotation == nil,
+              let email = SIWCSurface.displayEmail(registration) else { return nil }
+        return Self.authorizeURL(attempt, loginHint: email)
+    }
+
+    static func authorizeURL(_ attempt: SIWCAttempt, idTokenHint: String? = nil, loginHint: String? = nil) -> String {
+        let endpoint = SIWCEndpoint.authorizeURL
         var items: [(String, String)] = [
             ("response_type", "code"),
             ("client_id", attempt.expectedClientId ?? SIWCEndpoint.dynamicClient),
@@ -102,9 +122,12 @@ struct SIWCSignIn {
             ("ext_agent_host_id", attempt.hostId),
         ]
         if attempt.newRegistration { items.append(("agent_name_hint", SIWCEndpoint.agentNameHint)) }
-        else if let idTokenHint, !idTokenHint.isEmpty { items.append(("id_token_hint", idTokenHint)) }
+        else if SIWCDevIssuer.state() == .unset, endpoint == SIWCEndpoint.productionIssuer + "/api/accounts/authorize" {
+            if let idTokenHint, !idTokenHint.isEmpty { items.append(("id_token_hint", idTokenHint)) }
+            else if let loginHint, !loginHint.isEmpty { items.append(("login_hint", loginHint)) }
+        }
         if let prompt = attempt.prompt { items.append(("prompt", prompt)) }
-        return SIWCEndpoint.authorizeURL + "?" + SIWCAuthClient.formEncode(items)
+        return endpoint + "?" + SIWCAuthClient.formEncode(items)
     }
 
     // MARK: Token responses

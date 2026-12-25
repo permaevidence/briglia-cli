@@ -219,7 +219,7 @@ struct UpgradeIntentStore {
         }
     }
 
-    func withFiles<T>(create: Bool = false, wiping: Bool = false, _ body: (Files) throws -> T) throws -> T {
+    private func upgradeDirectory(create: Bool) throws -> HostDir {
         let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw UpgradeRefusal.unreadable }
         let base = HostDir(descriptor: fd) {
@@ -227,7 +227,41 @@ struct UpgradeIntentStore {
             return fstat(fd, &held) == 0 && lstat(root.path, &named) == 0
                 && HostDir.FileIdentity(held) == HostDir.FileIdentity(named)
         }
-        let directory = try child(base, "upgrade", create: create)
+        return try child(base, "upgrade", create: create)
+    }
+
+    // Keep the shared descriptor private for the entire inspection. Only
+    // withFiles hands out Files, even for callbacks that write elsewhere.
+    struct SnapshotReader {
+        private let files: Files
+
+        init(_ store: UpgradeIntentStore) throws {
+            let directory = try store.upgradeDirectory(create: false)
+            switch directory.lockOutcome("intents.lock", waitSeconds: 0, create: false,
+                                         shared: true, verifyContention: true) {
+            case .acquired(let lock):
+                let intents = try store.child(directory, "intents", create: false)
+                files = Files(directory: directory, intents: intents, lock: lock)
+            case .busy: throw UpgradeRefusal.busy
+            case .failed: throw UpgradeRefusal.unreadable
+            }
+        }
+
+        func snapshot(now: Int) throws -> Snapshot {
+            try files.verify()
+            let view = try files.snapshot(now: now, prune: false)
+            // Recheck the epoch and wipe fence after walking the records.
+            guard try files.read(PendingUpgradeWipe.self, "pending-wipe") == nil,
+                  let epoch = try files.read(UpgradeGeneration.self, "generation"),
+                  epoch.generation == view.epoch.generation, epoch.seed == view.epoch.seed,
+                  epoch.expiredThrough == view.epoch.expiredThrough else { throw UpgradeRefusal.unreadable }
+            try files.verify()
+            return view
+        }
+    }
+
+    func withFiles<T>(create: Bool = false, wiping: Bool = false, _ body: (Files) throws -> T) throws -> T {
+        let directory = try upgradeDirectory(create: create)
         let lock: ProfileFileLock
         switch directory.lockOutcome("intents.lock", waitSeconds: 0, create: create) {
         case .acquired(let held): lock = held
@@ -288,8 +322,11 @@ struct UpgradeIntentStore {
         if lstat(root.appendingPathComponent("upgrade").path, &info) != 0 {
             return errno == ENOENT ? .absent : .notKnown
         }
-        do { return .value(try withFiles { try $0.snapshot(now: now, prune: false) }) }
+        let reader: SnapshotReader
+        do { reader = try SnapshotReader(self) }
         catch UpgradeRefusal.busy { return .busy }
+        catch { return .notKnown }
+        do { return .value(try reader.snapshot(now: now)) }
         catch { return .notKnown }
     }
 

@@ -515,7 +515,9 @@ enum HostContractRound6 {
         unlink(lockURL.path)
 
         // A supervisor that runs: the second one is refused at once with the
-        // same words as ever (as in the released version, no wait).
+        // same words as ever (as in the released version, no wait). Both are
+        // in this process, which the look at other processes leaves out.
+        settings.otherWindow = { _ in true }
         let running = Supervisor(settings: settings)
         withExtendedLifetime(running) {
             let first = running.acquire()

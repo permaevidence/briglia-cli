@@ -99,8 +99,10 @@ struct EmailCalendarSelftest: AsyncParsableCommand {
         check("syntax map: legacy unversioned → colon", AgentMailService.cliSyntax(forInstalledVersion: "legacy") == .v0Colon)
         check("syntax map: 0.7.14 → colon", AgentMailService.cliSyntax(forInstalledVersion: "0.7.14") == .v0Colon)
         check("syntax map: 1.3.0 → nested", AgentMailService.cliSyntax(forInstalledVersion: "1.3.0") == .v1Nested)
+        check("syntax map: 1.10.3 → nested", AgentMailService.cliSyntax(forInstalledVersion: "1.10.3") == .v1Nested)
         check("syntax map: 2.0.0 → nested", AgentMailService.cliSyntax(forInstalledVersion: "2.0.0") == .v1Nested)
         check("version parse: versioned name", AgentMailService.cliVersion(fromTargetBasename: "agentmail-bin-1.3.0-0123456789ab") == "1.3.0")
+        check("version parse: 1.10.3 versioned name", AgentMailService.cliVersion(fromTargetBasename: "agentmail-bin-1.10.3-0123456789ab") == "1.10.3")
         check("version parse: legacy name", AgentMailService.cliVersion(fromTargetBasename: "agentmail-bin") == "legacy")
         check("version parse: foreign name → nil", AgentMailService.cliVersion(fromTargetBasename: "agentmail") == nil)
         AgentMailService.cliSyntaxOverrideForTesting = .v1Nested

@@ -1166,7 +1166,9 @@ extension ConversationManager {
     /// until the wipe/import ends, and a startup that begins meanwhile
     /// holds its crash recovery until then (S3-R11-1).
     func multiAssistantBusyRefusal(outcome: (en: String, it: String) = (" Nothing was deleted.", " Non è stato cancellato nulla.")) async -> String? {
-        guard Self.multiAssistantGateApplies else { return nil }
+        // With one assistant only the creation of the second one can be in the
+        // way: it copies settings from the memory being replaced.
+        guard Self.multiAssistantGateApplies else { return assistantCreationRefusal(outcome: outcome) }
         let ownPoll = Self.commandCapture == nil ? min(1, browserSettingsPollIngress) : 0
         // Commands (S3-R13-1): new ones are refused at the dispatcher while
         // the gate is up; one admitted before it may still be suspended and
@@ -1223,18 +1225,23 @@ extension ConversationManager {
         if archiveRecoveryTask != nil || !maintenanceActivities.isEmpty {
             return Self.busyMessage("memory maintenance", outcome: outcome)
         }
-        // Stage 4 (§28.4): an assistant being created for a /newassistant bot
-        // (it never starts while the gate is up).
-        if managedBotCreationTask != nil || managedBotCreationOwed {
-            return Self.busyMessage("a new assistant being created", outcome: outcome)
-        }
         if pendingManagedRotation || managedRotationInProgress {
             return Self.busyMessage("a bot token change", outcome: outcome)
+        }
+        if let why = assistantCreationRefusal(outcome: outcome) { return why }
+        return await Self.multiAssistantBackgroundWorkRefusal(outcome: outcome)
+    }
+
+    /// Stage 4 (§28.4): an assistant being created for a /newassistant bot
+    /// (it never starts while the gate is up) or changed from the menu.
+    private func assistantCreationRefusal(outcome: (en: String, it: String)) -> String? {
+        if managedBotCreationTask != nil || managedBotCreationOwed {
+            return Self.busyMessage("a new assistant being created", outcome: outcome)
         }
         if assistantsMenuOperations > 0 {
             return Self.busyMessage("an assistant being changed from the menu", outcome: outcome)
         }
-        return await Self.multiAssistantBackgroundWorkRefusal(outcome: outcome)
+        return nil
     }
 
     func quiesceBackgroundWorkForMindRestore(timeoutSeconds: Double = 10) async -> String? {
@@ -1603,14 +1610,8 @@ extension ConversationManager {
         await openRouterService.configure(apiKey: key)
         await archiveService.configure(apiKey: key)
         await toolExecutor.install(webConfig: webConfig)
-        if let imageKey = KeychainHelper.load(key: KeychainHelper.openAIImageApiKeyKey), !imageKey.isEmpty {
-            await OpenAIImageService.shared.configure(apiKey: imageKey,
-                model: KeychainHelper.load(key: KeychainHelper.openAIImageModelKey),
-                preciseModel: KeychainHelper.load(key: KeychainHelper.openAIImagePreciseModelKey),
-                quality: KeychainHelper.load(key: KeychainHelper.openAIImageQualityKey),
-                outputFormat: KeychainHelper.load(key: KeychainHelper.openAIImageOutputFormatKey),
-                moderation: KeychainHelper.load(key: KeychainHelper.openAIImageModerationKey))
-        }
+        await GeminiImageService.shared.configure(settings: webSnapshot)
+        await OpenAIImageService.shared.configure(settings: webSnapshot)
         NotificationCenter.default.post(name: .adaLLMProviderDidChange, object: nil,
             userInfo: ["provider": LLMProvider.fromStoredValue(KeychainHelper.load(key: KeychainHelper.llmProviderKey)).rawValue])
         await applyEmailSettingsChange()
@@ -1677,6 +1678,9 @@ extension ConversationManager {
     }
 
     func beginMindRestore() -> Bool {
+        // A first add is already using the default's state before there
+        // is a registry to turn on the multi-assistant busy check.
+        guard !enrollmentPending else { return false }
         // (Phone polish §1.3: never while `enterFullMode` runs.)
         guard !admissionPaused, !isRestoringMind, runMode != .starting,
               !isTurnActive, roomInFlight == nil,
@@ -1696,6 +1700,7 @@ extension ConversationManager {
         // Intake restarts for other Briglia processes too (S3-R14-1).
         memoryReplacementLock?.release()
         memoryReplacementLock = nil
+        DirectoryIdentity.refresh()
         resumeUpgradeIntent()
         // Intake restarts (owner decision 2026-10-29): archive recovery that a
         // startup's configure() deferred under the gate runs now, against the

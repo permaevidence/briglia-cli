@@ -533,6 +533,37 @@ extension ConversationManager {
         return first + second.filter { seen.insert($0.id).inserted }
     }
 
+    // MARK: The list of phones can't be read
+
+    /// The first assistant's list of phones is the one of the whole computer,
+    /// so the first assistant tells for all of them.
+    func phoneListProblem() -> PhoneListNotice.Problem? {
+        guard AssistantProfile.isDefault else { return nil }
+        switch phoneReach {
+        case .none: return nil
+        case .notKnown: return .all
+        case .paired:
+            guard let doc = try? AssistantRegistry.read(.live),
+                  doc.records.contains(where: { $0.name != AssistantProfile.defaultName && $0.state == "active" }),
+                  (try? PhoneMainMembership.live.current()) == nil else { return nil }
+            return .others
+        }
+    }
+
+    func tellIfPhoneListUnreadable() async {
+        guard !admissionPaused, !isRestoringMind, phoneListNotice.looks(Date()) else { return }
+        await notePhoneList(phoneListProblem(), now: Date())
+    }
+
+    func notePhoneList(_ problem: PhoneListNotice.Problem?, now: Date) async {
+        guard let told = phoneListNotice.due(problem, now: now) else { return }
+        let text = told.text(MenuEnvironment.defaultLanguage())
+        // The app is not a channel that works while no phone can be answered.
+        let working = [ambientAddress, telegramAddress].compactMap { $0 }
+            .first { channels[$0.kind] != nil && (told == .others || $0.kind != .phone) }
+        if let working { try? await sendText(text, to: working) } else { stopNoticeEvents.send(text) }
+    }
+
     // MARK: /status and doctor
 
     /// The line of `/status` (plan §12): one line when at least one phone
@@ -755,5 +786,51 @@ enum PhoneDoctor {
                   let size = attributes[.size] as? NSNumber else { return nil }
             return (name, size.intValue)
         }
+    }
+}
+
+/// The user is told once that the list of phones can't be read, and only if
+/// it stays so: a save in progress or one failed look is not told.
+struct PhoneListNotice {
+    enum Problem: Equatable {
+        /// No phone gets an answer from any assistant.
+        case all
+        /// Only the other assistants don't answer.
+        case others
+
+        func text(_ language: String) -> String {
+            if language == "it" {
+                return (self == .all
+                    ? "📱 Briglia non riesce a leggere l’elenco dei tuoi telefoni, quindi per ora non risponde nell’app Briglia."
+                    : "📱 Gli altri assistenti non riescono a leggere l’elenco dei tuoi telefoni, quindi per ora non rispondono nell’app Briglia.")
+                    + " La memoria degli assistenti è al sicuro. Prima riavvia Briglia (/restart su Telegram). Se non basta, apri `briglia menu` sul computer, vai su App per il telefono, scegli Azzera il collegamento e abbina di nuovo i telefoni."
+            }
+            return (self == .all
+                ? "📱 Briglia can’t read the list of your phones, so it doesn’t answer in the Briglia app for now."
+                : "📱 Your other assistants can’t read the list of your phones, so they don’t answer in the Briglia app for now.")
+                + " Your assistants’ memory is safe. First restart Briglia (/restart on Telegram). If that doesn’t help, open `briglia menu` on the computer, go to Phone app, choose Reset phone link and pair your phones again."
+        }
+    }
+
+    static let wait: TimeInterval = 300
+    static let pause: TimeInterval = 20
+    private var looked: Date?
+    private var since: Date?
+    private var told = false
+
+    mutating func looks(_ now: Date) -> Bool {
+        if let looked, looked <= now, now.timeIntervalSince(looked) < Self.pause { return false }
+        looked = now
+        return true
+    }
+
+    /// The problem to tell now, or nil. Readable again: a later episode is
+    /// told again.
+    mutating func due(_ problem: Problem?, now: Date) -> Problem? {
+        guard let problem else { since = nil; told = false; return nil }
+        guard let start = since, start <= now else { since = now; return nil }
+        guard !told, now.timeIntervalSince(start) >= Self.wait else { return nil }
+        told = true
+        return problem
     }
 }

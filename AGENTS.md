@@ -3,7 +3,10 @@
 ## Build and verification
 
 - Build implementation changes with `swift build`.
-- Run `.build/debug/briglia __midturn-selftest` for changes touching provider-visible text, prompt assembly, tool-result serialization, mid-turn delivery, OCR/derived text, or the annotation model.
+- **Never start `.build/debug/briglia` by hand, not even a `__…-selftest`, on a computer where Briglia is installed.** Without folders of its own a development build uses the installed Briglia's settings and data, and on macOS a program named `briglia` also uses its preferences, whatever the folders. A test started that way signed a running assistant out of ChatGPT. The two scripts below give the program another name, and folders of its own where it would otherwise use the installed ones. For anything else, copy the program under another name and set `XDG_CONFIG_HOME` and `XDG_DATA_HOME` to new, empty, short temporary folders.
+- Run `python3 scripts/smoke_section.py .build/debug/briglia midturn` for changes touching provider-visible text, prompt assembly, tool-result serialization, mid-turn delivery, OCR/derived text, or the annotation model.
+- `python3 scripts/smoke_section.py .build/debug/briglia <section>` runs any one section of the smoke suite the same way.
+- A selftest that uses the default stores calls `SelftestFolders.use` before anything reads a setting: `StoragePaths` keeps the folders of its first read for the whole process.
 - Run `python3 scripts/smoke_test.py .build/debug/briglia` before declaring a release-affecting implementation complete. CI runs the same build and smoke suite on macOS and Linux.
 
 ## Mid-turn user-authority boundary

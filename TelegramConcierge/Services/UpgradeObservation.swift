@@ -175,9 +175,10 @@ extension ConversationManager {
         return result.message
     }
 
-    func activateUpgradeWorker(_ lease: InstanceLease) {
+    func activateUpgradeWorker(_ lease: InstanceLease, kind: String? = nil) {
         guard !upgradeWorkerClosing, AssistantProfile.isDefault, lease.held else { return }
         upgradeOwner = lease
+        LiveEnrollment.register(self, kind: kind ?? lease.label)
         resumeUpgradeIntent()
     }
 

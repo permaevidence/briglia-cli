@@ -1,4 +1,5 @@
 import ArgumentParser
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -38,19 +39,110 @@ struct Stage4Selftest: AsyncParsableCommand {
     @MainActor func run() async throws {
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
         setvbuf(stdout, nil, _IOLBF, 0)
+        // Enrollment needs its own never-multi installation even in a full run.
+        if !child && only == nil {
+            for group in ["enrollment"] + Stage4Harness.firstExtraRoutes { try Self.reexecIsolated(only: group) }
+        }
         guard child else { try Self.reexecIsolated(only: only); return }
+        if Self.needsOwnerImage(only) {
+            try SelftestOwnerImage.verify()
+            try Self.verifyOwnerLayout(only: only)
+        }
         let h = Stage4Harness(only: only)
         await h.runAll()
         print("\n\(h.total - h.failures)/\(h.total) stage-4 checks passed")
         if h.failures > 0 { throw ExitCode(1) }
     }
 
+    // Darwin may shorten a temporary-directory alias when resolving the
+    // installed image. Require the same physical spelling as the phone fixtures.
+    private static func ownerRoot() throws -> URL {
+        guard !SelftestOwnerImage.required(stage4: nil), !SelftestOwnerImage.required(stage4: "enrollment")
+        else { throw SelftestOwnerImage.failure("stage-4 group selection regression") }
+        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+        let candidate = try SelftestOwnerImage.phoneParent()
+            .appendingPathComponent(rootPrefix + suffix, isDirectory: true)
+        let root = try SelftestOwnerImage.makeRoot(candidate)
+        guard root.path.utf8.elementsEqual(candidate.path.utf8),
+              root.resolvingSymlinksInPath().path.utf8.elementsEqual(root.path.utf8) else {
+            rmdir(candidate.path)
+            throw SelftestOwnerImage.failure("stage-4 root spelling")
+        }
+        return root
+    }
+
+    private static func verifyOwnerLayout(only: String?) throws {
+        let root = UpgradeService.installDir
+        let parent = try SelftestOwnerImage.phoneParent()
+        var info = stat()
+        guard ProcessInfo.processInfo.processName == linkName, root.lastPathComponent.hasPrefix(rootPrefix),
+              root.deletingLastPathComponent().path.utf8.elementsEqual(parent.path.utf8),
+              lstat(root.path, &info) == 0, info.st_uid == geteuid(),
+              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o7777 == 0o700
+        else { throw SelftestOwnerImage.failure("stage-4 private root") }
+        let env = ProcessInfo.processInfo.environment
+        let home = root.appendingPathComponent("home").path
+        guard env["HOME"] == home, env["CFFIXED_USER_HOME"] == home,
+              env["XDG_CONFIG_HOME"] == home + "/.config", env["XDG_DATA_HOME"] == home + "/.local/share",
+              env["TMPDIR"] == root.appendingPathComponent("tmp").path + "/",
+              env[LandingZone.testRootKey] == root.appendingPathComponent("landing").path,
+              StoragePaths.configRoot.path.hasPrefix(home + "/"), StoragePaths.dataRoot.path.hasPrefix(home + "/")
+        else { throw SelftestOwnerImage.failure("stage-4 child layout") }
+
+        // The directory fixture uses pipes. Live rename binds a second
+        // socket under the work profile.
+        guard only == "live-rename" else { return }
+        let sample = "00000000-0000-4000-8000-000000000000"
+        guard let owners = try? PhoneEnrollmentOwners.live(profile: "work", generation: sample,
+                                                          main: AssistantProfile.isDefault)
+        else { throw SelftestOwnerImage.failure("stage-4 socket layout") }
+        let capacity = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+        func fits(_ path: String) -> Bool { path.utf8CString.count <= capacity }
+        let limit = String(repeating: "x", count: capacity - 1)
+        guard fits(limit), !fits(limit + "x"), !fits(String(limit.dropLast()) + "é")
+        else { throw SelftestOwnerImage.failure("stage-4 socket boundary regression") }
+        guard fits(owners.main.socket.path), fits(owners.extra.socket.path),
+              fits(LiveRename.endpoint(owners).path)
+        else { throw SelftestOwnerImage.failure("stage-4 profile socket length") }
+    }
+
+    private static func needsOwnerImage(_ only: String?) -> Bool {
+        if only == "peer-migration" { return true }
+        #if os(macOS)
+        if only == "local-creation" { return true }
+        if only == "local-creation-hosts" { return true }
+        if only == "local-identity" || only == "local-solo-edit" { return true }
+        if only == "local-deletion" { return true }
+        if only == "local-picker" { return true }
+        #if SWIFT_PACKAGE
+        if only == "worker-public" { return true }
+        #endif
+        #endif
+        return SelftestOwnerImage.required(stage4: only)
+    }
+
     static func reexecIsolated(only: String?) throws {
         let fm = FileManager.default
-        let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
-            .appendingPathComponent(rootPrefix + UUID().uuidString.prefix(8))
+        let needsCopy = needsOwnerImage(only)
+        let root: URL
+        if needsCopy {
+            root = try ownerRoot()
+        } else if only == "live-rename" {
+            // A private short root keeps the real profile socket inside
+            // sockaddr_un even when the platform temp path is very long.
+            root = URL(fileURLWithPath: "/tmp").resolvingSymlinksInPath()
+                .appendingPathComponent(rootPrefix + UUID().uuidString.prefix(16))
+            if mkdir(root.path, 0o700) != 0 { throw ExitCode(1) }
+        } else {
+            root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+                .appendingPathComponent(rootPrefix + UUID().uuidString.prefix(8))
+        }
         for sub in ["home", "home/.config", "home/.local/share", "tmp", "landing"] {
-            try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
+            do { try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true) }
+            catch where needsCopy {
+                try? fm.removeItem(at: root)
+                throw SelftestOwnerImage.failure("stage-4 scratch layout")
+            }
         }
         defer { try? fm.removeItem(at: root) }
         let home = root.appendingPathComponent("home").path
@@ -68,13 +160,16 @@ struct Stage4Selftest: AsyncParsableCommand {
         env["BRIGLIA_TELEGRAM_API_BASE"] = "http://127.0.0.1:9/bot"
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
-        if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        if needsCopy {
+            try SelftestOwnerImage.copy(source, to: linked, environment: &env)
+        } else if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
         SelftestBundle.linkBeside(linked, source: source)
         let p = Process()
         p.executableURL = linked
         p.arguments = ["__stage4-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])
         p.environment = env
-        try p.run()
+        do { try p.run() }
+        catch where needsCopy { throw SelftestOwnerImage.failure("stage-4 launch") }
         p.waitUntilExit()
         TestPrefsDomains.purge(linkName)
         for name in Stage4Harness.extraNames {
@@ -190,6 +285,7 @@ final class Stage4Harness {
     }
 
     func runAll() async {
+        if only == "worker-picker" { await workerPickerSection(); return }
         let data = StoragePaths.dataRoot.path
         guard data.contains(Stage4Selftest.rootPrefix), ProcessInfo.processInfo.processName == Stage4Selftest.linkName else {
             print("✖ refusing to run outside the isolated scratch home (data root \(data))")
@@ -201,6 +297,63 @@ final class Stage4Harness {
         AssistantControl.stopOverride = { _ in "stopped" }
         ConversationManager.managedBotTokenRetryDelays = [0, 0, 0]
         ConversationManager.managedRotationLookupPause = 0
+        if only == "worker-public" {
+            #if os(macOS) && SWIFT_PACKAGE
+            await workerPublicSection()
+            #else
+            print("Worker public identity requires the Mac CLI")
+            failures += 1
+            #endif
+            return
+        }
+        if only == "enrollment" { await enrollmentSection() }
+        if only == Self.firstExtraRoutes[0] { await firstExtraMenuSection() }
+        if only == Self.firstExtraRoutes[1] { await firstExtraTelegramSection() }
+        if section("main-identity") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "main-identity") }
+                else { try await mainIdentitySection() }
+            } catch { check("main identity completed", false, String(describing: type(of: error))) }
+        }
+        if section("directory-observations") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "directory-observations") }
+                else { try await directoryObservationsSection() }
+            } catch { check("directory observations completed", false, String(describing: type(of: error))) }
+        }
+        if section("assistant-lifecycle") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "assistant-lifecycle") }
+                else { try await lifecycleSection() }
+            } catch { check("assistant lifecycle completed", false, "\(error)") }
+        }
+        if section("live-rename") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "live-rename") }
+                else { try await liveRenameSection() }
+            } catch { check("live rename completed", false, String(describing: type(of: error))) }
+        }
+        if section("assistant-choice") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "assistant-choice") }
+                else { try await assistantChoiceSection() }
+            } catch { check("assistant choice completed", false, String(describing: type(of: error))) }
+        }
+        if section("host-creation") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "host-creation") }
+                else { try await hostCreationSection() }
+            } catch { check("host creation completed", false) }
+        }
+        if only == "host-creation-basis" { await hostCreationBasisSection() }
+        if only == "peer-migration" { await peerMigrationSection() }
+        #if os(macOS)
+        if only == "local-creation" { await localCreationSection() }
+        if only == "local-creation-hosts" { await localCreationHostsSection() }
+        if only == "local-identity" || only == "local-solo-edit" { await localIdentitySection() }
+        if only == "local-deletion" { await localDeletionSection() }
+        if only == "local-picker" { await localPickerSection() }
+        #endif
         if section("units") { unitsSection() }
         if section("name") { nameSection() }
         if section("supervisor") { supervisorSection() }
@@ -211,6 +364,22 @@ final class Stage4Harness {
         if section("rotation") { await rotationSection() }
         if section("menu") { await menuSection() }
         if section("invariance") { await invarianceSection() }
+        if section("directory") {
+            do {
+                // First activation needs a genuinely never-multi installation.
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "directory") }
+                else { try await directorySection() }
+            } catch { check("directory checks completed", false, "\(error)") }
+        }
+        if section("directory-creation") {
+            do {
+                if only == nil { try Stage4Selftest.reexecIsolated(only: "directory-creation") }
+                else { try await directoryCreationSection() }
+            } catch { check("directory creation checks completed", false, "\(error)") }
+        }
+        if section("menu-character") { await menuCharacterSection(); await menuPowerSection() }
+        if section("bot-character") { await botCharacterSection() }
+        if section("phone-list") { await phoneListSection() }
     }
 
     var startedProfiles: [String] = []
@@ -301,6 +470,19 @@ final class Stage4Harness {
         do { try AssistantName.set("Lavoro", mode: .offline, profile: "w1", paths: paths, ownLease: nil, save: saver("w1"), leaseDirectory: { _ in leaseDir }) }
         catch { offline = "\(error)" }
         check("N4 an offline rename is refused while that assistant runs", offline.contains("running"), offline)
+        // The settings path only prepares the name; the running assistant
+        // saves it. One of an older release would not.
+        func prepared() -> String {
+            SettingsCapture.$current.withValue(SettingsCaptureBox(base: [:])) {
+                do { return try AssistantName.set("Lavoro", mode: .offline, profile: "w1", paths: paths, ownLease: nil, save: { _ in }, leaseDirectory: { _ in leaseDir }) }
+                catch { return "\(error)" }
+            }
+        }
+        let handed = prepared()
+        try? lease?.update { $0.releaseSequence = ReleaseSequence.compiled - 1 }
+        let older = prepared()
+        check("N4a a prepared name is handed to the running assistant, unless it still runs an earlier version",
+              handed == "Lavoro" && older.contains("earlier version") && (try? AssistantRegistry.read(paths))??.record("w1")?.displayName == "Work", "\(handed) | \(older)")
         lease?.release()
         let ok = try? AssistantName.set("Lavoro", mode: .offline, profile: "w1", paths: paths, ownLease: nil, save: saver("w1"), leaseDirectory: { _ in leaseDir })
         check("N5 …and allowed once it stopped", ok == "Lavoro" && stored["w1"] == "Lavoro")
@@ -379,8 +561,67 @@ final class Stage4Harness {
             d.records[i].generation = UUID().uuidString.lowercased(); d.records[i].startRevision = nil
             doc = d
         }
+        if let w2 = (try? AssistantRegistry.read(paths))??.record("w2") {
+            chmod(paths.root.path, 0o700)
+            func failed(_ on: Bool) -> Bool {
+                var r = w2
+                r.autostart = on
+                return AssistantControl.didNotStart(r, registryPaths: paths)
+            }
+            let before = failed(true)
+            try? ExtrasRunner.NotStarted.write([w2.generation], paths)
+            check("S6a “didn't start” needs the runner's word for it and an assistant that is on",
+                  !before && failed(true) && !failed(false))
+        }
         sup.tick(); sup.tick()
         check("S7 a re-added assistant (new generation) gets a fresh child", sup.snapshot["w2"] == "running", "\(sup.snapshot)")
+        sup.stopAll()
+        supervisorAlone()
+    }
+
+    /// `daemon --all` before there is a list of assistants.
+    private func supervisorAlone() {
+        let root = scratch("sup-alone")
+        let paths = AssistantRegistry.Paths(root: root)
+        let script = root.appendingPathComponent("fake.sh")
+        try? "#!/bin/sh\nsleep 1\n".write(to: script, atomically: true, encoding: .utf8)
+        chmod(script.path, 0o755)
+        var lines: [String] = []
+        var settings = Supervisor.Settings()
+        settings.registryPaths = paths
+        settings.executable = script
+        settings.output = { lines.append($0) }
+        func count(_ text: String) -> Int { lines.filter { $0.contains(text) }.count }
+        func passes(_ supervisor: Supervisor) { for _ in 0..<3 { supervisor.tick(); Thread.sleep(forTimeInterval: 0.02) } }
+
+        try? PrivateStorage.ensureDirectory(StoragePaths.dataRoot, mode: 0o700)
+        if case .success(let chat) = InstanceLease.acquire(label: "chat") {
+            let second = Supervisor(settings: settings)
+            passes(second)
+            chat.release()
+            check("S8 --all leaves a lone first assistant alone that is open elsewhere, and says so",
+                  second.snapshot["default"] == "elsewhere" && count("running elsewhere") == 1 && count("started (pid") == 0, "\(lines)")
+        } else { check("S8 --all leaves a lone first assistant alone that is open elsewhere, and says so", false, "no lock") }
+
+        let sup = Supervisor(settings: settings)
+        passes(sup)
+        check("S9 --all starts a first assistant that is the only one", sup.snapshot["default"] == "running" && count("started (pid") == 1, "\(lines)")
+        _ = try? AssistantRegistry.withLock(paths) { doc in
+            var off = AssistantRegistry.newRecord(name: "w3", displayName: "W3")
+            off.autostart = false
+            doc = AssistantRegistry.Document(version: 1, records: [AssistantRegistry.newRecord(name: "default", displayName: "Bree"), off])
+        }
+        for _ in 0..<100 where sup.snapshot["default"] != "stopped" { Thread.sleep(forTimeInterval: 0.1); sup.tick() }
+        passes(sup)
+        check("S10 it stays the same one when the list appears: stopped on purpose, it is not started again",
+              sup.snapshot["default"] == "stopped" && count("started (pid") == 1, "\(lines)")
+        check("S11 an assistant that is off is not started, and that is said once", sup.snapshot["w3"] == nil && count("[W3] · is off") == 1, "\(lines)")
+        try? Data("{".utf8).write(to: paths.registry)
+        passes(sup)
+        let fresh = Supervisor(settings: settings)
+        passes(fresh)
+        check("S12 a list that can't be read is said once by each, is not \"no list\" and forgets nobody",
+              count("No new assistant can be started right now") == 2 && count("started (pid") == 1 && sup.snapshot["default"] == "stopped" && fresh.snapshot.isEmpty, "\(lines)")
         sup.stopAll()
     }
 
@@ -1088,12 +1329,12 @@ final class Stage4Harness {
         var validated: [String] = []
         var started: [String] = []
         var stopped: [String] = []
-        var renamedOther: [(String, String)] = []
+        var renamedOther: [(String, String, AssistantCharacter?)] = []
         var gateUp = false
         env.assistants.enabled = { true }
         env.assistants.cards = { details in
             [AssistantControl.Card(profile: "default", name: "Bree", state: "active", running: true, autostart: true, botUsername: details("default").botUsername, hasBot: true, model: details("default").model, isDefault: true),
-             AssistantControl.Card(profile: "work", name: "Work", state: "active", running: false, autostart: false, botUsername: details("work").botUsername, hasBot: true, model: details("work").model, isDefault: false)]
+             AssistantControl.Card(profile: "work", name: "Work", state: "active", running: false, autostart: false, botUsername: details("work").botUsername, hasBot: true, model: details("work").model, isDefault: false, character: "ginger", failed: true)]
         }
         env.assistants.readDetails = { _ in ("work_bot", "deepseek") }
         env.assistants.defaultBotUsername = { "bree_bot" }
@@ -1102,9 +1343,9 @@ final class Stage4Harness {
             created.append(r)
         }
         env.assistants.botInfo = { t in ManagedBotAPI.BotInfo(id: Int64(t.split(separator: ":")[0])!, username: "new_bot", firstName: "N", canManageBots: false) }
-        env.assistants.start = { p in started.append(p); return "starting" }
-        env.assistants.stop = { p in stopped.append(p); return "stopped" }
-        env.assistants.renameOther = { p, n in renamedOther.append((p, n)); return ["ok": true] }
+        env.assistants.start = { p, _ in started.append(p); return "starting" }
+        env.assistants.stop = { p, _ in stopped.append(p); return "stopped" }
+        env.assistants.renameOther = { p, n, c in renamedOther.append((p, n, c)); return ["ok": true] }
         env.assistants.ownerChatId = { "424242" }
         env.assistants.existingProfiles = { ["default", "work"] }
         env.assistants.restoreGateUp = { gateUp }
@@ -1118,6 +1359,8 @@ final class Stage4Harness {
         check("P1 the status carries one card per assistant with name, bot, model, running", cards.count == 2
               && cards[1]["name"] as? String == "Work" && cards[1]["bot"] as? String == "@work_bot" && cards[1]["model"] as? String == "deepseek"
               && cards[0]["running"] as? Bool == true, "\(cards)")
+        check("P1a a card says that its assistant didn't start, and which character it has",
+              cards.last?["failed"] as? Bool == true && cards.last?["character"] as? String == "ginger" && cards.first?["failed"] == nil)
         let add = await menu.handle(["action": "assistant_add", "name": "Health", "template": "health", "copy_keys": true, "token": "123456789:AAsyntheticTokenForTheMenuTestxxxxx"])
         check("P2 Add: name, derived id, template, keys, token validated inside create, paired with the owner",
               add?["ok"] as? Bool == true && created.last?.profile == "health" && created.last?.template == "health" && created.last?.copyKeys == true
@@ -1140,6 +1383,18 @@ final class Stage4Harness {
                 && (menu.status()["assistants"] as? [String: Any])?["gate"] as? Bool == true,
               "\(String(describing: gated?["ok"])) \(String(describing: gated?["message"])) started=\(started)")
         gateUp = false
+        env.assistants.stayingOn = { $0 ? [] : ["Work"] }
+        let last = MenuWorkflow(env: env, runner: SetupJobRunner(secrets: [:]))
+        await last.start()
+        let open = (last.status()["assistants"] as? [String: Any])?["stays_on"]
+        _ = await last.handle(["action": "finish", "what": "stop"])
+        check("P9 after Stop the page says which other assistants are still on",
+              open == nil && ["Work is still on. Turn it off in `briglia menu`.", "Work è ancora acceso. Spegnilo in `briglia menu`."]
+                .contains((last.status()["assistants"] as? [String: Any])?["stays_on"] as? String ?? "")
+                && AssistantControl.stayingOnNote([], "en") == nil
+                && AssistantControl.stayingOnNote(["A", "B", "C"], "en") == "A, B and C are still on. Turn them off in `briglia menu`."
+                && AssistantControl.stayingOnNote(["A", "B"], "it") == "A e B sono ancora accesi. Spegnili in `briglia menu`.")
+        await last.shutdown()
         env.assistants.enabled = { false }
         let hidden = MenuWorkflow(env: env, runner: SetupJobRunner(secrets: [:]))
         await hidden.start()
@@ -1191,6 +1446,26 @@ final class Stage4Harness {
         check("P12 the default assistant's own rename is refused while the switch to full mode runs (its name unchanged)",
               renamedDuringSwitch?["ok"] as? Bool == false && KeychainHelper.load(key: KeychainHelper.assistantNameKey) == nameBefore
                 && mgr.assistantsMenuOperations == 0 && mgr.switchSensitiveWork == 0, "\(String(describing: renamedDuringSwitch))")
+        // Delete: never the first one, never without a stop, and only while
+        // the assistant still has the name the user confirmed.
+        var deleted: [String] = []
+        var deleteEnv = env
+        deleteEnv.assistants.enabled = { true }
+        deleteEnv.assistants.delete = { profile, name in
+            guard name == "Work" else { throw AssistantControl.DeleteRefusal.changed }
+            deleted.append(profile)
+            return ["/tmp/work-files"]
+        }
+        let deleting = MenuWorkflow(env: deleteEnv, runner: SetupJobRunner(secrets: [:]))
+        await deleting.start()
+        let main = await deleting.handle(["action": "assistant_delete", "profile": "default", "name": "Bree"])
+        let renamed = await deleting.handle(["action": "assistant_delete", "profile": "work", "name": "Old name"])
+        check("P13 the first assistant, or one renamed meanwhile, is not deleted from a card",
+              main?["ok"] as? Bool == false && renamed?["ok"] as? Bool == false && deleted.isEmpty)
+        let gone = await deleting.handle(["action": "assistant_delete", "profile": "work", "name": "Work"])
+        check("P14 Delete acts on the extra and says where its files stay",
+              gone?["ok"] as? Bool == true && deleted == ["work"] && (gone?["message"] as? String ?? "").contains("/tmp/work-files"))
+        await deleting.shutdown()
         await live.shutdown()
         await menu.shutdown()
     }
@@ -1210,9 +1485,20 @@ final class Stage4Harness {
         let m = ConversationManager()
         let a = await m.handleControlCommandIfNeeded("/newassistant Health")
         let b = await m.handleControlCommandIfNeeded("/assistantname Nova")
-        check("I1 with one assistant and the switch off, /newassistant and /assistantname are not commands (today's path)", !a && !b)
-        check("I2 …and the /commands listing is unchanged", !ChatCommandRegistry.commandsListText().contains("newassistant"))
-        check("I3 …and a created-bot message is not intercepted", !m.managedBotsActiveHere)
+        check("I1 with one assistant and the switch off, /newassistant and /assistantname are commands", a && b)
+        let lines = ChatCommandRegistry.assistantsCommandLines(isDefault: true, several: CoordinationMode.multi)
+        check("I2 …both are listed, the board is not (nobody else to read about)",
+              lines.contains("/newassistant") && lines.contains("/assistantname") && !lines.contains("/board")
+              && !lines.contains("briglia menu"))
+        let several = ChatCommandRegistry.assistantsCommandLines(isDefault: true, several: true)
+        let withPhone = ChatCommandRegistry.assistantsCommandLines(isDefault: false, several: true, phone: true)
+        check("I2a …with several, /commands says in both languages where to turn one off or delete it, and names the iPhone app only if one is connected",
+              several.contains("on the computer") && several.contains("sul computer") && !several.contains("iPhone")
+              && withPhone.contains("iPhone app") && withPhone.contains("app per iPhone"))
+        check("I3 …a bot created for this one is used, and the menu page has its Assistants section",
+              m.managedBotsActiveHere && MenuAssistantsEnvironment().enabled())
+        check("I4 …and offering them switches nothing on: no registry, no coordination, no update monitor",
+              !CoordinationMode.active && !AssistantRegistry.exists() && m.upgradeMonitorTask == nil && !m.admissionPaused)
     }
 }
 
@@ -1233,6 +1519,14 @@ final class S4Counter: @unchecked Sendable {
     private var _value: Int?
     var value: Int? { lock.lock(); defer { lock.unlock() }; return _value }
     func set(_ v: Int) { lock.lock(); _value = max(_value ?? 0, v); lock.unlock() }
+}
+
+/// Names noted from any thread.
+final class S4Names: @unchecked Sendable {
+    private let lock = NSLock()
+    private var names: [String] = []
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return names }
+    func add(_ name: String) { lock.lock(); names.append(name); lock.unlock() }
 }
 
 /// A flag set from any thread.

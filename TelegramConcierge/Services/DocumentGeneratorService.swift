@@ -28,7 +28,7 @@ actor DocumentGeneratorService {
             }
             let data = try generateFullscreenImagePDF(imageFilenames: imageFilenames)
             let filename = "\(sanitizeFilename(args.title ?? "images")).pdf"
-            print("[DocumentGenerator] Generated fullscreen image PDF: \(filename) (\(imageFilenames.count) pages, \(data.count) bytes)")
+            print("[DocumentGenerator] Generated a fullscreen image PDF (\(imageFilenames.count) pages, \(data.count) bytes)")
             return (data, filename, docType.mimeType)
         }
         
@@ -47,7 +47,7 @@ actor DocumentGeneratorService {
             data = try generateRTF(title: title, sections: args.sections, tableData: args.tableData)
         }
         
-        print("[DocumentGenerator] Generated \(docType.rawValue): \(filename) (\(data.count) bytes)")
+        print("[DocumentGenerator] Generated a \(docType.rawValue) (\(data.count) bytes)")
         return (data, filename, docType.mimeType)
     }
     
@@ -115,7 +115,7 @@ actor DocumentGeneratorService {
             pdfContext.draw(cgImage, in: drawRect)
             pdfContext.endPage()
             
-            print("[DocumentGenerator] Added fullscreen page for: \(imageFilename)")
+            print("[DocumentGenerator] Added a fullscreen page")
         }
         
         pdfContext.closePDF()
@@ -508,7 +508,7 @@ actor DocumentGeneratorService {
             CTLineDraw(captionLine, context)
         }
         
-        print("[DocumentGenerator] Drew image: \(imageRef.filename) at \(Int(targetWidth))x\(Int(targetHeight))")
+        print("[DocumentGenerator] Drew an image at \(Int(targetWidth))x\(Int(targetHeight))")
         return currentY
     }
     

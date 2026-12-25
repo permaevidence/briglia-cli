@@ -50,10 +50,12 @@ Checks, in order:
      its tty read would SIGTTIN-freeze without the foreground handoff
 """
 
+import atexit
 import json
 import os
 import plistlib
 import pty
+import pwd
 import re
 import select
 import shlex
@@ -295,9 +297,43 @@ def _remove_empty_test_shells(names):
     return remaining
 
 
+def _own_folders(homes=None):
+    """Folder isolation, beside the preference isolation above. A program
+    started without XDG_CONFIG_HOME and XDG_DATA_HOME uses the settings and
+    data of the Briglia installed on this computer. Most selftests are started
+    that way and redirect themselves; one that read a setting first signed a
+    running assistant out of ChatGPT. So the suite gets folders of its own
+    where it would otherwise use an install's: no folder set on a computer
+    with an install, the usual folders set by name, or a folder that already
+    holds a Briglia (an assistant that keeps its files elsewhere started the
+    suite). Other folders the caller set are kept, and without an install
+    (CI) nothing changes."""
+    homes = homes or {os.path.expanduser("~"), pwd.getpwuid(os.getuid()).pw_dir}
+    usual = {"XDG_CONFIG_HOME": (".config",), "XDG_DATA_HOME": (".local", "share")}
+    installed = any(os.path.lexists(os.path.join(home, *path, "briglia")) for home in homes for path in usual.values())
+
+    def live(name):
+        value = os.environ.get(name)
+        if not value:
+            return installed
+        if os.path.lexists(os.path.join(value, "briglia")):
+            return True
+        return installed and any(os.path.realpath(value) == os.path.realpath(os.path.join(home, *usual[name])) for home in homes)
+
+    missing = [(name, leaf) for name, leaf in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data")) if live(name)]
+    if missing:
+        root = tempfile.mkdtemp(prefix="briglia-smoke.")   # short: a socket path must fit in it
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+        for name, leaf in missing:
+            os.environ[name] = os.path.join(root, leaf)
+            os.mkdir(os.environ[name], 0o700)
+
+
 def _smoke_executable(source):
     """A hard link (copy as fallback) named SMOKE_EXE beside `source`, so the
-    resource bundle next to it still resolves."""
+    resource bundle next to it still resolves. Every way of running a section
+    comes through here first."""
+    _own_folders()
     target = os.path.join(os.path.dirname(os.path.abspath(source)), SMOKE_EXE)
     try:
         os.unlink(target)
@@ -636,6 +672,15 @@ def _section_release_signing():
                             text=True, timeout=300, cwd=REPO_ROOT)
     check("release-signing-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
+
+
+@section("installer-verifier")
+def _section_installer_verifier():
+    # The Linux installer stops before any download when it cannot check a
+    # signature. Offline, with stand-ins for curl, tar and openssl.
+    result = subprocess.run([sys.executable, os.path.join(REPO_ROOT, "scripts", "installer_linux_verifier_test.py")],
+                            capture_output=True, text=True, timeout=300, cwd=REPO_ROOT)
+    check("installer-linux-verifier", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
 
 @section("upgrade-intent")
@@ -1070,6 +1115,87 @@ def _section_inbound_adapter():
           (result.stdout + result.stderr)[-2500:])
 
 
+def _phone_channel_batch_error(batch, returncode, stdout, stderr):
+    """Return None on success, otherwise a diagnostic for this captured batch."""
+    from itertools import zip_longest
+
+    def header(name):
+        return "— " + name
+
+    def guard(name):
+        return (f"✔ NG {name}: no blob request left loopback (the network guard refused none) "
+                "and no phone link with the production configuration was made in this process")
+
+    # Pin the complete switch-on run. The synthetic test builds its input
+    # independently from the hostGroups and managerGroups registrations.
+    ordinary = """
+        host-exchange host-lazy host-stop host-failures host-uncertain host-resume host-crash
+        host-retired host-offer host-effects host-files host-kept host-reach
+        host-qr host-pairing host-mirror host-removal host-reset menu-phone host-pairing2
+        host-exit host-wipe host-filewipe host-life host-blobs
+        host-delivery host-push host-relays host-presence host-push-route
+        host-membership host-grants host-computer-reset phone-access-moments host-own-runner host-enrollment
+        host-enrollment-failures
+        host-operation-ledger host-operation-activation host-operations host-delegated-access
+        host-inquiry host-picker-owner host-picker-writer host-picker-admission
+        manager-inbound manager-exchange manager-hostile manager-stores manager-gate manager-switch manager-custody
+        manager-rule manager-matrix manager-replies manager-latest manager-startup
+        manager-command manager-triggers manager-twophones manager-recovery
+        manager-pairing manager-reset manager-pairing2
+        manager-wipe manager-mind manager-life manager-batch manager-record manager-dispose
+        manager-settings manager-routes manager-authority manager-routes2 manager-update-recovery
+        manager-authority2 manager-routes3 manager-upgrade-revoked
+        manager-keys manager-servers manager-keyreplay manager-canary
+        manager-signin manager-signin-login manager-remove manager-siwcnotice manager-signin-canary
+        manager-files manager-files-in manager-files-copy manager-files-held manager-files-replace
+        manager-fallback manager-presence manager-status manager-hosts manager-hosts2 manager-guards manager-restart
+    """.split()
+    tail = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated",
+            "manager-exec-ordinary", "manager-exec-progress-solo", "manager-exec-progress-coordinated",
+            "manager-exec-progress-managed", "manager-exec-progress-revoked", "off"]
+    # Each row ends at a positive summary. Both isolated parents start an
+    # enrollment child and wait for its summary before printing their own NG.
+    if batch == "main":
+        extra = "manager-enrollment"
+        expected = [[line for name in ordinary for line in (header(name), guard(name))]]
+        for parent in (extra, "host-discovery"):
+            expected.append([header(parent), header(extra), guard(extra)])
+            expected.append([guard(parent)])
+        expected.append([header("host-picker-dispatch"), guard("host-picker-dispatch")])
+        expected.append([header("phone-assistant-changes"), guard("phone-assistant-changes")])
+        expected.append([header("manager-phoneswitch"), guard("manager-phoneswitch")])
+    elif batch == "tail":
+        expected = [[header(name), guard(name)] for name in tail]
+    else:
+        raise ValueError(f"unknown phone channel batch {batch}")
+
+    bad_lines = [line for stream in (stdout, stderr) for line in stream.splitlines()
+                 if line.lstrip().startswith(("✖", "✗")) or "phone channel check(s) FAILED" in line]
+    if bad_lines:
+        return "\n".join(bad_lines[:6])
+    if returncode != 0:
+        return f"exit {returncode}: " + (stdout + stderr).strip()[-600:]
+
+    def structural(line):
+        return line.lstrip().startswith(("—", "✔ NG")) or "phone channel check" in line
+
+    for line in stderr.splitlines():
+        if structural(line):
+            return f"unexpected phone channel output on stderr: {line}"
+    parts = re.split(r"^All [1-9][0-9]* phone channel checks passed$", stdout, flags=re.M)
+    mentions = stdout.count("phone channel checks passed")
+    if len(parts) - 1 != len(expected) or mentions != len(expected):
+        return (f"expected {len(expected)} positive summaries, got {len(parts) - 1} valid lines "
+                f"and {mentions} total mentions: " + (stdout + stderr).strip()[-600:])
+    # Include the trailing part so an unfinished group after the last pass fails.
+    for index, (part, wanted) in enumerate(zip(parts, expected + [[]]), 1):
+        actual = [line for line in part.split("\n") if structural(line)]
+        for seen, required in zip_longest(actual, wanted):
+            if seen != required:
+                return f"part {index}: expected {required!r}, got {seen!r}"
+    return None
+
+
 @section("phone-channel")
 def _section_phone_channel():
     # 3c5-quater-ter-ter. The phone as a channel inside the assistant (phone
@@ -1077,27 +1203,14 @@ def _section_phone_channel():
     # and loopback relays, the real manager and the S1 core, and the
     # experimental switch off. Hermetic; private scratch home and preference
     # domain; it sets and unsets BRIGLIA_EXPERIMENTAL_PHONE for its children.
-    # One summary per child. Main runs the switch-on groups together, then
-    # the default setting. Tail runs eight isolated exec groups, then off.
-    tail = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated",
-            "manager-exec-ordinary", "manager-exec-progress-solo", "manager-exec-progress-coordinated",
-            "manager-exec-progress-managed", "manager-exec-progress-revoked", "off"]
+    # The first batch needs more than 15 minutes, because many groups start
+    # real programs. The limit is only there for one that hangs.
     failures = []
-    for batch, count, groups in (("main", 2, ["manager-phoneswitch"]), ("tail", 9, tail)):
+    for batch in ("main", "tail"):
         result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--smoke-batch", batch],
-                              capture_output=True, text=True, timeout=900)
-        bad_lines = [line for stream in (result.stdout, result.stderr) for line in stream.splitlines()
-                     if line.startswith("✖") or line.endswith("phone channel check(s) FAILED")]
-        children = re.split(r"^All [1-9][0-9]* phone channel checks passed$", result.stdout, flags=re.M)
-        headers = [re.findall(r"^— (.*)$", child, re.M) for child in children]
-        # Only the first main child has multiple groups. Keep its list in Swift.
-        if batch == "main" and headers[0] and not any(
-                name.startswith(("manager-phoneswitch", "manager-exec-", "off")) for name in headers[0]):
-            headers.pop(0)
-        if (result.returncode != 0 or bad_lines or len(children) - 1 != count
-                or result.stdout.count("phone channel checks passed") != count
-                or headers != [[name] for name in groups] + [[]]):
-            detail = "\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]
+                              capture_output=True, text=True, timeout=2700)
+        detail = _phone_channel_batch_error(batch, result.returncode, result.stdout, result.stderr)
+        if detail is not None:
             failures.append(f"{batch}: {detail}")
     check("phone-channel-selftest", not failures, "\n".join(failures))
 
@@ -1121,6 +1234,48 @@ def _section_phone_deleteuserdata():
           and any(line.startswith("✔ NG manager-afterkill") for line in out_lines)
           and "All 2 phone channel checks passed" in result.stdout,
           ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+
+
+@section("assistant-change-interrupted")
+def _section_assistant_change_interrupted():
+    # Processes killed (SIGKILL) inside a change of the computer's assistants
+    # from Telegram, the menu, Terminal or a phone, one after the other over
+    # one scratch home. Each next start must find a complete list. Not among
+    # the groups of the plain phone channel run: only the last process ends
+    # with a summary.
+    result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--only", "assistant-change-interrupted"],
+                          capture_output=True, text=True, timeout=600)
+    out_lines = result.stdout.splitlines()
+    bad_lines = [line for line in out_lines if line.startswith("✖")]
+    check("phone-channel-selftest: changes of the assistants cut off by a kill", result.returncode == 0 and not bad_lines
+          and any(line.startswith("✔ AX8 ") for line in out_lines)
+          and any(line.startswith("✔ NG assistant-change-interrupted") for line in out_lines)
+          and len(re.findall(r"^All [1-9]\d* phone channel checks passed$", result.stdout, re.M)) == 1,
+          ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+
+
+def _named_groups(part, timeout):
+    """The groups the selftests leave out of a plain run, each started alone
+    (scripts/named_groups_test.py): as an ordinary user on Linux, because some
+    check what a user may not write."""
+    result = _guarded([sys.executable, os.path.join(REPO_ROOT, "scripts", "named_groups_test.py"), os.path.abspath(ADA), part], timeout)
+    lines = result.stdout.splitlines()
+    check(f"named selftest groups ({part})", result.returncode == 0 and "All named groups passed" in lines,
+          "\n".join([line for line in lines if line.startswith("✖")][:12]) or (result.stdout + result.stderr).strip()[-800:])
+
+
+@section("named-groups")
+def _section_named_groups():
+    # Phone pickers and enrollment, several assistants, their creation and
+    # accounts, the Mac app's requests, setup mode. Up to a minute or two each.
+    _named_groups("short", 3600)
+
+
+@section("own-runner-more")
+def _section_own_runner_more():
+    # The others' runner as real programs: many AI choices while settings are
+    # written, settings behind links, a folder the user may not write.
+    _named_groups("long", 2700)
 
 
 @section("host-contract")
@@ -1147,7 +1302,8 @@ def _section_host_contract():
           and re.search(r"^All [1-9]\d* host contract checks passed \(route-picker\)$", result.stdout, re.M)
           and re.search(r"^All [1-9]\d* host contract checks passed \(route-status\)$", result.stdout, re.M)
           and re.search(r"^All [1-9]\d* host contract checks passed \(developer-tools\)$", result.stdout, re.M)
-          and "RESULT: host contract selftest passed (17 groups)" in result.stdout,   # includes developer-tools
+          and re.search(r"^All [1-9]\d* host contract checks passed \(host-picker-read\)$", result.stdout, re.M)
+          and "RESULT: host contract selftest passed (18 groups)" in result.stdout,   # includes developer-tools
           ("\n".join(bad_lines[:8]) or (result.stdout + result.stderr).strip()[-800:]))
 
 
@@ -1908,30 +2064,29 @@ def _section_menu():
                             capture_output=True, text=True, timeout=300)
     check("menu end-to-end (real server, mock providers)", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
-    # The Sign in with ChatGPT card, rendered by the production menu.js on a
-    # DOM shim (SIWC stage D, Codex R6/R7). Needs node; skipped without it.
+    # The production menu.js on a DOM shim: the Sign in with ChatGPT card
+    # (SIWC stage D, Codex R6/R7), the Phone app card (absent without the
+    # status block, English and Italian), a pasted sign-in's own outcome shown
+    # exactly once (0.2.80), and on the Assistants page the characters and the
+    # shared ChatGPT account. Needs node; skipped without it.
+    renders = [("siwc menu render test", "siwc_menu_render_test.js"),
+               ("phone menu render test", "phone_menu_render_test.js"),
+               ("siwc outcome render test", "siwc_outcome_render_test.js"),
+               ("assistant character menu test", "assistant_character_menu_test.js"),
+               ("assistant account menu test", "assistant_account_menu_test.js")]
     if shutil.which("node"):
-        result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "siwc_menu_render_test.js")],
-                                capture_output=True, text=True, timeout=120)
-        check("siwc menu render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
-        # The Phone app card (experimental phone channel, stage S6), same
-        # harness: absent without the status block, English and Italian.
-        result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "phone_menu_render_test.js")],
-                                capture_output=True, text=True, timeout=120)
-        check("phone menu render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
-        # (0.2.80) A pasted sign-in's own outcome, shown exactly once.
-        result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "siwc_outcome_render_test.js")],
-                                capture_output=True, text=True, timeout=120)
-        check("siwc outcome render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
+        for label, script in renders:
+            result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", script)],
+                                    capture_output=True, text=True, timeout=120)
+            check(label, result.returncode == 0, (result.stdout + result.stderr)[-2500:])
     elif MODE == "release" and PLATFORM == "linux":
         # Release CI installs no Node on Linux (its only installer moved to the
-        # nightly live-Playwright job). These two DOM-shim renders are
+        # nightly live-Playwright job). These DOM-shim renders are
         # host-independent JavaScript; the macOS release shards run them.
-        permitted_skip("node-render-linux", ["siwc menu render test", "phone menu render test", "siwc outcome render test"])
+        permitted_skip("node-render-linux", [label for label, _ in renders])
     elif MODE == "release":
-        check("siwc menu render test", False, "node is not on PATH (required in release mode on macOS)")
-        check("phone menu render test", False, "node is not on PATH (required in release mode on macOS)")
-        check("siwc outcome render test", False, "node is not on PATH (required in release mode on macOS)")
+        for label, _ in renders:
+            check(label, False, "node is not on PATH (required in release mode on macOS)")
 
 
 @section("live-menu")

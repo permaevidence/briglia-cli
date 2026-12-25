@@ -1,4 +1,5 @@
 import ArgumentParser
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -33,6 +34,12 @@ struct QuickSetup: AsyncParsableCommand {
     @Option(name: .customLong("name"), help: "Your name (what Briglia calls you; also the /deleteuserdata confirm word).")
     var name: String?
 
+    @Option(name: .customLong("character"), help: "Your assistant's character: bree (default), ginger, tofu, domino, rigatoni, hugo, mango or verdi.")
+    var character: String?
+
+    @Option(name: .customLong("assistant-name"), help: "Your assistant's name (default: its character's name).")
+    var assistantName: String?
+
     @Flag(name: .customLong("yes"), help: "Ask nothing: keys come from BRIGLIA_OPENROUTER_KEY, BRIGLIA_TELEGRAM_TOKEN and (optional) BRIGLIA_AGENTMAIL_KEY.")
     var yes = false
 
@@ -46,7 +53,8 @@ struct QuickSetup: AsyncParsableCommand {
         AdaCLI.prepareIO()
         try IdentityMigration.gateMutatingEntry()
         IdentityMigration.warnLegacyEnvironment()
-        try await Self.runTerminal(QuickSetupOptions(name: name, yes: yes, telegramChatId: telegramChatId, noTools: noTools))
+        try await Self.runTerminal(QuickSetupOptions(name: name, character: character, assistantName: assistantName, yes: yes,
+                                                       telegramChatId: telegramChatId, noTools: noTools))
     }
 
     /// The command (also `briglia setup --quick`).
@@ -65,6 +73,10 @@ struct QuickSetup: AsyncParsableCommand {
                                                                  openRouterSaved: ProviderProfiles.isConfigured(.openrouter),
                                                                  telegramSaved: TelegramConfig.isConfigured) {
             print("✖ \(problem)")
+            throw ExitCode(2)
+        }
+        do { _ = try QuickSetupFlow.assistantFields(options) } catch {
+            print("✖ \(error.localizedDescription)")
             throw ExitCode(2)
         }
         if QuickSetupFlow.alreadyFinished(complete: SetupWizard.setupComplete(),
@@ -115,6 +127,7 @@ struct QuickSetup: AsyncParsableCommand {
         env.language = "en"
         QuickSetupEnvironment.applyDevStubsIfRequested(&env.quick)
         env.openURL = { _ in }
+        env.otherAssistant = false   // no page: this command starts the assistant it was typed for
         if devStubs {
             // Dev builds only (the end-to-end test): no systemd session or
             // sleep settings are touched (CI containers have neither).
@@ -196,6 +209,8 @@ struct QuickSetup: AsyncParsableCommand {
 
 struct QuickSetupOptions {
     var name: String?
+    var character: String?
+    var assistantName: String?
     var yes = false
     var telegramChatId: String?
     var noTools = false
@@ -273,7 +288,7 @@ struct QuickSetupIO {
         write: { print($0, terminator: ""); fflush(stdout) },
         ask: { prompt in
             print(prompt, terminator: ""); fflush(stdout)
-            return await Task.detached { readLine(strippingNewline: true) }.value
+            return await Task.detached { WizardIO.nextLine() }.value
         },
         askSecret: { prompt in
             try await Task.detached { try hiddenTerminal.readHidden(prompt) }.value
@@ -318,7 +333,7 @@ final class QuickSetupFlow {
 
         static var live: System {
             System(isSSH: ProcessInfo.processInfo.environment["SSH_CONNECTION"] != nil || ProcessInfo.processInfo.environment["SSH_TTY"] != nil,
-                   computerName: QuickSetupFlow.liveComputerName(),
+                   computerName: ComputerName.current,
                    sendGreeting: { await QuickSetupFlow.sendTelegram(token: $0, chatId: $1, text: $2) },
                    botToken: { KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey) },
                    startMac: { "not available" },
@@ -377,6 +392,24 @@ final class QuickSetupFlow {
         guard !missing.isEmpty else { return nil }
         return "With --yes, quick setup needs: " + missing.joined(separator: ", ")
             + ". Keys go in environment variables, never on the command line."
+    }
+
+    /// `--character` and `--assistant-name` as fields of the name step;
+    /// empty without them (a new installation is then Bree).
+    static func assistantFields(_ options: QuickSetupOptions) throws -> [String: String] {
+        var fields: [String: String] = [:]
+        if let raw = options.character {
+            guard let character = AssistantCharacter(rawValue: raw.lowercased()) else {
+                throw AssistantName.Refusal("--character is one of: " + AssistantCharacter.allCases.map(\.rawValue).joined(separator: ", "))
+            }
+            fields = ["character": character.rawValue, "assistant_name": character.suggestedName]
+        }
+        if let raw = options.assistantName {
+            let checked = AssistantName.validate(raw)
+            guard case .valid(let name) = checked else { throw AssistantName.Refusal(AssistantName.invalidMessage(checked)) }
+            fields["assistant_name"] = name
+        }
+        return fields
     }
 
     /// The setup-progress value of a quick setup that hasn't finished (its
@@ -451,17 +484,18 @@ final class QuickSetupFlow {
     func stepName() async -> Bool {
         io.say("\n[1/5] Your name")
         let saved = menu.snapshot.userName
+        let chosen = (try? Self.assistantFields(options)) ?? [:]
         var name = (options.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty, !interactive { name = saved }
         while true {
             if name.isEmpty {
-                guard let typed = await io.ask("What should \(assistant) call you?\(saved.isEmpty ? "" : " [\(saved)]")\n> ") else { return inputClosed() }
+                guard let typed = await io.ask("What should \(chosen["assistant_name"] ?? assistant) call you?\(saved.isEmpty ? "" : " [\(saved)]")\n> ") else { return inputClosed() }
                 name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if name.isEmpty { name = saved }
                 if name.isEmpty { io.say("  Type your name."); continue }
             }
             if name.count > 100 { io.say("✖ That name is too long (at most 100 characters)."); if interactive { name = ""; continue }; return false }
-            let r = await act(["action": "name", "name": name])
+            let r = await act(["action": "name", "name": name].merging(chosen) { mine, _ in mine })
             if r.ok {
                 userName = name
                 io.say("✔ Hi, \(name). (Your name is also the confirm word for /deleteuserdata.)")
@@ -904,14 +938,6 @@ final class QuickSetupFlow {
     }
 
     // MARK: Live seams
-
-    nonisolated static func liveComputerName() -> String {
-        #if os(macOS)
-        if let name = Host.current().localizedName, !name.isEmpty { return name }
-        #endif
-        let host = ProcessInfo.processInfo.hostName
-        return host.hasSuffix(".local") ? String(host.dropLast(6)) : host
-    }
 
     /// Telegram sendMessage (the greeting). nil = sent.
     nonisolated static func sendTelegram(token: String, chatId: String, text: String) async -> String? {

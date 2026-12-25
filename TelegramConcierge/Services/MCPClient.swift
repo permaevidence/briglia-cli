@@ -167,9 +167,15 @@ actor MCPClient {
 
         let (chunks, continuation) = AsyncStream<Data>.makeStream()
         chunkContinuation = continuation
+        // An empty read is the end of the pipe: a server that ended by itself
+        // (`shutdown` is not called then). A handler left in place is called
+        // again at once, on a whole processor core, until the next reload.
         stdout.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             continuation.yield(data)
         }
         readerTask = Task { [weak self] in
@@ -180,9 +186,9 @@ actor MCPClient {
         }
 
         // MCP servers sometimes emit diagnostic chatter on stderr; drain
-        // without surfacing so it doesn't fill the pipe buffer.
+        // without surfacing so it doesn't fill the pipe buffer, until its end.
         stderr.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
         }
 
         let spawnToken = StageMarkers.enter("mcp.spawn", detail: serverName, call: nil)

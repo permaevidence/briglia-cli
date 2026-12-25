@@ -70,12 +70,14 @@ func Darwin_or_Glibc_kill(_ pid: pid_t, _ sig: Int32) {
 extension ProfileHarness {
     // MARK: - Helpers
 
-    func startChild(_ args: [String], extraEnv: [String: String] = [:], stdin: String? = nil, keepStdinOpen: Bool = false) -> MAChild? {
+    func startChild(_ args: [String], extraEnv: [String: String] = [:], removeEnv: [String] = [], stdin: String? = nil,
+                    keepStdinOpen: Bool = false, program: String? = nil) -> MAChild? {
         let p = Process()
-        p.executableURL = exe
+        p.executableURL = program.map { URL(fileURLWithPath: $0) } ?? exe
         p.arguments = args
         var e = env
         for (k, v) in extraEnv { e[k] = v }
+        for k in removeEnv { e.removeValue(forKey: k) }
         p.environment = e
         p.currentDirectoryURL = root
         let out = Pipe(), input = Pipe()

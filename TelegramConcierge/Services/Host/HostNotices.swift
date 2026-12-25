@@ -21,16 +21,13 @@ extension ConversationManager {
 extension PhoneLinkService {
     /// Resolve immediately before enqueue. Never expand a stored audience,
     /// even if the same device name has since paired again.
-    func updateRecipient(_ authority: UpgradeAuthority) -> LinkDevice? {
-        updateRecipientState(authority).value
-    }
-
     func updateRecipientState(_ authority: UpgradeAuthority) -> HostStored<LinkDevice> {
-        guard let phones = pairedPhones() else { return .notKnown }
+        guard pairedPhones() != nil else { return .notKnown }
         guard case .phone(let key, _, let generation, let identity, let wipe, _) = authority,
-              assistantPublicKeyHex == identity, snapshot().wipeGeneration == wipe,
-              let device = phones.first(where: { $0.key.hex == key && $0.pairingGeneration == generation }),
-              !device.updatesUI else { return .absent }
+              assistantPublicKeyHex == identity, snapshot().wipeGeneration == wipe else { return .absent }
+        let found = phone(key, pairing: generation)
+        guard case .value(let device) = found else { return found }
+        guard !device.updatesUI else { return .absent }
         let epoch = PhoneLinkEpoch.read()
         let grant = PhoneGrantEpoch.read()
         guard epoch != PhoneLinkEpoch.unreadableMarker, grant != PhoneLinkEpoch.unreadableMarker else { return .notKnown }

@@ -68,7 +68,7 @@ enum PhoneStateSnapshot {
         // Budget every legacy section first. Even a later section has
         // priority over the optional update card.
         if sections.contains(where: { $0.name == "status" }),
-           let updates = UpgradeStatus(now: manager.upgradeClock(), blocked: manager.isRestoringMind).phone {
+           let updates = UpgradeStatus(manager).phone {
             addUpdates(updates, to: &sections, budget: maximumBytes)
         }
         return try? ControlMessage(.state, [

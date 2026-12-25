@@ -228,9 +228,9 @@ enum QuickSetupEvidence {
 
     static func serviceEvidence() async -> ServiceEvidence {
         await evaluateService(ServiceProbes(
-            isActive: { isActiveOverride?() ?? AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.userUnitName]).output },
+            isActive: { isActiveOverride?() ?? AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.ownUnitName]).output },
             linger: { lingerOverride?() ?? AgentServiceSupport.lingerEnabled() },
-            restartMarker: { systemctlShowOverride?() ?? AgentServiceSupport.run("systemctl", ["--user", "show", "-p", "NRestarts", "-p", "ActiveEnterTimestamp", AgentServiceSupport.userUnitName]).output },
+            restartMarker: { systemctlShowOverride?() ?? AgentServiceSupport.run("systemctl", ["--user", "show", "-p", "NRestarts", "-p", "ActiveEnterTimestamp", AgentServiceSupport.ownUnitName]).output },
             handshake: { socketHandshake() }))
     }
     #endif

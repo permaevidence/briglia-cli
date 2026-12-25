@@ -17,7 +17,15 @@ import Crypto
 @MainActor
 class ConversationManager: ObservableObject {
     @Published var messages: [Message] = []
-    @Published var isPolling: Bool = false
+    let directoryActivity = DirectoryActivity()
+    @Published var isPolling: Bool = false {
+        didSet { updateDirectoryActivity() }
+    }
+    private func updateDirectoryActivity() {
+        if !isPolling || isRestoringMind || upgradeWorkerClosing { invalidateIdentityWork() }
+        directoryActivity.update(polling: isPolling && !isRestoringMind && !upgradeWorkerClosing,
+                                 working: activeRunId != nil && runMode != .setup)
+    }
     @Published var statusMessage: String = "Not started"
     @Published var error: String?
     @Published var isPrivacyModeEnabled: Bool = false
@@ -72,7 +80,10 @@ class ConversationManager: ObservableObject {
             // /stop and stopPolling can release it before the run's guarded
             // defer, or leave it to that defer for a checkpoint owner.
             // Recovery may start a real turn just before .starting → .full.
+            let wasWorking = hostActivity.working
             hostActivity.setWorking(activeRunId != nil && runMode != .setup)
+            if hostActivity.working != wasWorking { phoneLink?.workChanged(hostActivity.working) }
+            updateDirectoryActivity()
             isTurnActive = activeRunId != nil
             // Multi-assistant claim lifetime (A2): the turn is a claim scope.
             if oldValue != activeRunId {
@@ -208,7 +219,7 @@ class ConversationManager: ObservableObject {
     /// completion or user turn can run against in-memory state that is about
     /// to be replaced — a turn finishing mid-restore would save the OLD
     /// conversation right over the freshly restored files.
-    @Published var isRestoringMind: Bool = false
+    @Published var isRestoringMind: Bool = false { didSet { updateDirectoryActivity() } }
 
     /// Transient completion notice for the app UI (e.g. manual prune result).
     /// Auto-clears after a few seconds.
@@ -479,13 +490,34 @@ class ConversationManager: ObservableObject {
     // that turn's replies go back there. Ambient output (reminders, email alerts,
     // background completions, status pings) goes to the last active user channel,
     // falling back to the Telegram pairing.
-    var channels: [ChannelKind: any ChatChannel] = [:]
+    var channels: [ChannelKind: any ChatChannel] = [:] {
+        didSet {
+            let previous = oldValue[.phone] as? PhoneLinkService
+            if previous !== (channels[.phone] as? PhoneLinkService) {
+                previous?.invalidatePhoneAdmissions()
+                phoneLink?.invalidatePhoneAdmissions()
+            }
+        }
+    }
     /// Experimental phone channel (stage S5a): the host of the phone link.
     /// Nil unless the phone app is switched on in this process
     /// (`PhoneExperiment.isEnabled()`) and a phone key exists (or
     /// a pairing was asked for in this process); see
     /// ConversationManager+Phone.swift.
-    var phoneLink: PhoneLinkService?
+    var phoneLink: PhoneLinkService? {
+        didSet {
+            oldValue?.invalidatePhoneAdmissions()
+            invalidateIdentityWork()
+        }
+    }
+    var mainIdentityRequest: MainIdentity.LocalCreation? {
+        didSet { if mainIdentityRequest != nil { phoneLink?.invalidatePhoneAdmissions() } }
+    }
+    func invalidateIdentityWork() {
+        phoneLink?.invalidatePhoneAdmissions()
+        mainIdentityRequest?.cancel()
+        settingsWriterStorage?.renameAdmission.invalidate()
+    }
     /// Stage S10: the claims on files of a phone that wait for their text
     /// (`phone-media.json`): in memory, so that a text and the window's
     /// pass never take the same file twice in this process.
@@ -501,7 +533,7 @@ class ConversationManager: ObservableObject {
     var midTurnQueueFileLeadsMemory = true
     /// This process's startup recovery has run (`startPolling`, after the
     /// last of its passes). Read by `phoneIntakeIsOpen` only.
-    var startupRecoveryDone = false
+    var startupRecoveryDone = false { didSet { if !startupRecoveryDone { invalidateIdentityWork() } } }
     /// Phone polish §1.2 (Part B): `.setup` while no usable main AI provider
     /// is set up (decided in `init` before job reconciliation, and again by
     /// startup's `configure()`); `.starting` while `enterFullMode` runs;
@@ -509,6 +541,7 @@ class ConversationManager: ObservableObject {
     var runMode: RunMode = .full {
         didSet {
             guard runMode != oldValue else { return }
+            invalidateIdentityWork()
             UpgradeWork.shared.changed()
             Self.runModeChangeForTesting?(runMode)
             if runModeFileEnabled { RunModeFile.write(runMode) }
@@ -668,12 +701,14 @@ class ConversationManager: ObservableObject {
     /// (Experimental phone channel, stage S6.) Pairing, removal and reset
     /// notices handed to Telegram (the selftest reads it).
     var phoneSecurityNotices = 0
+    /// Whether the user was told that the list of phones can't be read.
+    var phoneListNotice = PhoneListNotice()
     /// (Experimental phone channel, stage S7.) A standalone `/restart` or
     /// `/upgrade` is on its way to its exec: a phone's text waits in the
     /// phone link's host meanwhile (`phoneIntakeIsOpen`), so that no turn
     /// starts that the exec would end. Reset by every return without exec.
     /// Read only when a phone link exists.
-    var phoneExitPending = false
+    var phoneExitPending = false { didSet { if phoneExitPending { invalidateIdentityWork() } } }
     /// (Stage S7; the selftest reads them.) Exits the phone link was
     /// settled for, internet sockets marked close-on-exec at them, and
     /// replies not sent to the app chat because a reset had released
@@ -947,7 +982,7 @@ class ConversationManager: ObservableObject {
     var archiveGeneration: UInt64 = 0
     /// Set by /restart and /upgrade after their guards; blocks a new job
     /// across their awaits; reset on every path that does not exec (§9).
-    var archiveExitPending = false
+    var archiveExitPending = false { didSet { if archiveExitPending { invalidateIdentityWork() } } }
     /// Lease of the view the current (or last) main turn adopted.
     var turnViewLeaseId: UUID?
     /// Last adopted view, for read-only diagnostics (§4.6).
@@ -1090,40 +1125,6 @@ class ConversationManager: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func configuredGeminiImageModel() -> String {
-        let configuredModel = (KeychainHelper.load(key: KeychainHelper.geminiImageModelKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return configuredModel.isEmpty ? GeminiImagePricing.defaultModel : configuredModel
-    }
-
-    func configuredGeminiImagePricing() -> GeminiImagePricing {
-        func configuredRate(for key: String, defaultValue: Double) -> Double {
-            guard let rawValue = KeychainHelper.load(key: key)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-                  let parsed = Double(rawValue),
-                  parsed.isFinite,
-                  parsed >= 0 else {
-                return defaultValue
-            }
-            return parsed
-        }
-
-        return GeminiImagePricing(
-            inputCostPerMillionTokensUSD: configuredRate(
-                for: KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey,
-                defaultValue: GeminiImagePricing.default.inputCostPerMillionTokensUSD
-            ),
-            outputTextCostPerMillionTokensUSD: configuredRate(
-                for: KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey,
-                defaultValue: GeminiImagePricing.default.outputTextCostPerMillionTokensUSD
-            ),
-            outputImageCostPerMillionTokensUSD: configuredRate(
-                for: KeychainHelper.geminiImageOutputImageCostPerMillionTokensUSDKey,
-                defaultValue: GeminiImagePricing.default.outputImageCostPerMillionTokensUSD
-            )
-        )
-    }
-    
     // MARK: - Message Processing
 
     /// Telegram's Bot API refuses getFile downloads above 20 MB; larger files never reach the bot.
@@ -1370,7 +1371,14 @@ class ConversationManager: ObservableObject {
     /// Assistants-page operations of the live menu in progress (Codex
     /// stage-4 S4-R1-6): admitted only with every gate down, counted by the
     /// wipe/import, settings and upgrade checks for their whole lifetime.
-    var assistantsMenuOperations = 0 { didSet { if oldValue != assistantsMenuOperations { UpgradeWork.shared.changed() } } }
+    var assistantsMenuOperations = 0 {
+        didSet {
+            if assistantsMenuOperations > 0 { phoneLink?.invalidatePhoneAdmissions() }
+            if oldValue != assistantsMenuOperations { UpgradeWork.shared.changed() }
+        }
+    }
+    /// How often `settleAssistantChanges` has looked. nil while it rests.
+    var assistantsSettleTries: Int?
     /// Selftests: runs inside the creation task before the profile is made.
     nonisolated(unsafe) static var managedBotCreationHookForTesting: (() async -> Void)?
 
@@ -1439,7 +1447,12 @@ class ConversationManager: ObservableObject {
     /// awaits network sends after committing credentials, and the reentrant
     /// MainActor lets other-surface commands interleave there — this flag
     /// makes every /switchbot variant refuse until the cutover concludes.
-    var botSwitchCutoverInProgress = false { didSet { if oldValue != botSwitchCutoverInProgress { UpgradeWork.shared.changed() } } }
+    var botSwitchCutoverInProgress = false {
+        didSet {
+            if botSwitchCutoverInProgress { invalidateIdentityWork() }
+            if oldValue != botSwitchCutoverInProgress { UpgradeWork.shared.changed() }
+        }
+    }
 
     static let durabilityStallEntryText = "⚠️ I can't save to disk right now, so I've paused reading new Telegram messages. New Telegram messages and commands will wait until saving works again; the terminal and app still accept /stop. I'll tell you when saving works again."
     static let durabilityStallRecoveryText = "✅ Saving works again; I'm reading Telegram messages again."
@@ -1649,11 +1662,27 @@ class ConversationManager: ObservableObject {
     /// turn is running or memory maintenance is in flight — the caller shows
     /// the user why. On success the poll loop idles and new turns are
     /// refused until `endMindRestore()`.
-    var browserSettingsMutation = false { didSet { UpgradeWork.shared.changed() } }
+    var browserSettingsMutation = false {
+        didSet {
+            if browserSettingsMutation { invalidateIdentityWork() }
+            UpgradeWork.shared.changed()
+        }
+    }
     /// The single settings writer (KEYLESS_WEB_AND_LIVE_MENU plan B.3) and
     /// its idle scheduler (B.5).
-    var settingsWriterStorage: SettingsWriter?
-    var settingsApplyTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
+    var settingsWriterStorage: SettingsWriter? {
+        didSet {
+            oldValue?.renameAdmission.invalidate()
+            mainIdentityRequest?.cancel()
+            phoneLink?.invalidatePhoneAdmissions()
+        }
+    }
+    var settingsApplyTask: Task<Void, Never>? {
+        didSet {
+            if settingsApplyTask != nil { phoneLink?.invalidatePhoneAdmissions() }
+            UpgradeWork.shared.changed()
+        }
+    }
     var settingsApplyAgain = false
     var settingsRetryScheduled = false
     /// Lets a selftest await the writer spawned by a Telegram command.
@@ -1663,14 +1692,30 @@ class ConversationManager: ObservableObject {
     /// Upgrade barrier (MULTI_ASSISTANT_PLAN §6.4): new work is not admitted
     /// while parked for an update. Reversible; never touches the polling
     /// preference.
-    var admissionPaused = false
-    var upgradeMonitorTask: Task<Void, Never>?
+    var admissionPaused = false { didSet { if admissionPaused { invalidateIdentityWork() } } }
+    var upgradeMonitorTask: Task<Void, Never>? { didSet { invalidateIdentityWork() } }
+    let phoneDiscovery = PhoneDiscovery()
+    private var otherEnrollmentPending = false
+    var enrollmentPending: Bool {
+        get { otherEnrollmentPending || phoneDiscovery.active != nil }
+        set {
+            phoneLink?.invalidatePhoneAdmissions()
+            otherEnrollmentPending = newValue
+        }
+    }
     /// The barrier this assistant is parked for (nil = not parked).
-    var upgradeParkedFor: String?
+    var upgradeParkedFor: String? {
+        didSet {
+            if upgradeParkedFor != nil {
+                phoneLink?.invalidatePhoneAdmissions()
+                settingsWriterStorage?.renameAdmission.invalidate()
+            }
+        }
+    }
     /// The default's coordinated `/upgrade`, running beside the poll loop
     /// (S2-12): `/status`, `/stop` and `/upgrade cancel` keep working.
-    var upgradeCoordinatorTask: Task<Void, Never>?
-    var upgradeStarting = false
+    var upgradeCoordinatorTask: Task<Void, Never>? { didSet { if upgradeCoordinatorTask != nil { invalidateIdentityWork() } } }
+    var upgradeStarting = false { didSet { if upgradeStarting { invalidateIdentityWork() } } }
     var ordinaryUpgradeRunning: Bool { upgradeStarting || upgradeCoordinatorTask != nil }
     /// Keep the poller on controls even during the standalone feed check,
     /// before the installer can close admission.
@@ -1682,20 +1727,26 @@ class ConversationManager: ObservableObject {
     var telegramBacklogEpoch: UInt64 = 0
     var telegramIngress = 0
     @TaskLocal static var telegramWipeOwner: ObjectIdentifier?
-    var upgradeRepairTask: Task<Void, Never>?
-    var upgradeWorkerClosing = false
+    var upgradeRepairTask: Task<Void, Never>? {
+        didSet { if upgradeRepairTask != nil { phoneLink?.invalidatePhoneAdmissions() } }
+    }
+    var upgradeWorkerClosing = false { didSet { updateDirectoryActivity() } }
     let upgradeShutdown = UpgradeShutdown()
-    var publicationCancellation: UpgradeCancelFlag?
+    var publicationCancellation: UpgradeCancelFlag? {
+        didSet { if publicationCancellation != nil { phoneLink?.invalidatePhoneAdmissions() } }
+    }
     var unleasedForTesting: (() -> [UnleasedInstances.Finding])?
     var upgradeHostWait: Task<Void, Never>?
     var upgradeReportTasks: [UUID: Task<Void, Never>] = [:]
-    var upgradeExecution: Task<Void, Never>?
+    var upgradeExecution: Task<Void, Never>? {
+        didSet { if upgradeExecution != nil { phoneLink?.invalidatePhoneAdmissions() } }
+    }
     var upgradeDelivery: Task<Void, Never>?
     var upgradeDeliveryAgain = false
     var upgradeStaging: (UpgradeSelection.Target, StagedUpgrade, UpgradeBarrier.Identity)?
     var upgradeExecutableForTesting: URL?
     var upgradeEventForTesting: ((String) async -> Void)?
-    weak var upgradeOwner: InstanceLease?
+    weak var upgradeOwner: InstanceLease? { didSet { invalidateIdentityWork() } }
     var pendingUpgradeCheck: Task<Void, Never>?
     var pendingUpgradeCheckID: String?
     var uncommittedUpgradeCheck: (id: String, generation: Int, attempt: Int, result: UpgradeObservation)?

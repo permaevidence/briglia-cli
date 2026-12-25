@@ -196,6 +196,9 @@ extension PhoneManagerLab {
                     && (KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) ?? "").isEmpty && manager.pairedPhoneEntries() == []
                     && latestBefore == appChat && manager.ambientAddress == telegramAddress && told,
                   "\(answer) pause \(manager.phoneLink?.snapshot().pause as Any) files \(phoneFilesPresent()) ambient \(manager.ambientAddress as Any)")
+        let everywhere = "for all assistants on this computer"
+        log.check("MZ1a the first assistant's reset says that it is for all assistants",
+                  answer.message.contains(everywhere) && telegram.delivered.contains { $0.contains(everywhere) }, "\(answer)")
         let mark = manager.phoneCarriersReleasedThrough
         log.check("MZ2 the reset released the messages phones sent before it: with no phone link to ask, the message is no longer held (a removal and a replacement of the stores may go on)",
                   mark != nil && old.timestamp <= (mark ?? .distantPast) && manager.phoneCarrierRemovalRefusal(of: [old]) == nil
@@ -212,6 +215,9 @@ extension PhoneManagerLab {
                     && manager.phoneCarrierRemovalRefusal(of: [old, later]) == ConversationManager.phoneNoAuthorityRefusal
                     && manager.phoneCarrierRemovalRefusal(of: [old]) == nil,
                   "without \(heldWithout)")
+        await manager.dropPhoneLinkWithoutKey()
+        log.check("MZ3a the phone link without a key can go, as after a restart (the next pairing, MZ4, makes it again)",
+                  manager.phoneLink == nil && manager.channels[.phone] == nil)
         await s6ResetClock(manager)
         await phone.simulator.stop()
         await s6ResetFailed()
@@ -545,7 +551,8 @@ extension PhoneChannelSelftest {
         let reset = menu.phoneAction("phone_reset", [:])
         log.check("ME8 a refusal of the assistant is said in the page's language when the page knows it, and in the assistant's words otherwise; a reset that was taken is said",
                   busyEN?.0 == false && busyIT?.0 == false && busyEN?.1 != busyIT?.1 && busyEN?.1?.contains("ENGLISH") == false
-                    && other?.1 == "ENGLISH-FROM-THE-ASSISTANT" && reset?.0 == true && assistant.requests.last?["action"] as? String == "reset",
+                    && other?.1 == "ENGLISH-FROM-THE-ASSISTANT" && reset?.0 == true && assistant.requests.last?["action"] as? String == "reset"
+                    && reset?.1?.contains("tutti gli assistenti") == true,
                   "\(String(describing: busyEN)) \(String(describing: busyIT)) \(String(describing: other))")
         await menuPhoneAuthority(log)
         await menuPhoneSwitch(log)

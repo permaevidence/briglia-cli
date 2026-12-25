@@ -244,6 +244,8 @@ enum QuickSetupTerminalBattery {
             let result = await QuickSetupFlow(menu: wf, options: options, secrets: secrets, io: script.io, system: system(w, g)).run()
             let o = script.out
             t.check("qs B: --yes completes with no question asked", result == .macStarting && !script.askedWhenForbidden && script.prompts.isEmpty, o)
+            t.check("qs B: without the arguments no assistant is chosen (a new installation is Bree)",
+                    w.applied.allSatisfy { $0["assistant"] == nil })
             t.check("qs B: --telegram-chat-id skips the /start wait (no scan)", w.scanCount == 0 && !o.contains("Waiting…") && w.snap.telegramChatId == chat)
             t.check("qs B: email skipped, FDA skipped with a note, tools skipped",
                     o.contains("– Email skipped") && o.contains("– Full Disk Access skipped (--yes).") && o.contains("– Media tools skipped (--no-tools).")
@@ -251,6 +253,36 @@ enum QuickSetupTerminalBattery {
             t.check("qs B: setup completes without Full Disk Access or tools (optional in quick setup)", g.finished)
             t.check("qs B: summary marks the skipped rows", o.contains("Full Disk Access ✖ · Keep awake ✔ · Media tools skipped") && o.contains("Email: not set"))
             await wf.shutdown()
+        }
+
+        // ── B2. The first assistant from the command line, and in the wizard.
+        do {
+            let w = freshWorld(t)
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript(forbidQuestions: true)
+            var options = QuickSetupOptions(name: "Dev", character: "Ginger", yes: true, telegramChatId: chat, noTools: true)
+            let secrets = QuickSetupSecrets(openRouter: good["openrouter"], telegram: good["telegram"], agentMail: nil)
+            _ = await QuickSetupFlow(menu: wf, options: options, secrets: secrets, io: script.io, system: system(w, Greetings())).run()
+            let saves = w.applied.filter { $0["assistant"] != nil }
+            t.check("qs B2: --character is saved once, with the user's name and without a question",
+                    saves.count == 1 && saves[0]["identity"] != nil && !script.askedWhenForbidden
+                    && saves[0]["assistant"] as? [String: String] == ["name": "Ginger", "character": "ginger"], "\(saves)")
+            options.assistantName = " Zenzero "
+            let both = try? QuickSetupFlow.assistantFields(options)
+            options.character = "dog"
+            let unknown = try? QuickSetupFlow.assistantFields(options)
+            t.check("qs B2: --assistant-name replaces the character's name; an unknown character is refused",
+                    both == ["character": "ginger", "assistant_name": "Zenzero"] && unknown == nil)
+            await wf.shutdown()
+
+            func ask(_ answers: [String]) -> (String, String) {
+                var left = answers
+                let chosen = SetupWizard.askAssistant(io: .init(read: { _ in left.isEmpty ? nil : left.removeFirst() }, write: { _ in }))
+                return (chosen.name, chosen.character.rawValue)
+            }
+            t.check("wizard: Enter twice is Bree", ask(["", ""]) == ("Bree", "bree"))
+            t.check("wizard: a character fills in its name; a wrong number is asked again", ask(["9", "2", ""]) == ("Ginger", "ginger"))
+            t.check("wizard: the name can be changed; an unusable one is asked again", ask(["hugo", "confirm", "Ugo"]) == ("Ugo", "hugo"))
         }
 
         // ── C. --yes with a refused key: stops at once, nothing else touched.

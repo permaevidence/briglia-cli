@@ -99,6 +99,8 @@ BREAKS = [
         '''            }
         }
         // Phone polish §1.4, enforcement point 3''')], PROVIDER),
+    ("B10b /model and /effort say done although nothing was saved", "P3 /model and /effort say so", [(S + "ConversationManager+ModelCommands.swift",
+        '            try? await sendText("✖ Could not save the change: \\(error.localizedDescription)")\n            return false\n', '            return true\n')], PROVIDER),
     # 0.2.80: the list is the latest of each family; the older ids are known, not listed.
     ("B11 list order: Astra before Sol", "chatgpt list (0.2.80): exactly the latest of each family", [(S + "ResponsesAdapter.swift",
         '        ("gpt-6.2-sol", "GPT-6.2 Sol"),\n        ("gpt-6.3-astra", "GPT-6.3 Astra"),', '        ("gpt-6.3-astra", "GPT-6.3 Astra"),\n        ("gpt-6.2-sol", "GPT-6.2 Sol"),')], TELEGRAM),

@@ -100,9 +100,9 @@ final class PhoneBlobs {
     /// Each host's last upload outcome in this run (doctor).
     private(set) var lastUpload: [String: (ok: Bool, at: Int64)] = [:]
 
-    init(directory: URL) {
+    init(directory: URL, confirmedEmpty: Bool = false) {
         self.directory = directory
-        records = load()
+        if !confirmedEmpty { records = load() }
     }
 
     var filesDirectory: URL { directory.appendingPathComponent(Self.filesDirectoryName) }
@@ -293,7 +293,8 @@ final class PhoneBlobs {
     /// holds an entry (nil: not known, nothing is done for that file).
     /// `presentOwer`: whether a phone that still owes that entry is present
     /// now (Codex S10 round 1, note 7: not merely any phone).
-    func tick(owes: (String) -> Bool?, presentOwer: (String) -> Bool, client: BlossomClient, now: @MainActor () -> Int64) async {
+    func tick(owes: (String) -> Bool?, presentOwer: (String) -> Bool, client: BlossomClient,
+              permission: (String) -> PhonePermission? = { _ in nil }, now: @MainActor () -> Int64) async {
         guard !deleting, case .known(let list) = records else { return }
         deleting = true
         defer { deleting = false }
@@ -353,10 +354,13 @@ final class PhoneBlobs {
             _ = update(record.sha) { $0.reuploadedAt = nowMS }
             // The same hosts: the description names their URLs.
             for host in Set(current.uploads.filter { $0.accepted }.map { $0.host }).sorted() {
+                guard presentOwer(record.mid) else { break }
+                var uploader = client
+                uploader.permission = permission(record.mid)
                 var entropy = SystemEntropy()
                 let key = LinkSecretKey.generate(entropy: &entropy)
                 guard update(record.sha, { $0.uploads.append(Upload(host: host, key: LinkHex.encode(key.secretBytes()), at: nowMS, accepted: false, gone: false)) }) else { break }
-                if case .success = await client.upload([UInt8](bytes), sha256Hex: record.sha, to: host, secret: key, now: nowMS / 1_000) {
+                if case .success = await uploader.upload([UInt8](bytes), sha256Hex: record.sha, to: host, secret: key, now: nowMS / 1_000) {
                     reuploads += 1
                     _ = update(record.sha) { item in
                         if let index = item.uploads.lastIndex(where: { $0.host == host }) { item.uploads[index].accepted = true }

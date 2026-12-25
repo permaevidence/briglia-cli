@@ -73,7 +73,7 @@ actor FileDescriptionService {
         loadIfNeeded()
         cache[filename] = description
         persist()
-        print("[FileDescriptionService] Saved description for \(filename): \(description.prefix(50))...")
+        print("[FileDescriptionService] Saved a description for a \(LogText.kind(filename)) (\(LogText.size(description)))")
     }
 
     /// Get description for a file
@@ -93,7 +93,7 @@ actor FileDescriptionService {
         loadIfNeeded()
         for (filename, description) in descriptions {
             cache[filename] = description
-            print("[FileDescriptionService] Saved description for \(filename): \(description.prefix(50))...")
+            print("[FileDescriptionService] Saved a description for a \(LogText.kind(filename)) (\(LogText.size(description)))")
         }
         persist()
     }

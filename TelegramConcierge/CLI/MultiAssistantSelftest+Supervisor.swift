@@ -62,6 +62,8 @@ extension ProfileHarness {
         Thread.sleep(forTimeInterval: 2)
         check("supervisor: an assistant stopped on purpose is not restarted",
               stayed && liveAssistants(extraLeaseDir("sup")).isEmpty, stop.out + String(sup.output.suffix(600)))
+        check("supervisor: it stays off for every later start too, until it is turned on",
+              registryDoc()?.record("sup")?.autostart == false && registryDoc()?.record("sup")?.state == "active")
         // The supervisor dies: its children keep running and logging.
         let defaultPid = liveAssistants(defaultMembers).first?.sidecar?.pid
         sup.kill(SIGKILL)
@@ -73,6 +75,7 @@ extension ProfileHarness {
         check("supervisor: after the supervisor dies its children keep running and logging to their own files",
               liveAssistants(defaultMembers).first?.sidecar?.pid == defaultPid && defaultPid != nil && after > before,
               "pid \(String(describing: defaultPid)) log \(before)→\(after)")
+        try? AssistantControl.setAutostart("sup", true, registryPaths: regPaths)
         // A new supervisor sees them as running elsewhere; SIGTERM stops only its own children.
         guard let sup2 = startChild(["daemon", "--all"], extraEnv: seams) else { return }
         check("supervisor: a new supervisor leaves the orphaned daemon alone (running elsewhere)",
@@ -84,7 +87,11 @@ extension ProfileHarness {
         check("supervisor: SIGTERM stops its children (group SIGTERM, grace, SIGKILL) and exits 0",
               exit == 0 && liveAssistants(extraLeaseDir("sup")).isEmpty && supPid.map { kill($0, 0) != 0 } == true,
               "\(String(describing: exit)) \(sup2.output.suffix(400))")
-        _ = run(["profiles", "stop", "default"])
-        check("supervisor: cleanup — no assistant left running", liveAssistants(defaultMembers).isEmpty)
+        let refused = run(["profiles", "stop", "default"])
+        check("supervisor: `profiles stop default` stops nothing and says where the first assistant is stopped",
+              refused.status == 1 && (refused.out.contains("its own menu") || refused.out.contains("dal suo menu"))
+                && liveAssistants(defaultMembers).first?.sidecar?.pid == defaultPid, refused.out)
+        if let defaultPid { kill(defaultPid, SIGTERM) }
+        check("supervisor: cleanup — no assistant left running", until(30) { liveAssistants(defaultMembers).isEmpty })
     }
 }

@@ -152,7 +152,10 @@ enum ProviderProfiles {
     }
 
     static func activeProfile() -> Profile? {
-        value(activeProfileKey).flatMap(Profile.init(rawValue:))
+        // Use the effective route. Inside a settings capture, keep the
+        // dependency on this field alone and honor the capture's edits.
+        if SettingsCapture.current != nil { return value(activeProfileKey).flatMap(Profile.init(rawValue:)) }
+        return ProviderServers.activeProfileRaw(KeychainHelper.loadSnapshot()).flatMap(Profile.init(rawValue:))
     }
 
     /// Whether a profile has enough saved state to be hopped to.
@@ -283,14 +286,6 @@ enum ProviderProfiles {
 
     // MARK: Writes
 
-    private static func setOptional(_ key: String, _ newValue: String?) throws {
-        if let newValue, !newValue.isEmpty {
-            try KeychainHelper.save(key: key, value: newValue)
-        } else {
-            try KeychainHelper.delete(key: key)
-        }
-    }
-
     /// Save a full profile configuration (wizard path). Does NOT activate.
     /// One atomic batch write — a failure saves nothing.
     static func saveProfile(
@@ -380,6 +375,23 @@ enum ProviderProfiles {
     /// flag, and active-profile marker commit as ONE atomic batch write, so
     /// a storage failure activates nothing — never a half-switch.
     static func activate(_ profile: Profile) throws {
+        if ProviderAccounts.enabled, SettingsCapture.current == nil, profile != .chatgpt {
+            // The profile can change between any two loads, even without
+            // another local writer (a rotation by the first assistant).
+            // Assemble the selection on one image and compare it under
+            // both locks before publishing any runtime slots.
+            let before = try KeychainHelper.strictSnapshot()
+            let box = SettingsCaptureBox(base: before)
+            try SettingsCapture.$current.withValue(box) { try activate(profile) }
+            let after = box.snapshot()
+            try KeychainHelper.transaction { store in
+                guard store == before else {
+                    throw ProviderAccounts.Failure("Provider settings changed. Choose the provider again.")
+                }
+                store = after
+            }
+            return
+        }
         if profile == .custom, let raw = value(customProtocolKey), ProviderWireProtocol(rawValue: raw) == nil {
             throw ResponsesFailure.malformed("unsupported explicit custom protocol")
         }
@@ -473,7 +485,7 @@ enum ProviderProfiles {
         var message: String {
             switch self {
             case .notConfigured(let profile):
-                return "\(profile.displayName) is not configured yet — run `briglia setup` (step 1) to add it."
+                return "\(profile.displayName) is not configured yet — run `\(AssistantProfile.commandPrefix) setup` (step 1) to add it."
             case .lastProvider(let why):
                 return why
             }
@@ -488,13 +500,13 @@ enum ProviderProfiles {
 
     // MARK: /model + /effort mirrors
 
-    /// Mirror a `/model` switch into the active profile so hopping away and
-    /// back restores it. The runtime-slot write stays in the command handler
-    /// (it already existed); this records the durable per-profile memory.
+    /// What a `/model` switch also changes in the active profile, so hopping
+    /// away and back restores it. The command saves it together with the
+    /// runtime slots: both or neither.
     /// `textOnly` is passed only when the switch determined it (OpenCode
     /// catalog match); nil leaves the remembered state untouched.
-    static func recordModelChange(_ model: String, textOnly: Bool?) {
-        guard let profile = activeProfile() else { return }
+    static func modelChange(_ model: String, textOnly: Bool?) -> [String: String?] {
+        guard let profile = activeProfile() else { return [:] }
         let modelKey: String
         let textOnlyKey: String
         switch profile {
@@ -510,15 +522,14 @@ enum ProviderProfiles {
         case .custom: modelKey = customModelKey; textOnlyKey = customTextOnlyKey
         case .local: modelKey = KeychainHelper.lmStudioModelKey; textOnlyKey = localTextOnlyKey
         }
-        try? KeychainHelper.save(key: modelKey, value: model)
-        if let textOnly {
-            try? KeychainHelper.save(key: textOnlyKey, value: textOnly ? "true" : "false")
-        }
+        var changes: [String: String?] = [modelKey: model]
+        if let textOnly { changes[textOnlyKey] = textOnly ? "true" : "false" }
+        return changes
     }
 
-    /// Mirror an `/effort` change into the active profile (nil = cleared).
-    static func recordEffortChange(_ effort: String?) {
-        guard let profile = activeProfile() else { return }
+    /// The same for `/effort` (nil = cleared).
+    static func effortChange(_ effort: String?) -> [String: String?] {
+        guard let profile = activeProfile() else { return [:] }
         let key: String
         switch profile {
         case .chatgpt where value(ChatGPTRoute.routeKey) == "siwc": key = ChatGPTRoute.siwcEffortKey
@@ -527,9 +538,9 @@ enum ProviderProfiles {
         case .opencode: key = opencodeReasoningEffortKey
         case .openrouter: key = KeychainHelper.openRouterReasoningEffortKey
         case .custom: key = customReasoningEffortKey
-        case .local: return
+        case .local: return [:]
         }
-        try? setOptional(key, effort)
+        return [key: effort]
     }
 
     // MARK: Migration
@@ -540,7 +551,9 @@ enum ProviderProfiles {
     /// A fresh install (no stored llm_provider) is left unmigrated — the
     /// wizard creates its first profile explicitly.
     static func ensureMigrated() {
-        migrateActiveProfile()
+        // In multi mode the account projection already performed safe
+        // inference. Do not retry an ambiguous legacy endpoint outside it.
+        if !ProviderAccounts.enabled { migrateActiveProfile() }
         // Named servers (2026-09-25): fold the local-server / custom-endpoint
         // carriers into the server list (first run: one named server each).
         ProviderServers.reconcileStored()
@@ -552,7 +565,8 @@ enum ProviderProfiles {
     }
 
     static func migrateActiveProfile() {
-        guard activeProfile() == nil else { return }
+        // Only a saved selection (or one in this overlay) completes migration.
+        guard value(activeProfileKey).flatMap(Profile.init(rawValue:)) == nil else { return }
         // fromStoredValue silently defaults to .lmStudio — read raw so an
         // absent key (fresh install) is distinguishable from a real choice.
         guard let rawProvider = value(KeychainHelper.llmProviderKey),

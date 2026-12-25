@@ -1,0 +1,48 @@
+{
+ "note": "0.2.87: background commands can be waited for again and again, up to 240 seconds each, and repeated checks are paced. Plain text of the bash and bash_manage tools; none of it needs JSON escaping. The recorded requests are the main agent's, so the subagent texts only occur in the Swift source.",
+ "main": [
+  {
+   "tool": "bash",
+   "before": "- Managed command: set wait_seconds 1-120. If the wait expires",
+   "after": "- Managed command: set wait_seconds 1-240. If the wait expires"
+  },
+  {
+   "tool": "bash",
+   "before": "(0-120; values above 120 clamp to 120). If the job is still running when the wait ends, you get a handle",
+   "after": "(0-240; values above 240 clamp to 240). If the job is still running when the wait ends, you get a handle"
+  },
+  {
+   "tool": "bash_manage",
+   "before": "- wait: wait 1-120 seconds for settlement. Use only when",
+   "after": "- wait: wait 1-240 seconds for settlement. Use only when"
+  },
+  {
+   "tool": "bash_manage",
+   "before": "Only one wait may time out per handle in a turn. Explicit waits share a 120-second wall-clock window per turn — implicit default waits (calls without wait_seconds) never count. An expired window refuses waits but still returns an immediate snapshot.",
+   "after": "You can wait again as often as needed. One wait lasts at most 240 seconds, because most providers drop the prompt cache about 5 minutes after the last request. Wait instead of checking again and again: from the third check with nothing new, an answer comes at most once a minute. If several waits bring nothing new, check whether the command is stuck, then decide: keep waiting, stop it and try another way, or tell the user."
+  },
+  {
+   "tool": "bash_manage",
+   "before": "For wait: seconds to wait for settlement (1-120).",
+   "after": "For wait: seconds to wait for settlement (1-240)."
+  }
+ ],
+ "subagent": [
+  {
+   "before": "- Set wait_seconds 1-120 to wait without killing.",
+   "after": "- Set wait_seconds 1-240 to wait without killing."
+  },
+  {
+   "before": "(0-120; values above 120 clamp to 120). If the job is still running when the wait ends, you get a private handle",
+   "after": "(0-240; values above 240 clamp to 240). If the job is still running when the wait ends, you get a private handle"
+  },
+  {
+   "before": "- wait: wait 1-120 seconds for settlement; waiting never kills the job.",
+   "after": "- wait: wait 1-240 seconds for settlement; waiting never kills the job."
+  },
+  {
+   "before": "Explicit waits share the turn's 120-second window (implicit default waits never count), and a handle refuses another wait after one timeout in the same turn.",
+   "after": "You can wait again as often as needed; one wait lasts at most 240 seconds. Wait instead of checking again and again: from the third check with nothing new, an answer comes at most once a minute. If several waits bring nothing new, check whether the command is stuck, then decide: keep waiting, stop it and try another way, or report it."
+  }
+ ]
+}

@@ -49,6 +49,7 @@ struct SIWCSelftest: AsyncParsableCommand {
     func run() async throws {
         AdaCLI.prepareIO()
         guard adaCLIVersion.hasSuffix("-dev") else { throw ValidationError("Development build required") }
+        if only == "shared-switch", AssistantProfile.isExtra { try Self.restartedWork(); return }
         if let worker { try await Self.refreshWorker(URL(fileURLWithPath: worker)); return }
         if telegramChild {
             guard (ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] ?? "").contains("/tg-") else {
@@ -122,8 +123,11 @@ struct SIWCSelftest: AsyncParsableCommand {
             // 0.2.80: the genuine signal cases, each signal armed once in the
             // process (Linux runs this in a fresh process); asked for only.
             ("attempt-signals", Self.attemptSignalTests),
+            ("shared-switch", Self.sharedSwitchTests),
+            ("account-choice", Self.accountChoiceTests),
+            ("menu-account", Self.menuAccountTests),
         ]
-        let askedOnly: Set<String> = ["attempt-signals"]
+        let askedOnly: Set<String> = ["attempt-signals", "shared-switch", "account-choice", "menu-account"]
         for (name, group) in groups where only == nil ? !askedOnly.contains(name) : only == name {
             print("— \(name)")
             SIWCFence.shared.resetForTests()

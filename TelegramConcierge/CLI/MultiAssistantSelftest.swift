@@ -23,6 +23,28 @@ struct MultiAssistantSelftest: ParsableCommand {
 
     func run() throws {
         let h = try ProfileHarness(only: only)
+        if h.only == "ordinary-shared-read", h.section("ordinary-shared-read") {
+            defer { try? FileManager.default.removeItem(at: h.root) }
+            try h.ordinarySharedReadSection()
+            print("\n\(h.total - h.failures)/\(h.total) multi-assistant checks passed")
+            if h.failures > 0 { throw ExitCode(1) }
+            return
+        }
+        if h.only == "ordinary-host-read", h.section("ordinary-host-read") {
+            defer { try? FileManager.default.removeItem(at: h.root) }
+            try h.ordinaryHostReadSection()
+            print("\n\(h.total - h.failures)/\(h.total) multi-assistant checks passed")
+            if h.failures > 0 { throw ExitCode(1) }
+            return
+        }
+        if h.only == "ordinary-status-read", h.section("ordinary-status-read") {
+            // This direct fixture creates no children or preference domains.
+            defer { try? FileManager.default.removeItem(at: h.root) }
+            try h.ordinaryStatusReadSection()
+            print("\n\(h.total - h.failures)/\(h.total) multi-assistant checks passed")
+            if h.failures > 0 { throw ExitCode(1) }
+            return
+        }
         defer { h.cleanup() }
         // Run before cleanup (defers unwind in reverse): first no test daemon
         // may outlive the harness, then every extra's preference domain goes.
@@ -41,6 +63,38 @@ struct MultiAssistantSelftest: ParsableCommand {
         if h.section("restartargv") { h.restartArgvSection() }
         if h.section("siwc") { h.siwcSection() }
         if h.section("setupwipe") { h.setupWipeSection() }
+        if h.section("services") {
+            let services = try ProfileHarness(only: "services")
+            defer { services.cleanup() }
+            defer { services.purgeProfileDomains() }
+            do { try services.servicesSection() }
+            catch { services.check("service fixture completed", false) }
+            h.total += services.total
+            h.failures += services.failures
+        }
+        if h.section("accounts") {
+            for part in 0..<3 {
+                let accounts = try ProfileHarness(only: "accounts")
+                defer { accounts.cleanup() }
+                defer { accounts.purgeProfileDomains() }
+                do {
+                    switch part {
+                    case 0: try accounts.freshProviderAccountsSection()
+                    case 1: try accounts.providerAccountsSection()
+                    default: try accounts.serverAddressSection()
+                    }
+                } catch { accounts.check("account fixture completed", false) }
+                h.total += accounts.total
+                h.failures += accounts.failures
+            }
+        }
+        if h.only == nil || h.only == "supervisor" { h.extrasRunnerSection() }
+        if h.only == nil || h.only == "supervisor" { h.extrasAPISection() }
+        if h.only == nil || h.only == "supervisor" { h.runnerHandoverSection() }
+        if h.only == nil || h.only == "supervisor" { h.commandsSection() }
+        if h.section("ordinary-runner") { h.ordinaryRunnerSection() }
+        if h.only == "ordinary-worker-locks", h.section("ordinary-worker-locks") { h.ordinaryWorkerLocksSection() }
+        if h.only == "assistants-upgrade-restart", h.section("assistants-upgrade-restart") { h.assistantsUpgradeRestartSection() }
         print("\n\(h.total - h.failures)/\(h.total) multi-assistant checks passed")
         if h.failures > 0 { throw ExitCode(1) }
     }

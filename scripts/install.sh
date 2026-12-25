@@ -17,7 +17,8 @@ if ! command -v swift >/dev/null 2>&1; then
 fi
 
 echo "Building Briglia CLI (release)…"
-swift build -c release
+# Without debug information (-gnone): the compiler needs far less memory.
+swift build -c release -Xswiftc -gnone
 
 BIN=".build/release/briglia"
 # SwiftPM puts bundled resources (skills, MCP bundles, toolchain scripts)

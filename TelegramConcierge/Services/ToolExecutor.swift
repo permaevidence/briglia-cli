@@ -207,7 +207,7 @@ actor ToolExecutor {
 
     // MARK: - Bash wait policy (BASH_V2_PLAN §9)
 
-    private var bashWaitLedger = BashWaitLedger()
+    var bashWaitLedger = BashWaitLedger()
     /// The working directory of the GPT run's last bash command, when it is
     /// certain (the apply_patch relative-path hint, GPT_APPLY_PATCH_PLAN D2);
     /// nil once a command may have changed directory. Per run (pre-release
@@ -221,7 +221,7 @@ actor ToolExecutor {
     /// Admissions preflighted for the current tool round, keyed by call id.
     private var pendingWaitAdmissions: [String: BashWaitLedger.Admission] = [:]
 
-    /// New run, fresh wait window and repeat-timeout guards.
+    /// New run: earlier checks no longer count.
     func resetBashWaitLedger() {
         bashWaitLedger = BashWaitLedger()
         pendingWaitAdmissions.removeAll()
@@ -232,18 +232,14 @@ actor ToolExecutor {
     /// admission for calls executed outside executeParallel.
     func consumeWaitAdmission(callId: String, handle: String, requestedSeconds: Double) -> BashWaitLedger.Admission {
         if let pre = pendingWaitAdmissions.removeValue(forKey: callId) { return pre }
-        return bashWaitLedger.admit(handle: handle, requestedSeconds: requestedSeconds)
-    }
-
-    func recordBashWaitTimeout(handle: String) {
-        bashWaitLedger.recordWaitTimeout(handle: handle)
+        return BashWaitLedger.admit(requestedSeconds: requestedSeconds)
     }
 
     /// Deterministic same-round wait admissions (BASH_V2_PLAN §9.3): decide
     /// in assistant tool-call order BEFORE the task group launches, so
-    /// concurrent execution can't reorder ledger decisions. Waits on
-    /// different handles may run concurrently (they share one turn window);
-    /// only the FIRST wait per handle in a round is accepted.
+    /// concurrent execution can't reorder them. Waits on different handles
+    /// may run concurrently; only the FIRST wait per handle in a round is
+    /// accepted.
     private func preflightBashWaits(_ calls: [ToolCall]) {
         // Admissions are keyed by call id and consumed at execution; a call
         // that errors out before consuming (e.g. rejected non-integer
@@ -274,8 +270,7 @@ actor ToolExecutor {
             }
             if name == "bash" {
                 guard let w = intArg("wait_seconds"), w > 0 else { continue }
-                pendingWaitAdmissions[call.id] = bashWaitLedger.admit(
-                    handle: "start:\(call.id)",
+                pendingWaitAdmissions[call.id] = BashWaitLedger.admit(
                     requestedSeconds: Double(min(w, BashTools.maxWaitSeconds)))
             } else {
                 guard (obj["mode"] as? String) == "wait",
@@ -289,7 +284,7 @@ actor ToolExecutor {
                         reason: "duplicate wait on \(handle) in this tool round — only the first wait per handle is accepted")
                 } else {
                     handlesThisRound.insert(handle)
-                    pendingWaitAdmissions[call.id] = bashWaitLedger.admit(handle: handle, requestedSeconds: w)
+                    pendingWaitAdmissions[call.id] = BashWaitLedger.admit(requestedSeconds: w)
                 }
             }
         }
@@ -1618,7 +1613,64 @@ actor ToolExecutor {
         }
 
         let action = args.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let mode = args.mode, mode != "custom" {   // custom is the default: no refusal where it changes nothing
+            guard ["set", "test", "update"].contains(action), args.externalTrigger != true,
+                  WatcherDetector.Mode(rawValue: mode) != nil,
+                  action != "set" || args.script?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+                return jsonObjectString(["error": "mode requires a scripted set/test/update. See action=docs."])
+            }
+        }
         switch action {
+        case "docs":
+            return jsonObjectString(["guide": WatcherDetector.guide])
+        case "inspect":
+            guard let id = args.reminderId.flatMap(UUID.init(uuidString:)),
+                  let row = await ReminderService.shared.reminder(withId: id),
+                  row.isScripted || row.isExternal else {
+                return jsonObjectString(["error": "Provide a watcher's reminder_id."])
+            }
+            let iso = ISO8601DateFormatter()
+            var info: [String: Any] = [
+                "reminder_id": id.uuidString,
+                "mode": row.isExternal ? "external" : (row.detector?.mode.rawValue ?? "custom"),
+                "status": row.isImportQuarantined ? "quarantined" : (row.isPaused ? "paused" : "active"),
+                "notify": row.notifyMode ?? "main",
+                "telemetry": (row.telemetry ?? WatcherTelemetry()).summaryLine(isScripted: row.isScripted)
+            ]
+            if row.isScripted {
+                info["consecutive_failures"] = row.consecutiveFailures ?? 0
+                info["manually_paused"] = row.manuallyPaused == true
+                info["recurrence"] = row.recurrence?.description
+                if !row.isPaused { info["next_check"] = iso.string(from: row.triggerDate) }
+                info["last_check"] = row.lastWatchCheck.map { iso.string(from: $0) }
+                info["last_success"] = row.lastWatchSuccess.map { iso.string(from: $0) }
+                info["last_sample_count"] = row.lastObservedCount
+                info["source_freshness"] = "not verified by the scheduler"
+            }
+            return jsonObjectString(info)
+        case "test", "update", "pause":
+            guard turnTriggeredByUserText else {
+                return jsonObjectString(["error": "action='\(action)' only works in a turn the user started by typing a message (not from ambient triggers or subagents). Ask the user to request it directly, then do it in that turn."])
+            }
+            let id = args.reminderId.flatMap(UUID.init(uuidString:))
+            guard id != nil || (action == "test" && args.reminderId == nil),
+                  args.externalTrigger != true, args.recurrence == nil, args.triggerDatetime == nil,
+                  args.prompt == nil, args.notify == nil, args.triageInstructions == nil,
+                  args.triageModel == nil, args.deleteAfterFire != true, args.daysOfWeek == nil,
+                  action != "pause" || args.script == nil else {
+                return jsonObjectString(["error": "Use reminder_id for an existing watcher. Only the script can be replaced; see docs."])
+            }
+            do {
+                if action == "pause", let id {
+                    try await ReminderService.shared.manualPause(id)
+                    return jsonObjectString(["success": true, "paused": id.uuidString])
+                }
+                let result = try await ReminderService.shared.candidate(
+                    source: args.script, id: id, mode: args.mode, update: action == "update")
+                return jsonObjectString(["success": true, "message": MarkerNeutralizer.escape(result)])
+            } catch {
+                return jsonObjectString(["error": MarkerNeutralizer.escape(error.localizedDescription)])
+            }
         case "set":
             if args.externalTrigger == true {
                 // External-trigger watcher: no schedule, no script. Same
@@ -1734,6 +1786,7 @@ actor ToolExecutor {
                         recurrence: scriptRecurrence,
                         scriptSource: scriptSource,
                         deleteAfterFire: args.deleteAfterFire == true,
+                        detector: args.mode.flatMap(WatcherDetector.Mode.init(rawValue:)).map { WatcherDetector(mode: $0) },
                         notifyMode: routing.mode,
                         triageInstructions: routing.instructions,
                         triageModelLane: groupLane.lane
@@ -1741,7 +1794,7 @@ actor ToolExecutor {
                     reminder = created.reminder
                     seedWarning = created.seedOutputWarning
                 } catch {
-                    return jsonObjectString(["error": "Registration rejected. \(error.localizedDescription)"])
+                    return jsonObjectString(["error": MarkerNeutralizer.escape("Registration rejected. \(error.localizedDescription)")])
                 }
             } else {
                 if args.notify != nil || args.triageInstructions != nil || args.triageModel != nil {
@@ -1761,7 +1814,11 @@ actor ToolExecutor {
                 message += " (recurring: \(rec.description))"
             }
             if reminder.isScripted {
-                message += ". Check script validated (seed run + silent run) and attached: it fires only when it prints output."
+                if let detector = reminder.detector {
+                    message += ". \(detector.mode.rawValue) baseline recorded and second sample validated. Source freshness not guaranteed."
+                } else {
+                    message += ". Check script validated (seed run + silent run) and attached: it fires only when it prints output."
+                }
                 if let seedWarning {
                     message += " \(seedWarning)"
                 }
@@ -1859,6 +1916,9 @@ actor ToolExecutor {
                         if reminder.isImportQuarantined {
                             entryFields.append("\"import_quarantined\": true")
                             entryFields.append("\"paused_note\": \"Quarantined by a Mind import — this script was never approved on this installation, so action='resume' refuses. Only the user can re-arm it, by typing /resumewatcher \(reminder.id.uuidString) themselves.\"")
+                        } else if reminder.manuallyPaused == true {
+                            entryFields.append("\"manually_paused\": true")
+                            entryFields.append("\"paused_note\": \"Paused because the user asked — not checking. Resume only if the user asks for it.\"")
                         } else {
                             entryFields.append("\"paused_note\": \"Watcher paused after repeated script failures — not checking. Re-arm with action='resume' if the cause was transient, or delete it.\"")
                         }
@@ -1958,7 +2018,7 @@ actor ToolExecutor {
                   let uuid = UUID(uuidString: reminderId) else {
                 return #"{"error":"For action 'resume', provide reminder_id (the paused watcher's UUID)."}"#
             }
-            switch await ReminderService.shared.resumeScriptedReminder(id: uuid) {
+            switch await ReminderService.shared.resumeScriptedReminder(id: uuid, userInitiated: turnTriggeredByUserText) {
             case .success(let nextCheck):
                 let dateFormatter = DateFormatter()
                 dateFormatter.dateStyle = .medium
@@ -2042,7 +2102,7 @@ actor ToolExecutor {
             }
 
         default:
-            return #"{"error":"Invalid action. Supported actions: set, list, delete, resume, update_triage"}"#
+            return #"{"error":"Supported: set, list, delete, docs, inspect, test, update, pause, resume, update_triage"}"#
         }
     }
     // MARK: - Calendar Tool (agentmail provider)
@@ -2715,6 +2775,7 @@ struct ManageRemindersArguments: Codable {
     let deleteAll: Bool?
     let deleteRecurring: Bool?
     let script: String?
+    let mode: String?
     let deleteAfterFire: Bool?
     let externalTrigger: Bool?
     let notify: String?
@@ -2732,6 +2793,7 @@ struct ManageRemindersArguments: Codable {
         case deleteAll = "delete_all"
         case deleteRecurring = "delete_recurring"
         case script
+        case mode
         case deleteAfterFire = "delete_after_fire"
         case externalTrigger = "external_trigger"
         case notify
@@ -2749,6 +2811,7 @@ struct ManageRemindersArguments: Codable {
         deleteAll = try container.decodeIfPresent(Bool.self, forKey: .deleteAll)
         deleteRecurring = try container.decodeIfPresent(Bool.self, forKey: .deleteRecurring)
         script = try container.decodeIfPresent(String.self, forKey: .script)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode)
         deleteAfterFire = try container.decodeIfPresent(Bool.self, forKey: .deleteAfterFire)
         externalTrigger = try container.decodeIfPresent(Bool.self, forKey: .externalTrigger)
         notify = try container.decodeIfPresent(String.self, forKey: .notify)
@@ -3249,33 +3312,6 @@ extension ToolExecutor {
         return StoragePaths.dataRoot.appendingPathComponent("images", isDirectory: true)
     }
 
-    private func configuredGeminiImagePricing() -> GeminiImagePricing {
-        func configuredRate(for key: String, defaultValue: Double) -> Double {
-            guard let rawValue = KeychainHelper.load(key: key),
-                  let parsedValue = Double(rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  parsedValue.isFinite,
-                  parsedValue >= 0 else {
-                return defaultValue
-            }
-            return parsedValue
-        }
-
-        return GeminiImagePricing(
-            inputCostPerMillionTokensUSD: configuredRate(
-                for: KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey,
-                defaultValue: GeminiImagePricing.default.inputCostPerMillionTokensUSD
-            ),
-            outputTextCostPerMillionTokensUSD: configuredRate(
-                for: KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey,
-                defaultValue: GeminiImagePricing.default.outputTextCostPerMillionTokensUSD
-            ),
-            outputImageCostPerMillionTokensUSD: configuredRate(
-                for: KeychainHelper.geminiImageOutputImageCostPerMillionTokensUSDKey,
-                defaultValue: GeminiImagePricing.default.outputImageCostPerMillionTokensUSD
-            )
-        )
-    }
-
     private func promptWithSourceImageRole(_ role: String?, prompt: String) -> String {
         let normalizedRole = role?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3351,13 +3387,12 @@ extension ToolExecutor {
             }
         }
         
-        let provider = ImageGenerationProvider.fromStoredValue(
-            KeychainHelper.load(key: KeychainHelper.imageGenerationProviderKey)
-        )
+        let settings = KeychainHelper.loadSnapshot()
+        let provider = ImageGenerationProvider.fromStoredValue(settings[KeychainHelper.imageGenerationProviderKey])
         // Same decision as the schema (AvailableTools.generateImage): an
         // OpenAI image key keeps its path; without one, a saved OpenRouter
         // key renders through OpenRouter's Image API (GPT Image 2.5).
-        let backend = MediaRouting.imageBackend
+        let backend = MediaRouting.imageBackend(stored: settings)
         let requestedSize = args.size?.trimmingCharacters(in: .whitespacesAndNewlines)
         
         do {
@@ -3368,7 +3403,7 @@ extension ToolExecutor {
 
             switch backend {
             case .openRouter:
-                let openRouterKey = (KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "")
+                let openRouterKey = (settings[KeychainHelper.openRouterApiKeyKey] ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !openRouterKey.isEmpty else {
                     return ToolResultMessage(toolCallId: call.id, content: "{\"error\": \"OpenRouter API key is not configured. Add it with briglia menu.\"}")
@@ -3393,12 +3428,12 @@ extension ToolExecutor {
                 providerName = "OpenRouter (GPT Image 2.5)"
 
             case .gemini:
-                guard let geminiApiKey = KeychainHelper.load(key: KeychainHelper.geminiApiKeyKey),
+                guard let geminiApiKey = settings[KeychainHelper.geminiApiKeyKey],
                       !geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     // A saved OpenAI image key with Gemini selected keeps Gemini
                     // (MediaRouting rule 1), so only a Google key helps there;
                     // otherwise nothing serves images and either key would.
-                    let openAIImageKeySaved = !(KeychainHelper.load(key: KeychainHelper.openAIImageApiKeyKey) ?? "")
+                    let openAIImageKeySaved = !(settings[KeychainHelper.openAIImageApiKeyKey] ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     return ToolResultMessage(toolCallId: call.id, content: openAIImageKeySaved
                         ? "{\"error\": \"Gemini API key is not configured. Please add your Google API key in Settings.\"}"
@@ -3416,13 +3451,7 @@ extension ToolExecutor {
                     )
                 }
 
-                let configuredModel = (KeychainHelper.load(key: KeychainHelper.geminiImageModelKey) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                await GeminiImageService.shared.configure(
-                    apiKey: geminiApiKey,
-                    model: configuredModel.isEmpty ? GeminiImagePricing.defaultModel : configuredModel,
-                    pricing: configuredGeminiImagePricing()
-                )
+                if !ProviderAccounts.enabled { await GeminiImageService.shared.configure(settings: settings) }
                 imageResult = try await GeminiImageService.shared.generateImage(
                     prompt: args.prompt,
                     sourceImageData: sourceImageData,
@@ -3432,7 +3461,7 @@ extension ToolExecutor {
                 resolvedImageSize = geminiImageSize?.rawValue ?? "default"
 
             case .openAI:
-                guard let openAIAPIKey = KeychainHelper.load(key: KeychainHelper.openAIImageApiKeyKey),
+                guard let openAIAPIKey = settings[KeychainHelper.openAIImageApiKeyKey],
                       !openAIAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return ToolResultMessage(toolCallId: call.id, content: "{\"error\": \"No key for image generation: add an OpenRouter or OpenAI key in briglia menu (Voice & images).\"}")
                 }
@@ -3451,14 +3480,7 @@ extension ToolExecutor {
                 let openAIPrompt = sourceImageData == nil
                     ? args.prompt
                     : promptWithSourceImageRole(args.sourceImageRole, prompt: args.prompt)
-                await OpenAIImageService.shared.configure(
-                    apiKey: openAIAPIKey,
-                    model: KeychainHelper.load(key: KeychainHelper.openAIImageModelKey),
-                    preciseModel: KeychainHelper.load(key: KeychainHelper.openAIImagePreciseModelKey),
-                    quality: KeychainHelper.load(key: KeychainHelper.openAIImageQualityKey),
-                    outputFormat: KeychainHelper.load(key: KeychainHelper.openAIImageOutputFormatKey),
-                    moderation: KeychainHelper.load(key: KeychainHelper.openAIImageModerationKey)
-                )
+                if !ProviderAccounts.enabled { await OpenAIImageService.shared.configure(settings: settings) }
                 let openAIResult = try await OpenAIImageService.shared.generateImage(
                     prompt: openAIPrompt,
                     sourceImageData: sourceImageData,
@@ -3742,7 +3764,7 @@ extension ToolExecutor {
         var outputProblem: String? = nil
         
         // PRIMARY: Use Shortcuts Events (AppleScript), which is working on this machine.
-        print("[ToolExecutor] Starting shortcut '\(shortcutName)' via AppleScript Shortcuts Events")
+        print("[ToolExecutor] Starting a shortcut via AppleScript Shortcuts Events")
         let appleScriptPrimary = await runShortcutViaAppleScript(name: shortcutName, input: args.input, timeoutSeconds: timeoutSeconds)
         exitCode = appleScriptPrimary.exitCode
         
@@ -3761,7 +3783,7 @@ extension ToolExecutor {
                 normalizedAppleScriptError.contains("error -10004")
             
             if !appleScriptPrimary.errorText.isEmpty {
-                print("[ToolExecutor] AppleScript primary error: \(appleScriptPrimary.errorText.prefix(500))")
+                print("[ToolExecutor] AppleScript primary error: \(LogText.reason(appleScriptPrimary.errorText))")
                 if appleEventsPermissionDenied {
                     print("[ToolExecutor] AppleScript indicates AppleEvents permission denial (-10004)")
                 }
@@ -3792,7 +3814,7 @@ extension ToolExecutor {
                 arguments: processArguments,
                 timeoutSeconds: timeoutSeconds,
                 register: { [self] in self.registerRunningProcess($0) },
-                onTimeout: { print("[ToolExecutor] Shortcut '\(shortcutName)' TIMED OUT") },
+                onTimeout: { print("[ToolExecutor] Shortcut TIMED OUT") },
                 onLaunchFailure: { print("[ToolExecutor] Failed to launch: \($0)") }
             )
             
@@ -3801,7 +3823,7 @@ extension ToolExecutor {
             print("[ToolExecutor] CLI fallback stdout bytes: \(primaryResult.stdoutData.count)")
             print("[ToolExecutor] CLI fallback stderr bytes: \(primaryResult.stderrData.count)")
             if let stderrText = String(data: primaryResult.stderrData, encoding: .utf8), !stderrText.isEmpty {
-                print("[ToolExecutor] CLI fallback stderr: \(stderrText.prefix(500))")
+                print("[ToolExecutor] CLI fallback stderr: \(LogText.reason(stderrText))")
             }
             
             var fileOutputData = Data()
@@ -3853,7 +3875,7 @@ extension ToolExecutor {
                 } else {
                     print("[ToolExecutor] Piped CLI fallback returned empty output")
                     if let fallbackErr = String(data: pipedFallback.stderrData, encoding: .utf8), !fallbackErr.isEmpty {
-                        print("[ToolExecutor] Piped CLI fallback stderr: \(fallbackErr.prefix(500))")
+                        print("[ToolExecutor] Piped CLI fallback stderr: \(LogText.reason(fallbackErr))")
                     }
                 }
             }
@@ -3864,7 +3886,7 @@ extension ToolExecutor {
         // Clean up input file
         if let inputFile = inputFile { try? FileManager.default.removeItem(at: inputFile) }
         
-        print("[ToolExecutor] Shortcut '\(shortcutName)' finished with exit code: \(exitCode)")
+        print("[ToolExecutor] Shortcut finished with exit code: \(exitCode)")
         print("[ToolExecutor] Final output: \(finalOutputData.count) bytes")
         
         let built = Self.buildShortcutResult(
@@ -3936,7 +3958,7 @@ extension ToolExecutor {
                         .replacingOccurrences(of: "\n", with: "\\n")
                         .replacingOccurrences(of: "\r", with: "")
                     outputInfo = ", \"output\": \"\(escapedOutput)\""
-                    print("[ToolExecutor] Shortcut text output: \(textOutput.prefix(200))")
+                    print("[ToolExecutor] Shortcut text output (\(LogText.size(textOutput)))")
                 }
             }
         }
@@ -4428,7 +4450,7 @@ extension ToolExecutor {
                 caption: args.caption
             )
 
-            print("[ToolExecutor] Queued document for sending: \(args.filePath) (\(documentData.count) bytes)")
+            print("[ToolExecutor] Queued a \(LogText.kind(filename)) for sending (\(documentData.count) bytes)")
 
             let result = SendDocumentToChatResult(
                 success: true,

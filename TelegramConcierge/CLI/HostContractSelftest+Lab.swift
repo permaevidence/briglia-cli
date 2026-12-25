@@ -1195,7 +1195,8 @@ enum HostContractSupervisor {
         let experimental = [AssistantProfile.experimentalKey: "1"]
         let home = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("home-\(extra)-\(UUID().uuidString.prefix(8))").path
         let added = HostContractLab.run([HostContractLab.selfPath, "profiles", "add", extra, "--name", "Lab X", "--home", home],
-                                        environment: HostContractLab.childEnvironment(experimental), timeout: 90)
+                                        environment: HostContractLab.childEnvironment(experimental.merging(["BRIGLIA_TEST_ADD_ONLY": "1"]) { $1 }),
+                                        timeout: 90)
         guard added.status == 0, let generation = generation() else {
             log.check("SV0 the lab adds another assistant (`profiles add`, offline)", false, String(added.output.suffix(600)))
             return HostContractRound6.supervisorLock(log)
@@ -1222,7 +1223,7 @@ enum HostContractSupervisor {
         try? PrivateStorage.ensureDirectory(otherShared.root, mode: 0o700)
         let seeded = otherMade && (try? AssistantRegistry.write(AssistantRegistry.Document(version: 1, records: []), otherShared)) != nil
         let decoy = HostContractLab.Child([HostContractLab.selfPath, "daemon", "--all", "--extras-only"], environment: otherEnvironment)
-        let decoyStarted = seeded && decoy.start() && HostContractLab.waitUntil(30) { decoy.text.contains("Briglia supervisor") }
+        let decoyStarted = seeded && decoy.start() && HostContractLab.waitUntil(30) { decoy.text.contains("Briglia is running the other assistants.") }
         let decoyArguments = SupervisorScan.arguments(of: decoy.pid)
         // This installation's lock file is there (nobody holds it), so the
         // status looks at the other installation's supervisor and its locks.
@@ -1273,9 +1274,11 @@ enum HostContractSupervisor {
             let leftoverEnded = leftover > 1 && LeftoverChildSweep.isGone(leftover, table: table)
             let sameProcess = status?["pid"] as? Int == Int(assistant.pid) && assistant.process.isRunning
             let ranTarget = SupervisorScan.arguments(of: assistant.pid)?.first == target && !target.isEmpty
-            let statusSupervisor = (status?["assistants"] as? [String: Any])?["supervisor"] as? Bool
+            // It is our own runner, and nobody who runs the first assistant too.
+            let told = status?["assistants"] as? [String: Any]
+            let ownRunner = told?["own_runner"] as? Bool, statusSupervisor = told?["supervisor"] as? Bool
             let detail = "same=\(sameProcess) target=\(ranTarget) leftoverEnded=\(leftoverEnded) supervisorAlive=\(supervisorAlive) "
-                + "parent=\(String(describing: supervisorEntry?.ppid)) memberAlive=\(memberAlive) statusSupervisor=\(String(describing: statusSupervisor)) "
+                + "parent=\(String(describing: supervisorEntry?.ppid)) memberAlive=\(memberAlive) ownRunner=\(String(describing: ownRunner)) statusSupervisor=\(String(describing: statusSupervisor)) "
                 + "before=\(before) member now=\(String(describing: memberPid(members)))\n\(assistant.text.suffix(500))"
             switch mode {
             case "released":
@@ -1287,7 +1290,7 @@ enum HostContractSupervisor {
                     : (hosted ? "/restart under the app" : "/restart without the app")
                 log.check("\(id) \(what): the supervisor started as the assistants page's Start does, and its assistant, keep running through the default assistant's in-place exec (the same processes; the supervisor's parent is not the assistant; the assistant's lease still held), while the old image's leftover is ended (the released clean-up ran)",
                           sameProcess && ranTarget && leftoverEnded && supervisorAlive && supervisorEntry.map { $0.ppid != assistant.pid } == true
-                          && memberAlive && statusSupervisor == true, detail)
+                          && memberAlive && ownRunner == true && statusSupervisor == false, detail)
                 if mode == "restart" && hosted {
                     log.check("SV4 the independent supervisor and its assistant inherit none of the host and instance variables",
                               before["supervisor_environment_clean"] as? Bool == true && before["member_environment_clean"] as? Bool == true, "\(before)")

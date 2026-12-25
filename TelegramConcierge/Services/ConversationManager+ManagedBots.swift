@@ -1,11 +1,12 @@
+import BrigliaLink
 import Foundation
 
 /// Stage 4 chat surfaces (MULTI_ASSISTANT_PLAN §28.2, §28.4, §28.6): the
 /// assistant's own name (`/assistantname`), creating an assistant from the
 /// phone with a Telegram managed bot (`/newassistant`), rotating a managed
 /// bot's token (`/switchbot newtoken`), the new assistant's first hello, and
-/// the cached bot identity used by `/status` and the menu. Visible only while
-/// coordination is active (the dispatcher returns false otherwise).
+/// the cached bot identity used by `/status` and the menu. Available with one
+/// assistant too: that is how the second one is made.
 extension ConversationManager {
 
     // MARK: - /assistantname (§28.2, §28.6 S4-P6)
@@ -62,7 +63,41 @@ extension ConversationManager {
         (KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    var managedBotsActiveHere: Bool { AssistantProfile.isDefault && CoordinationMode.active }
+    var managedBotsActiveHere: Bool { AssistantProfile.isDefault }
+
+    // A diagnostic read only. Startup may not have established the solo
+    // identity yet. Help and invitations must never provision it.
+    static var managedBotRoster: () throws -> MachineDirectory.Roster = { try MachineDirectory().status() }
+
+    private func characterChoices() -> (free: [AssistantCharacter], names: Set<String>)? {
+        guard let roster = try? Self.managedBotRoster(),
+              roster.members.first?.id == AssistantProfile.defaultName else { return nil }
+        let used = Set(roster.members.map(\.character))
+        guard used.count == roster.members.count else { return nil }
+        return (AssistantCharacter.allCases.filter { !used.contains($0) }, Set(roster.members.map { $0.name.lowercased() }))
+    }
+
+    /// Known only while the phone link's files can be read.
+    var hasConnectedPhone: Bool { phoneLink?.pairedPhones()?.isEmpty == false }
+
+    private func characterHelp() -> String {
+        guard let choices = characterChoices() else {
+            return "I can't read the list of characters right now. Send just the name and I'll pick one, for example /newassistant Health."
+        }
+        let free = choices.free.map(\.rawValue)
+        guard let example = free.first else { return "All characters are in use." }
+        return """
+        Free characters: \(free.joined(separator: ", ")).
+        Send just the name and I'll pick a character. To choose, add a second line starting with “character:” or “personaggio:” like this:
+        /newassistant Health
+        character: \(example)
+        """
+    }
+
+    private func canInvite(name: String, character: AssistantCharacter) -> Bool {
+        guard let choices = characterChoices() else { return false }
+        return choices.free.contains(character) && !choices.names.contains(name.lowercased())
+    }
 
     func handleNewAssistantCommand(argument: String) async {
         guard replyAddress != nil else { return }
@@ -71,13 +106,18 @@ extension ConversationManager {
             return
         }
         guard replyAddress?.kind == .telegram, isTelegramConfigured, let owner = pairedChatId else {
-            try? await sendText("✖ Send /newassistant from Telegram: the button that creates the bot only exists there. (Or add one in `briglia menu` → Add assistant.)")
+            try? await sendText("✖ Send /newassistant from Telegram: the button that creates the bot only exists there. (Or add one in `briglia menu` → New assistant.)")
             return
         }
-        let arg = argument.trimmingCharacters(in: .whitespacesAndNewlines)
         let pending = ManagedBots.loadPending()
-        switch arg.lowercased() {
-        case "":
+        let name: String
+        let character: AssistantCharacter?
+        switch ManagedBots.newAssistantArgument(argument) {
+        case .invalid(let message):
+            try? await sendText("✖ \(message)")
+            return
+        case .help:
+            let help = "\(characterHelp())\n\n\(ManagedBots.workAreaNote)\n\n\(ManagedBots.manageNote(phone: hasConnectedPhone))"
             if let pending, ManagedBots.isLive(pending, now: Date()) {
                 let what: String
                 switch pending.phase {
@@ -86,7 +126,7 @@ extension ConversationManager {
                 case .claimed: what = pending.failed == true ? "the bot \(ManagedBots.handle(pending.botUsername)) exists but setting it up failed — /newassistant retry"
                                                           : "setting up \(ManagedBots.handle(pending.botUsername))"
                 }
-                try? await sendText("A new assistant «\(pending.name)» is pending: \(what). /newassistant cancel drops it.")
+                try? await sendText("A new assistant «\(pending.name)»\(pending.characterLabel) is pending: \(what). /newassistant cancel drops it.\n\n\(help)")
                 if pending.phase == .confirm { await sendManagedConfirmation(pending) }
             } else {
                 try? await sendText("""
@@ -95,10 +135,12 @@ extension ConversationManager {
                 2. Tap the button I send and confirm in Telegram — that creates the bot.
                 3. I set up “Health”, keep its bot private to you, start it, and it says hi in its own chat.
                 Needs “Bot Management” turned on for this bot in @BotFather once.
+
+                \(help)
                 """)
             }
             return
-        case "cancel", "annulla":
+        case .cancel:
             guard let pending else {
                 try? await sendText("Nothing to cancel — no new assistant is pending.")
                 return
@@ -108,13 +150,13 @@ extension ConversationManager {
                 return
             }
             do { try ManagedBots.updatePending(requestId: pending.requestId) { $0 = nil } } catch {
-                try? await sendText("✖ Couldn't drop the request (\(error.localizedDescription)).")
+                try? await sendText("✖ Couldn't drop the request. Check storage and try again.")
                 return
             }
             let leftover = pending.botId != nil ? " The bot \(ManagedBots.handle(pending.botUsername)) still exists in Telegram; delete it in @BotFather if you don't need it." : ""
             await sendManagedBotReply("✔ Cancelled — no new assistant will be created.\(leftover)", owner: owner)
             return
-        case "retry", "riprova":
+        case .retry:
             if let pending, pending.phase == .confirm, ManagedBots.isLive(pending, now: Date()) {
                 await sendManagedConfirmation(pending)
                 return
@@ -130,17 +172,17 @@ extension ConversationManager {
                 try? await sendText("⏳ I can't start it right now (another setup, an update or a memory operation is running); I'll do it as soon as possible.")
             }
             return
-        default:
-            break
+        case .create(let validated, let choice):
+            name = validated
+            character = choice
         }
         if managedBotCreationTask != nil || pending?.phase == .claimed && pending.map({ ManagedBots.isLive($0, now: Date()) }) == true {
             try? await sendText("⏳ Another new assistant is still being set up (/newassistant shows it); finish or cancel it first.")
             return
         }
-        // Name, registry and capability checks before any button is shown.
-        guard case .valid(let name) = AssistantName.validate(arg), !ManagedBots.reservedNames.contains(name.lowercased()) else {
-            let v = AssistantName.validate(arg)
-            try? await sendText("✖ \(v == .valid(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ? "That word is one of this command's own options; choose another name." : AssistantName.invalidMessage(v))")
+        let unavailable = "✖ That name or character can't be used right now. Send /newassistant to see which characters are free."
+        if let character, !canInvite(name: name, character: character) {
+            try? await sendText(unavailable)
             return
         }
         let doc = (try? AssistantRegistry.read(.live)) ?? nil
@@ -161,17 +203,25 @@ extension ConversationManager {
         let token = ownBotToken
         let me: ManagedBotAPI.BotInfo
         do { me = try await ManagedBotAPI.getMe(token: token) } catch {
-            try? await sendText("✖ Couldn't ask Telegram about this bot (\(error)). Try again in a moment.")
+            try? await sendText("✖ Couldn't ask Telegram about this bot. Try again in a moment.")
             return
+        }
+        // The roster and any earlier invitation can change during getMe.
+        if let character {
+            guard canInvite(name: name, character: character), ManagedBots.loadPending() == pending else {
+                try? await sendText(unavailable)
+                return
+            }
         }
         managedBotCapability = me.canManageBots
         guard me.canManageBots else {
+            let again = character == nil ? "Send /newassistant \(name) again." : "Send the same two-line command again."
             try? await sendText("""
             ✖ This bot can't create other bots yet. Turn it on once:
             1. Open @BotFather → Bot Settings for \(ManagedBots.handle(me.username)) (in the Mini App).
             2. Turn on “Bot Management”.
-            3. Send /newassistant \(name) again.
-            (Or add an assistant with a token you paste: `briglia menu` → Add assistant.)
+            3. \(again)
+            (Or add an assistant with a token you paste: `briglia menu` → New assistant.)
             """)
             return
         }
@@ -186,9 +236,9 @@ extension ConversationManager {
             requestId: ManagedBots.randomRequestId(), managerBotId: me.id, ownerId: Int64(owner), name: name,
             profileId: ManagedBots.profileId(fromName: name, taken: taken),
             suggestedUsername: ManagedBots.suggestedUsername(name: name, suffix: ManagedBots.randomSuffix()),
-            createdAt: Date(), phase: .waiting)
+            createdAt: Date(), phase: .waiting, character: character?.rawValue)
         do { try ManagedBots.savePending(request) } catch {
-            try? await sendText("✖ Couldn't save the request (\(error.localizedDescription)).")
+            try? await sendText("✖ Couldn't save the request. Check storage and try again.")
             return
         }
         guard let managerUsername = me.username, !managerUsername.isEmpty else {
@@ -197,7 +247,9 @@ extension ConversationManager {
             return
         }
         let text = """
-        Tap the button below and confirm in Telegram to create the bot for «\(name)» (keep the suggested username, or change it — then I'll ask you to confirm). I'll do the rest. The request expires in 15 minutes; /newassistant cancel drops it.
+        \(ManagedBots.workAreaNote)
+
+        Tap the button below and confirm in Telegram to create the bot for «\(name)»\(request.characterLabel). Keep the suggested username, or change it and I'll ask you to confirm. I'll do the rest. The request expires in 15 minutes. Send /newassistant cancel to drop it.
         """
         let markup = ManagedBotAPI.deepLinkButtonMarkup(buttonText: "➕ Create «\(name)»", manager: managerUsername,
                                                         suggestedUsername: request.suggestedUsername, suggestedName: name)
@@ -205,7 +257,7 @@ extension ConversationManager {
             try await ManagedBotAPI.sendMessage(token: token, chatId: Int64(owner), text: text, replyMarkup: markup)
         } catch {
             _ = try? ManagedBots.updatePending(requestId: request.requestId) { $0 = nil }
-            try? await sendText("✖ Telegram refused the create-bot button (\(error)).")
+            try? await sendText("✖ Telegram refused the create-bot button. Try again in a moment.")
         }
     }
 
@@ -292,9 +344,9 @@ extension ConversationManager {
             TelegramInlineKeyboardButton(text: "No", callbackData: ManagedBots.confirmData(yes: false, requestId: pending.requestId, botId: botId)),
         ]])
         do {
-            try await telegramService.sendMessage(chatId: chat, text: "Use \(ManagedBots.handle(pending.botUsername)) for the new assistant «\(pending.name)»?", keyboard: keyboard)
+            try await telegramService.sendMessage(chatId: chat, text: "Use \(ManagedBots.handle(pending.botUsername)) for the new assistant «\(pending.name)»\(pending.characterLabel)?", keyboard: keyboard)
         } catch {
-            try? await sendText("I couldn't show the question about \(ManagedBots.handle(pending.botUsername)) (\(error.localizedDescription)). Send /newassistant to see it again.")
+            try? await sendText("I couldn't show the question about \(ManagedBots.handle(pending.botUsername)). Send /newassistant to see it again.")
         }
     }
 
@@ -398,11 +450,34 @@ extension ConversationManager {
         }
         // 0. Reconcile with what a previous (interrupted) attempt left.
         let botDigest = AssistantRegistry.digest(.bot, "\(botId):x")
-        if let record = (try? AssistantRegistry.read(.live))??.record(pending.profileId) {
+        let conflict = "✖ I couldn't confirm the requested character and bot for «\(pending.name)». Send /newassistant retry to try again or /newassistant cancel to drop the request."
+        let doc: AssistantRegistry.Document?
+        do { doc = try AssistantRegistry.read(.live) }
+        catch {
+            if pending.character != nil { await fail(conflict); return }
+            doc = nil
+        }
+        let character = pending.character.flatMap(AssistantCharacter.init(rawValue:))
+        if pending.character != nil && (character == nil || botDigest == nil || botId == pending.managerBotId) {
+            await fail(conflict)
+            return
+        }
+        if let record = doc?.record(pending.profileId) {
             if record.state == "active", record.bot.current == botDigest {
+                if let character {
+                    let expected = ManagedBots.KnownBot(profile: record.name, generation: record.generation, managerBotId: pending.managerBotId)
+                    let known = ManagedBots.loadKnown().bots[String(botId)]
+                    guard record.character == character.rawValue, known == nil || known == expected else {
+                        await fail(conflict)
+                        return
+                    }
+                }
                 await completeManagedBotCreation(pending: pending, generation: record.generation, manager: manager, owner: owner)
                 return
             }
+            // An explicit choice can lose a race to another add. A profile
+            // id alone cannot establish ownership of a provisional record.
+            guard character == nil else { await fail(conflict); return }
             if record.state == "adding", let op = record.addingOp,
                ProfileFileLock.probe(AssistantRegistry.Paths.live.txLease(op)) == .dead {
                 // A crashed provisional attempt: removed, then made again.
@@ -411,33 +486,40 @@ extension ConversationManager {
                 await fail("✖ \(handle) exists, but the assistant id ‘\(pending.profileId)’ is already used on this computer. Remove that assistant or cancel with /newassistant cancel.")
                 return
             }
+        } else if let character {
+            guard let botDigest, ManagedBots.loadKnown().bots[String(botId)] == nil,
+                  doc?.records.contains(where: { $0.bot.holds(botDigest) }) != true,
+                  canInvite(name: pending.name, character: character) else { await fail(conflict); return }
         }
         // 1. The token (Telegram may need a moment after creation).
         var token: String?
-        var lastError = ""
         for delay in Self.managedBotTokenRetryDelays {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             do { token = try await ManagedBotAPI.getManagedBotToken(manager: manager, botId: botId); break }
-            catch { lastError = "\(error)" }
+            catch { continue }
         }
         guard let token else {
-            await fail("✖ \(handle) was created, but Telegram didn't give me its token (\(lastError)). Send /newassistant retry in a minute.")
+            await fail("✖ \(handle) was created, but Telegram didn't give me its token. Send /newassistant retry in a minute.")
             return
         }
         // 2. The assistant: provisional until its bot is reserved and its
-        //    settings written; default's API keys copied; paired with the
+        //    settings written with shared account bindings, paired with the
         //    owner's chat; hello at its first start. No token in any message.
         let request = AssistantControl.CreateRequest(profile: pending.profileId, displayName: pending.name,
                                                      botToken: token, botUsername: pending.botUsername,
-                                                     copyKeys: true, chatId: String(owner), greet: true)
+                                                     inheritance: .inherit, chatId: String(owner), greet: true, character: character)
         do {
             try await AssistantControl.create(request, autostart: false)
         } catch {
-            await fail("✖ \(handle) exists, but setting up «\(pending.name)» failed: \(ManagedBotAPI.scrub("\(error)", token: token)). Send /newassistant retry to try again.")
+            await fail(character == nil ? "✖ \(handle) exists, but setting up «\(pending.name)» failed. Send /newassistant retry to try again." : conflict)
             return
         }
-        let generation = (try? AssistantRegistry.read(.live))??.record(pending.profileId)?.generation ?? ""
-        await completeManagedBotCreation(pending: pending, generation: generation, manager: manager, owner: owner)
+        let created = (try? AssistantRegistry.read(.live))??.record(pending.profileId)
+        if let character {
+            guard created?.state == "active", created?.bot.current == botDigest,
+                  created?.character == character.rawValue else { await fail(conflict); return }
+        }
+        await completeManagedBotCreation(pending: pending, generation: created?.generation ?? "", manager: manager, owner: owner)
     }
 
     /// The bot is remembered FIRST (the rotation grant); the claim is retired
@@ -449,24 +531,24 @@ extension ConversationManager {
         known.bots[String(botId)] = ManagedBots.KnownBot(profile: pending.profileId, generation: generation, managerBotId: pending.managerBotId)
         do { try ManagedBots.saveKnown(known) } catch {
             _ = try? ManagedBots.updatePending(requestId: pending.requestId) { $0?.failed = true }
-            await sendManagedBotReply("⚠️ «\(pending.name)» was created, but I couldn't save its record (\(error.localizedDescription)). Fix storage, then send /newassistant retry to finish.", owner: owner)
+            await sendManagedBotReply("⚠️ «\(pending.name)» was created, but I couldn't save its record. Fix storage, then send /newassistant retry to finish.", owner: owner)
             return
         }
         // Owner-only access (the owner can always use it); Briglia's own
         // pairing answers only the owner either way.
         var notes: [String] = []
         do { try await ManagedBotAPI.setAccess(manager: manager, botId: botId, restricted: true) } catch {
-            notes.append("I couldn't make the bot private in Telegram (\(error)); it still answers only you.")
+            notes.append("I couldn't make the bot private in Telegram. It still answers only you.")
         }
         let profile = pending.profileId
         let started: String
         do { started = try await Task.detached { try AssistantControl.start(profile) }.value } catch {
-            started = "not started (\(error)) — start it from `briglia menu`"
+            started = "It isn't on yet: turn it on in `briglia menu`."
         }
         _ = try? ManagedBots.updatePending(requestId: pending.requestId) { $0 = nil }
         let handle = ManagedBots.handle(pending.botUsername)
         let link = pending.botUsername.map { " Open it: https://t.me/\($0)" } ?? ""
-        var text = "✔ «\(pending.name)» is ready — \(handle), \(started). Only you can use it.\(link)"
+        var text = "✔ «\(pending.name)» is ready: \(handle). \(started) Only you can use it.\(link)"
         if !notes.isEmpty { text += "\n" + notes.joined(separator: "\n") }
         await sendManagedBotReply(text, owner: owner)
     }
@@ -776,7 +858,7 @@ extension ConversationManager {
         case nil: line += "unknown (checked when Telegram connects)"
         }
         if let pending = ManagedBots.loadPending(), ManagedBots.isLive(pending, now: Date()) {
-            line += " · pending: «\(pending.name)»" + (pending.failed == true ? " (send /newassistant retry)" : "")
+            line += " · pending: «\(pending.name)»\(pending.characterLabel)" + (pending.failed == true ? " (send /newassistant retry)" : "")
         }
         return line
     }

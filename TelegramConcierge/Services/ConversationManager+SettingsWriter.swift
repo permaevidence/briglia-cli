@@ -19,6 +19,9 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         // A settings command body committing its own change (/subscription
         // logout) runs inside its own counted ingress.
         let began = await beginBrowserSettingsMutation(ownCommandIngress: Self.settingsCommandToken != nil ? 1 : 0)
+        #if os(macOS)
+        if began { HostLocalPicker.raisedBarrier(self) }
+        #endif
         guard let hook = Self.routeBarrierAttemptForTesting else { return began }
         // Selftests only: the hook may hold the answer, and may report a
         // busy assistant (a barrier it was told to deny is released here).
@@ -143,7 +146,9 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         guard let doc = try? SettingsPendingStore.read() else { return }
         for category in doc.stagedCategories {
             guard activeRunId == nil, activeProcessingTask == nil, !isTurnActive else { return }
-            _ = await settingsWriter.applyStaged(category: category)
+            // A phone still shows it as waiting. A change that was taken
+            // tells the phones itself.
+            if await settingsWriter.applyStaged(category: category)?.state == .refused { sendPhoneStateChanged() }
         }
     }
 
@@ -290,13 +295,10 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         await refreshServiceCredentials(force: false)
     }
 
-    /// The credential tuple the services cache (OpenRouter, Serper, Jina,
-    /// the OpenAI image key and options). Other keys are read live per
-    /// request already.
+    /// Include service settings as well as credentials. A change to a
+    /// provider, model or option can leave the keys themselves untouched.
     static func serviceCredentialDigest(_ s: [String: String]) -> String {
-        let keys = [KeychainHelper.openRouterApiKeyKey, KeychainHelper.serperApiKeyKey, KeychainHelper.jinaApiKeyKey,
-                    KeychainHelper.openAIImageApiKeyKey, KeychainHelper.openAIImageModelKey, KeychainHelper.openAIImagePreciseModelKey,
-                    KeychainHelper.openAIImageQualityKey, KeychainHelper.openAIImageOutputFormatKey, KeychainHelper.openAIImageModerationKey]
+        let keys = ProviderAccounts.serviceKeys.union([KeychainHelper.openRouterApiKeyKey])
         var pairs: [String: String] = [:]
         for k in keys { pairs[k] = s[k] ?? "" }
         return SettingsDigest.of(pairs: pairs)
@@ -316,14 +318,8 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         await openRouterService.configure(apiKey: key)
         await archiveService.updateAPIKey(key)
         await toolExecutor.install(webConfig: webConfig)
-        if let imageKey = snapshot[KeychainHelper.openAIImageApiKeyKey], !imageKey.isEmpty {
-            await OpenAIImageService.shared.configure(apiKey: imageKey,
-                model: snapshot[KeychainHelper.openAIImageModelKey],
-                preciseModel: snapshot[KeychainHelper.openAIImagePreciseModelKey],
-                quality: snapshot[KeychainHelper.openAIImageQualityKey],
-                outputFormat: snapshot[KeychainHelper.openAIImageOutputFormatKey],
-                moderation: snapshot[KeychainHelper.openAIImageModerationKey])
-        }
+        await GeminiImageService.shared.configure(settings: snapshot)
+        await OpenAIImageService.shared.configure(settings: snapshot)
     }
 
     /// The safety-net retry interval (selftest seam).
@@ -344,7 +340,10 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         var lines: [String] = []
         for (category, slot) in doc.slots.sorted(by: { $0.key < $1.key }) {
             if let a = slot.active { lines.append("Settings: applying \(a.change.label) (\(category))") }
-            if let s = slot.staged { lines.append("Settings: waiting — \(s.change.label) applies when Briglia is idle") }
+            if let s = slot.staged {
+                lines.append("Settings: waiting — \(s.change.label) applies when Briglia is idle"
+                    + (s.heldUp == true ? ". At the last try another assistant was using its settings; Briglia keeps trying." : ""))
+            }
         }
         if let last = doc.lastResults.last, Date().timeIntervalSince(last.at) < 3600, last.state != "applied" {
             lines.append("Settings: last change \(last.label) — \(last.state)\(last.message.map { ": \($0)" } ?? "")")

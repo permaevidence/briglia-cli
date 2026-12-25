@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -202,6 +203,14 @@ enum ManagedBots {
         /// The token could not be fetched (or the setup failed); `/newassistant
         /// retry` resumes.
         var failed: Bool?
+        /// Absent on legacy and automatic requests. Only an explicit second
+        /// line of the owner's command sets this, never the bot's metadata.
+        var character: String?
+
+        var characterLabel: String {
+            guard let character, let choice = AssistantCharacter(rawValue: character) else { return "" }
+            return " (character: \(choice.rawValue))"
+        }
     }
 
     struct KnownBot: Codable, Equatable {
@@ -422,6 +431,56 @@ enum ManagedBots {
     }
 
     static let reservedNames: Set<String> = ["cancel", "annulla", "retry", "riprova", "confirm"]
+
+    static let workAreaNote = "Give each assistant its own area, such as work, health or personal matters. They have separate memories and can write to each other, but if two of them work on the same files, one can undo the other's changes."
+
+    /// Where to turn assistants on or off and delete them: not in a chat.
+    static func manageNote(phone: Bool) -> String {
+        #if os(Linux)
+        // The menu opens only in a browser on the computer itself.
+        let (en, it) = (" If it has no screen, use `briglia profiles` there.", " Se non ha uno schermo, usa lì `briglia profiles`.")
+        #else
+        let (en, it) = ("", "")
+        #endif
+        return "To turn an assistant on or off, or to delete it, open `briglia menu` on the computer." + en + (phone ? " You can also delete it in the iPhone app." : "")
+            + " / Per accendere, spegnere o eliminare un assistente apri `briglia menu` sul computer." + it + (phone ? " Puoi eliminarlo anche dall’app per iPhone." : "")
+    }
+
+    enum NewAssistantArgument: Equatable {
+        case help, cancel, retry
+        case create(String, AssistantCharacter?)
+        case invalid(String)
+    }
+
+    /// Keep a single line entirely in the existing name/subcommand grammar.
+    /// In particular, never strip a malformed option and proceed automatically.
+    static func newAssistantArgument(_ argument: String) -> NewAssistantArgument {
+        let lines = argument.split(separator: "\n", omittingEmptySubsequences: false)
+        let syntax = "Send a name on the first line and, optionally, character: ginger or personaggio: ginger on the second."
+        guard lines.count <= 2,
+              !argument.unicodeScalars.contains(where: { $0 != "\n" && CharacterSet.newlines.contains($0) })
+        else { return .invalid(syntax) }
+        let first = String(lines[0]).trimmingCharacters(in: .whitespaces)
+        if lines.count == 1 {
+            switch first.lowercased() {
+            case "": return .help
+            case "cancel", "annulla": return .cancel
+            case "retry", "riprova": return .retry
+            default: break
+            }
+        }
+        let validation = AssistantName.validate(first)
+        guard case .valid(let name) = validation else { return .invalid(AssistantName.invalidMessage(validation)) }
+        guard !reservedNames.contains(name.lowercased()) else {
+            return .invalid("That word is one of this command's own options; choose another name.")
+        }
+        guard lines.count == 2 else { return .create(name, nil) }
+        let option = lines[1]
+        guard let choice = AssistantCharacter.allCases.first(where: {
+            option == "character: \($0.rawValue)" || option == "personaggio: \($0.rawValue)"
+        }) else { return .invalid(syntax) }
+        return .create(name, choice)
+    }
 
     /// Pending text (`/status`) and the user-facing name of the bot.
     static func handle(_ username: String?) -> String { username.map { "@\($0)" } ?? "the new bot" }

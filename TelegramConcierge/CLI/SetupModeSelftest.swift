@@ -289,8 +289,8 @@ extension MidturnHarness {
               && Doctor.readinessHint("p", running: nil).contains("briglia menu"))
         // The menu already says it (§1.6): its page with no lane set up.
         let menuJS = QuickSetupPreflight.pageDirectory().flatMap { try? String(contentsOf: $0.appendingPathComponent("menu.js"), encoding: .utf8) } ?? ""
-        check("SM8 the menu's home with no provider: \"No AI set up yet.\" and \"Choose a lane\" (EN/IT)",
-              menuJS.contains("T('No AI set up yet.', 'Nessuna AI configurata.')") && menuJS.contains("T('Choose a lane', 'Scegli un fornitore')"))
+        check("SM8 the menu's home with no provider: \"No AI set up yet.\" and \"Choose a provider\" (EN/IT)",
+              menuJS.contains("T('No AI set up yet.', 'Nessuna AI configurata.')") && menuJS.contains("T('Choose a provider', 'Scegli un fornitore')"))
         // Keyless servers stay ready (coordinator, 2026-11-30): a local or
         // OpenAI-compatible server with a model and no key (Ollama, LM Studio,
         // the test assistant's `provider=local` placeholder) is a provider. A

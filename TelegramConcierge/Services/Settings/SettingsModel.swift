@@ -151,12 +151,14 @@ struct PreparedChange: Codable {
     // nested staged/claimed change without calling PreparedChange.decode.
     // A different integer or another optional field would be ignored.
     enum Format: Codable {
-        case ordinary, routePicker
+        case ordinary, routePicker, pickerV2, phonePicker
 
         init(from decoder: Decoder) throws {
             let value = try decoder.singleValueContainer()
             if (try? value.decode(Int.self)) == 1 { self = .ordinary }
             else if (try? value.decode(String.self)) == "route_picker_v1" { self = .routePicker }
+            else if (try? value.decode(String.self)) == "picker_v2" { self = .pickerV2 }
+            else if (try? value.decode(String.self)) == "phone_picker" { self = .phonePicker }
             else { throw DecodingError.dataCorruptedError(in: value, debugDescription: "Unknown settings change format") }
         }
 
@@ -165,6 +167,8 @@ struct PreparedChange: Codable {
             switch self {
             case .ordinary: try value.encode(1)
             case .routePicker: try value.encode("route_picker_v1")
+            case .pickerV2: try value.encode("picker_v2")
+            case .phonePicker: try value.encode("phone_picker")
             }
         }
     }
@@ -186,7 +190,7 @@ struct PreparedChange: Codable {
     /// credential keys (plan B.4 "every key whose value it was prepared from").
     var routeDigest: String?
     /// The whole store's values when preparation ran a dictionary
-    /// transaction (`SettingsDigest.ofStore`; R1-7).
+    /// transaction (`storeState`; R1-7).
     var storeDigest: String?
     /// No net write, but explicit writes/transaction reads to validate.
     var validateOnly: Bool?
@@ -197,6 +201,9 @@ struct PreparedChange: Codable {
     /// `ReplacementEpoch` read before preparation (plan B.8).
     var epoch: Int
     var identity: SettingsIdentityOp?
+    var nameGeneration: String?
+    /// The assistant's character. Always travels with a write of its name.
+    var character: String?
     var subscription: SettingsSubscriptionOp?
     var subscriptionExpectations: [SettingsSubscriptionExpectation] = []
     /// Sign in with ChatGPT activation (SIWC plan §3.9): token-free by type.
@@ -224,19 +231,31 @@ struct PreparedChange: Codable {
         didSet { version = routePickerProvider == nil ? .ordinary : .routePicker }
     }
     static let routePickerVerb = "settings_commit_route_picker_v1"
+    var pickerIntent: PickerIntent?
 
     var validFormat: Bool {
+        if pickerIntent == nil && PickerIntent.isReceipt(id) { return false }
         switch version {
+        case .phonePicker:
+            guard let intent = pickerIntent, intent.isPhone, intent.phone != nil, intent.matches(self),
+                  label == "AI selection", reply == nil, storeDigest != nil else { return false }
+            return validPickerFields
+        case .pickerV2:
+            guard let intent = pickerIntent, intent.phone == nil, intent.matches(self) else { return false }
+            return validPickerFields
         case .routePicker: return validRoutePickerChange
         case .ordinary:
-            return routePickerProvider == nil && siwc?.kind != .reactivate
+            return pickerIntent == nil && routePickerProvider == nil && siwc?.kind != .reactivate
                 && !subscriptionExpectations.contains { $0.accountFingerprint != nil }
         }
     }
 
     var validRoutePickerChange: Bool {
-        guard let provider = routePickerProvider, !provider.isEmpty, origin == "setup-api",
-              category == "ai", acceptPending, SettingsCallerRequests.isValidID(id),
+        pickerIntent == nil && origin == "setup-api" && SettingsCallerRequests.isValidID(id) && validPickerFields
+    }
+
+    private var validPickerFields: Bool {
+        guard let provider = routePickerProvider, !provider.isEmpty, category == "ai", acceptPending,
               let requestDigest, SIWCStore.wellFormedMAC(requestDigest), routeDigest != nil,
               subscription == nil, identity == nil else { return false }
         let legacy = subscriptionExpectations.filter { $0.accountFingerprint != nil }
@@ -246,8 +265,23 @@ struct PreparedChange: Codable {
             && !legacy[0].generation.isEmpty && SIWCStore.wellFormedMAC(legacy[0].accountFingerprint ?? "")
     }
 
+    /// What `routeDigest` and `storeDigest` are taken from. A choice of the
+    /// AI can wait for hours: it goes by the values it is made of, and what
+    /// else is saved meanwhile (new memories, limits, a tool's key) leaves it.
+    func routeState(_ store: [String: String]) -> String {
+        SettingsKeyRoles.routeDigest(store, choice: routePickerProvider != nil)
+    }
+
+    func storeState(_ store: [String: String]) -> String {
+        let choice = routePickerProvider != nil || (!touchedKeys.isEmpty && touchedKeys.isSubset(of: SettingsKeyRoles.choiceKeys))
+        guard choice else { return SettingsDigest.ofStore(store) }
+        return SettingsDigest.of(pairs: store.filter {
+            SettingsKeyRoles.choiceKeys.contains($0.key) && !SettingsKeyRoles.maintenanceKeys.contains($0.key)
+        })
+    }
+
     var touchedKeys: Set<String> { Set(writes.keys).union(deletes) }
-    var hasAuthEffect: Bool { subscription != nil || siwc?.kind == .activate }
+    var hasAuthEffect: Bool { subscription != nil || siwc?.kind == .activate || siwc?.kind == .sharedSwitch }
     var isEmpty: Bool { writes.isEmpty && deletes.isEmpty && identity == nil && subscription == nil && siwc == nil && !wipeAgentMailInstall }
     /// Nothing to write AND nothing to validate: the caller may skip the commit.
     var isNoop: Bool { isEmpty && validateOnly != true }

@@ -6,14 +6,25 @@ import Foundation
 struct UpgradeStatus {
     let now: Int
     let snapshot: UpgradeIntentStore.Snapshot?
+    private let snapshotBusy: Bool
     let observation: UpgradeObservation
     let isDefault: Bool
     let available: Bool
     let management: HostUpdates.View
+    private let othersBusy: Bool
 
-    init(now: Int, blocked: Bool, store: UpgradeIntentStore = .live) {
+    /// What the Mac and the phone show now.
+    @MainActor init(_ manager: ConversationManager) {
+        self.init(now: manager.upgradeClock(), blocked: manager.isRestoringMind, othersBusy: !manager.upgradeWaitingFor.isEmpty)
+    }
+
+    /// `othersBusy`: a ready update still waits until the other assistants have finished.
+    init(now: Int, blocked: Bool, othersBusy: Bool = false, store: UpgradeIntentStore = .live) {
         self.now = now
-        let view = store.read(now: now).value
+        self.othersBusy = othersBusy
+        let read = store.read(now: now)
+        if case .busy = read { snapshotBusy = true } else { snapshotBusy = false }
+        let view = read.value
         snapshot = view
         management = view.map { store.hostUpdates.view(generation: $0.epoch.generation) } ?? store.hostUpdates.current
         observation = UpgradeObservation.current(view, now: now)
@@ -21,14 +32,15 @@ struct UpgradeStatus {
         available = AssistantProfile.isDefault && !blocked && view != nil
     }
 
-    static func intent(_ record: UpgradeIntent, compact: Bool = false) -> [String: Any] {
+    static func intent(_ record: UpgradeIntent, compact: Bool = false, othersBusy: Bool = false) -> [String: Any] {
+        let waiting = othersBusy && record.cli?.state == .accepted ? "free" : record.waitingFor
         let steps: [[String: Any]] = record.orderedSteps.map { step in
             ["kind": step.kind.rawValue, "state": step.state.rawValue,
              "outcome": step.publicOutcome.map { $0 as Any } ?? NSNull(), "step_gen": step.stepGen]
         }
         var out: [String: Any] = [
             "id": record.id, "steps": steps, "outcome": record.outcome.map { $0 as Any } ?? NSNull(),
-            "waiting_for": record.waitingFor.map { $0 as Any } ?? NSNull()
+            "waiting_for": waiting.map { $0 as Any } ?? NSNull()
         ]
         if !compact || !record.active { out["origin"] = record.ordinaryOrigin?.rawValue ?? record.grants.first?.authority.origin }
         if !compact {
@@ -66,12 +78,13 @@ struct UpgradeStatus {
 
     var host: [String: Any] {
         var out = common
+        if snapshotBusy { out["snapshot_busy"] = true }
         let setting = UpdateNoticeStore.readSetting(.live)
         out["managed"] = management.managed
         out["check_enabled"] = setting == .unreadable ? HostStoredState.notKnown as Any : setting.enabled
         out["executable"] = UpgradeService.executableURL.path
         out["cli"] = cli(compact: false)
-        out["active"] = snapshot?.active.map { Self.intent($0, compact: false) as Any } ?? NSNull()
+        out["active"] = snapshot?.active.map { Self.intent($0, compact: false, othersBusy: othersBusy) as Any } ?? NSNull()
         out["app_step_wanted"] = NSNull()
         if available, let record = snapshot?.active, record.appReady, let app = record.app,
            app.state == .wanted, let offer = management.offer, offer == record.offer,
@@ -93,7 +106,7 @@ struct UpgradeStatus {
                       "offer": management.offer.map { ["version": $0.version] as Any } ?? NSNull(),
                       "check": app?.check ?? "none", "checked_at": app?.checked_at.map { $0 as Any } ?? NSNull()] as [String: Any]
         let active = snapshot?.active
-        out["active"] = active.map { Self.intent($0, compact: true) as Any } ?? NSNull()
+        out["active"] = active.map { Self.intent($0, compact: true, othersBusy: othersBusy) as Any } ?? NSNull()
         if active == nil, let last = snapshot?.records.max(by: { $0.updated < $1.updated }),
            last.updated > now - 7 * 86400 {
             out["settled"] = Self.intent(last, compact: true)

@@ -12,9 +12,25 @@
     {
       "component": "toolpack:python",
       "blocker": "CVE-2026-19552",
-      "reason": "CLI 0.2.86 only. CPython 3.14.11 ssl.get_server_certificate with ca_certs can accept a certificate for the wrong host. No direct calls found in Briglia or bundled dependencies. User scripts may be exposed. Ends early when a fixed standalone build is available. No renewal without approval.",
+      "reason": "CLI 0.2.87 only. CPython 3.14.11 ssl.get_server_certificate with ca_certs can accept a certificate for the wrong host. No direct calls found in Briglia or bundled dependencies. User scripts may be exposed. Ends early when a fixed standalone build is available. No renewal without approval.",
       "approvedBy": "Matteo",
       "approvedOn": "2026-12-20",
+      "expires": "2026-12-31"
+    },
+    {
+      "component": "pypi:pack:pillow==13.0.0",
+      "blocker": "GHSA-rr9w-vmjp-9cg9",
+      "reason": "CLI 0.2.87 only. Pillow 13.0.0 ImageMath can crash the Python process when it divides by -1 on pixels from a crafted TIFF. Crash only, no data access described. No ImageMath calls in Briglia or bundled dependencies. User scripts may be exposed. Ends early when a fixed Pillow is available. No renewal without approval.",
+      "approvedBy": "Matteo",
+      "approvedOn": "2026-12-25",
+      "expires": "2026-12-31"
+    },
+    {
+      "component": "pypi:venv:pillow==13.0.0",
+      "blocker": "GHSA-rr9w-vmjp-9cg9",
+      "reason": "CLI 0.2.87 only. Pillow 13.0.0 ImageMath can crash the Python process when it divides by -1 on pixels from a crafted TIFF. Crash only, no data access described. No ImageMath calls in Briglia or bundled dependencies. User scripts may be exposed. Ends early when a fixed Pillow is available. No renewal without approval.",
+      "approvedBy": "Matteo",
+      "approvedOn": "2026-12-25",
       "expires": "2026-12-31"
     }
   ]

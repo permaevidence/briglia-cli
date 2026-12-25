@@ -139,19 +139,20 @@ struct HostReport: Decodable {
 /// management bit or derive host capability from the nonce or the report.
 final class HostUpdates: @unchecked Sendable {
     #if os(macOS)
-    static let shared = HostUpdates(currentParent: HostPeer.parent)
+    static let shared = HostUpdates(currentParent: { HostPeer.parent() })
     #else
     static let shared = HostUpdates(currentParent: nil)
     #endif
 
     // The contract fixture supplies a parent for its own isolated receiver.
     // The live Linux receiver has no parent provider and cannot be managed.
-    private let currentParent: (() -> HostPeer.Parent?)?
-    init(currentParent: (() -> HostPeer.Parent?)?) {
+    // Readers can probe the parent concurrently while the report is pinned.
+    private let currentParent: (@Sendable () -> HostPeer.Parent?)?
+    init(currentParent: (@Sendable () -> HostPeer.Parent?)?) {
         self.currentParent = currentParent
     }
 
-    private let lock = NSLock()
+    private let lock = HostContext.LaunchLock()
     private var latest: (HostReport, Int, ContinuousClock.Instant)?
     struct View {
         var kind = "none"
@@ -167,16 +168,29 @@ final class HostUpdates: @unchecked Sendable {
     }
 
     func record(_ report: HostReport, now: Int, instant: ContinuousClock.Instant = .now) {
-        lock.lock(); defer { lock.unlock() }
+        lock.write(); defer { lock.unlock() }
         latest = (report, now, instant)
     }
 
     func view(generation: Int?, instant: ContinuousClock.Instant = .now) -> View {
         guard let currentParent, HostContext.isHosted else { return View() }
         guard HostContext.unified else { return View(kind: "legacy_host") }
-        lock.lock(); defer { lock.unlock() }
-        guard let (report, at, received) = latest, report.generation == generation,
-              report.launch == .current, let parent = HostContext.parent, parent == currentParent(),
+        lock.read(); defer { lock.unlock() }
+        guard latest?.0.generation == generation else { return View(kind: "host_unreported") }
+        return checked(launch: .current, parent: HostContext.parent, currentParent: currentParent, instant: instant)
+    }
+
+    func managesDirectory(_ state: HostContext.State) -> Bool {
+        guard let currentParent, state.features.contains("unified_updates"), lock.tryRead() else { return false }
+        defer { lock.unlock() }
+        return checked(launch: .init(instance_id: state.instanceID, image: state.image),
+                       parent: state.parent, currentParent: currentParent, instant: .now).managed
+    }
+
+    private func checked(launch: HostReport.Launch, parent: HostPeer.Parent?,
+                         currentParent: () -> HostPeer.Parent?, instant: ContinuousClock.Instant) -> View {
+        guard let (report, at, received) = latest,
+              report.launch == launch, let parent, parent == currentParent(),
               instant >= received, instant - received < .seconds(86_400) else {
             return View(kind: "host_unreported")
         }
@@ -184,12 +198,12 @@ final class HostUpdates: @unchecked Sendable {
     }
 
     func invalidate() {
-        lock.lock(); defer { lock.unlock() }
+        lock.write(); defer { lock.unlock() }
         latest = nil
     }
 
     var current: View {
-        lock.lock()
+        lock.read()
         let generation = latest?.0.generation
         lock.unlock()
         return view(generation: generation)

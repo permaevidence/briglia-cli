@@ -19,8 +19,9 @@ import Foundation
 struct SIWCSettingsOp: Codable, Equatable {
     // A reactivation uses the already active registration. Its distinct
     // kind also makes an older owner refuse to decode it.
-    enum Kind: String, Codable { case activate, reactivate }
+    enum Kind: String, Codable { case activate, reactivate, sharedSwitch }
     var kind: Kind = .activate
+    var switchApproval: String? = nil
     /// The exact SIWC store directory, resolved at preparation.
     var store: String
     var clientId: String
@@ -30,7 +31,8 @@ struct SIWCSettingsOp: Codable, Equatable {
     var expectGeneration: String?
     /// The staged replacement it promotes, or nil.
     var replacementId: String?
-    /// The generation in use after activation (the binding written).
+    /// Generation to write for this selection. A picker keeps a lagging
+    /// binding intact until operation start. Its precondition is expectGeneration.
     var projectedGeneration: String
 
     /// Resolve a saved selection without publishing a login or moving the
@@ -49,14 +51,16 @@ struct SIWCSettingsOp: Codable, Equatable {
         else { return nil }
         let registrationFP = SIWCEndpoint.registrationFingerprint(clientId: active)
         let identityFP = SIWCEndpoint.identityFingerprint(clientId: active, sub: registration.sub)
-        guard stored[ChatGPTRoute.siwcRegistrationKey] == registrationFP,
-              stored[ChatGPTRoute.siwcIdentityKey] == identityFP else { return nil }
+        guard SIWCSelection.matches(stored, store: store, registrations: regs, file: file) else { return nil }
         if ChatGPTRoute.isSIWCSelected(stored: stored) {
             guard case .siwc = ChatGPTRoute.resolve(stored: stored) else { return nil }
         }
+        // The picker writes only the generation. Keep the entire old tuple
+        // together until operation start can move all three fields at once.
+        let projected = stored[ChatGPTRoute.siwcRegistrationKey] == registrationFP ? record.generation : bound
         return SIWCSettingsOp(kind: .reactivate, store: store.directory.standardizedFileURL.path, clientId: active,
                               registrationFingerprint: registrationFP, identityFingerprint: identityFP,
-                              expectGeneration: record.generation, projectedGeneration: record.generation)
+                              expectGeneration: record.generation, projectedGeneration: projected)
     }
 }
 
@@ -136,11 +140,12 @@ struct SIWCActivationPlan {
     let effects: [SIWCJournalEffect]
     let promote: SIWCJournalEffect?
     let pointer: SIWCJournalEffect
+    let sharedSwitch: SIWCSharedSwitch.Receipt?
 
     static func decide(_ op: SIWCSettingsOp, attempt: String) throws -> SIWCActivationPlan {
         let store = SIWCStore(directory: URL(fileURLWithPath: op.store, isDirectory: true))
         let tokens = try store.readTokens(), registrations = try store.readRegistrations()
-        guard let registration = registrations?.registration(op.clientId), let record = tokens?.record(op.clientId),
+        guard let registrations, let tokens, let registration = registrations.registration(op.clientId), let record = tokens.record(op.clientId),
               SIWCEndpoint.registrationFingerprint(clientId: op.clientId) == op.registrationFingerprint,
               SIWCEndpoint.identityFingerprint(clientId: op.clientId, sub: registration.sub) == op.identityFingerprint else {
             throw SIWCError(.local, "That ChatGPT sign-in no longer exists; nothing was activated.")
@@ -168,8 +173,12 @@ struct SIWCActivationPlan {
         }
         let pointer = SIWCJournalEffect(effectId: UUID().uuidString, kind: .pointer, storePath: op.store, file: "registrations",
                                         targets: ["store"], oldEvidence: ["store": .pointer(registrations)])
+        let receipt: SIWCSharedSwitch.Receipt?
+        do {
+            receipt = try SIWCSharedSwitch.decide(op, store: store, regs: registrations, file: tokens, mark: pointer.mark(attempt: attempt))
+        } catch { throw SIWCSharedSwitch.refusal }
         return SIWCActivationPlan(store: store, op: op, attempt: attempt, factsOld: factsOld, factsNew: factsNew,
-                                  effects: [promote, pointer].compactMap { $0 }, promote: promote, pointer: pointer)
+                                  effects: [promote, pointer].compactMap { $0 }, promote: promote, pointer: pointer, sharedSwitch: receipt)
     }
 
     /// After a failed `apply`: what each effect's target shows now (read
@@ -183,7 +192,7 @@ struct SIWCActivationPlan {
         _ = try store.activateLocked(SIWCStore.ActivationExpectation(clientId: op.clientId, generation: op.expectGeneration,
                                                                       replacementId: op.replacementId),
                                      effect: promote?.mark(attempt: attempt) ?? pointer.mark(attempt: attempt),
-                                     pointerEffect: pointer.mark(attempt: attempt))
+                                     pointerEffect: pointer.mark(attempt: attempt), sharedSwitch: sharedSwitch)
     }
 }
 
@@ -195,7 +204,8 @@ enum SIWCSettings {
     /// record (its generation, or its staged replacement). `clientId` nil =
     /// the store's active registration.
     static func prepareActivation(store: SIWCStore, clientId: String? = nil, model: String, effort: String?,
-                                  textOnly: Bool, origin: String, acceptPending: Bool) throws -> PreparedChange {
+                                  textOnly: Bool, origin: String, acceptPending: Bool,
+                                  confirmedSharedSwitch: String? = nil) throws -> PreparedChange {
         let epoch = try ReplacementEpoch.read()
         let base = try KeychainHelper.strictSnapshot()
         let tokens = try store.readTokens(), registrations = try store.readRegistrations()
@@ -216,9 +226,21 @@ enum SIWCSettings {
             }
             op.expectGeneration = record.generation
         }
+        var change = PreparedChange(origin: origin, label: label, epoch: epoch)
+        change.acceptPending = acceptPending
+        change.reply = PreparedChange.jsonText(["schema": SetupAPICore.schemaVersion, "ok": true])
+        if let confirmedSharedSwitch {
+            guard let tokens, op.replacementId == nil, clientId != registrations?.active,
+                  try SIWCSharedSwitch.proposal(store: store).confirmation == confirmedSharedSwitch else {
+                throw SIWCSharedSwitch.refusal
+            }
+            op.kind = .sharedSwitch
+            op.switchApproval = try SIWCSharedSwitch.approval(confirmedSharedSwitch, store: store, op: op, file: tokens)
+            change.siwc = op
+            return change
+        }
         let delta = SIWCSelection.activationDelta(SIWCSelection.Choice(clientId: clientId, sub: registration.sub,
             generation: op.projectedGeneration, model: model, effort: effort, textOnly: textOnly))
-        var change = PreparedChange(origin: origin, label: label, epoch: epoch)
         for (key, value) in delta {
             change.expected[key] = SettingsDigest.of(base[key])
             if let value { if base[key] != value { change.writes[key] = value } }
@@ -227,9 +249,6 @@ enum SIWCSettings {
         change.deletes.sort()
         if change.writes.isEmpty && change.deletes.isEmpty { change.validateOnly = true }
         change.siwc = op
-        change.category = "ai"
-        change.acceptPending = acceptPending
-        change.reply = PreparedChange.jsonText(["schema": SetupAPICore.schemaVersion, "ok": true])
         return change
     }
 }
@@ -249,6 +268,9 @@ struct SIWCSaveRequest {
     /// after the settings token was waited for (Codex S9b round 1, C1).
     /// nil for every other caller: their saves are as they were.
     var stillValid: (@Sendable () throws -> Void)? = nil
+    /// The same question, asked before that decision: it waits for a file
+    /// that is only in use and is false on a real no.
+    var settled: (@MainActor @Sendable () async -> Bool)? = nil
 }
 
 enum SIWCSaveCommit: Equatable {
@@ -307,7 +329,7 @@ extension SettingsWriter {
         let before = ProviderReadiness.currentLoginFacts(stored: stored)
         var after = before
         if store.directory.standardizedFileURL.path == SIWCStore.resolved().directory.standardizedFileURL.path,
-           stored[ChatGPTRoute.siwcRegistrationKey] == SIWCEndpoint.registrationFingerprint(clientId: clientId) {
+           (try? store.readRegistrations())?.active == clientId {
             after.siwcLogin = false
         }
         return ProviderReadiness.removalRefusal(before: stored, after: stored, auth: (before, after))
@@ -336,13 +358,20 @@ extension SettingsWriter {
             return await refuse(gate.admissionClosedReason ?? "Briglia is busy; try again in a moment.")
         }
         defer { if !reused { gate.release(token); kickAfterSIWC() } }
-        if let why = host?.admissionRefusal() { return await refuse(why) }
-        guard (try? ReplacementEpoch.read()) == request.epoch else { return await refuse(Self.epochMessage) }
         // (Codex S9b round 1, C1) A request whose authority ended while this
         // save waited for the token saves nothing: this is the last decision
-        // before the first write (the journal), the token held.
-        if let stillValid = request.stillValid {
-            do { try stillValid() } catch { return await refuse(SIWCFlow.cancelledMessage) }
+        // before the first write (the journal), the token held. That
+        // decision can't wait. When it only met a file in use, that file is
+        // waited for, and everything here is looked at again.
+        var looks = 0
+        while true {
+            if let why = host?.admissionRefusal() { return await refuse(why) }
+            guard (try? ReplacementEpoch.read()) == request.epoch else { return await refuse(Self.epochMessage) }
+            guard let stillValid = request.stillValid else { break }
+            do { try stillValid(); break } catch {
+                looks += 1
+                guard looks < 5, let settled = request.settled, await settled() else { return await refuse(SIWCFlow.cancelledMessage) }
+            }
         }
         let store = request.signIn.store
         let fp = SIWCEndpoint.registrationFingerprint(clientId: request.result.clientId)

@@ -53,6 +53,11 @@ final class FakeBlobHost: @unchecked Sendable {
     private var log: [Request] = []
     /// (Stage S11) The bodies of the pings received, in order.
     private var pingBodies: [[UInt8]] = []
+    // Compare in place. Never add incoming routing hints to the request log.
+    private var expectedRoute: String?
+    private var routeMismatches = 0
+    func expectPingRoute(_ route: String?) { lock.withLock { expectedRoute = route } }
+    var pingRoutesMatched: Bool { lock.withLock { routeMismatches == 0 } }
     private var faultsValue = Faults()
     private var heldCount = 0
     private let loop: EventLoop
@@ -116,7 +121,10 @@ final class FakeBlobHost: @unchecked Sendable {
         switch (head.method, path) {
         case (.POST, "/ping"):
             // (Stage S11) The fake push endpoint: records the body.
-            lock.withLock { pingBodies.append(body) }
+            lock.withLock {
+                if head.headers["Briglia-Route"] != (expectedRoute.map { [$0] } ?? []) { routeMismatches += 1 }
+                pingBodies.append(body)
+            }
             let status = faults.pingStatus ?? 200
             record(status)
             return (status, [], [])

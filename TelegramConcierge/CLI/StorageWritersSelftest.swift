@@ -118,6 +118,110 @@ enum StorageWritersSelftest {
                   "status=\(shellRun.terminationStatus)")
         }
 
+        // Native watchers use the same isolated store and actual shell runner.
+        do {
+            func observation(_ detector: WatcherDetector, _ sample: String) throws -> WatcherDetector.Observation {
+                try detector.observe(sample, truncated: false, digest: { $0 })
+            }
+            let a = try observation(WatcherDetector(mode: .change), "A")
+            let b = try observation(a.next, "B")
+            let again = try observation(b.next, "A")
+            check("native change returns to original", a.event == nil && b.event == "B" && again.event == "A", "")
+            let t = try observation(WatcherDetector(mode: .condition), "true")
+            let f = try observation(t.next, "false")
+            let rise = try observation(f.next, "true")
+            let repeatTrue = try observation(rise.next, "true")
+            check("only rising edges", t.event == nil && f.event == nil && rise.event == "true" && repeatTrue.event == nil, "")
+            let baseline = try observation(WatcherDetector(mode: .new_items), #"[{"id":"a"}]"#)
+            let empty = try observation(baseline.next, "[]")
+            let items = try observation(empty.next, #"[{"id":"a"},{"id":"b"},{"id":"b"}]"#)
+            check("new items stable across empty feeds", baseline.event == nil && items.event == "b" && items.duplicates == 1, "")
+            check("malformed feed rejected", (try? observation(items.next, "not json")) == nil, "")
+            check("truncated sample rejected", (try? a.next.observe("X", truncated: true, digest: { $0 })) == nil, "")
+            try nativeWatcherRules(check: check)
+            let service = ReminderService.shared
+            let (row, _) = try await service.createScriptedReminder(triggerDate: Date().addingTimeInterval(3600),
+                prompt: "native test", recurrence: .daily, scriptSource: "echo A", deleteAfterFire: false,
+                detector: WatcherDetector(mode: .change))
+            let preview = try await service.candidate(source: "echo B", id: row.id, mode: nil, update: false)
+            let unchanged = await service.reminder(withId: row.id)
+            check("preview leaves baseline", preview.contains("would_fire=true") && unchanged?.detector == row.detector, preview)
+            check("preview shows what the script printed", preview.contains("It printed: B"), preview)
+            var refusal = ""
+            do { _ = try await service.candidate(source: "echo 'no route to host' >&2; exit 7", id: row.id, mode: nil, update: false) }
+            catch { refusal = error.localizedDescription }
+            check("a failed preview shows the script's error", refusal.contains("code 7") && refusal.contains("no route to host"), refusal)
+            // What an older Briglia does with the same row: it runs the file without the marker.
+            let older = Process()
+            older.executableURL = URL(fileURLWithPath: PlatformShell.path)
+            older.arguments = [row.scriptPath ?? ""]
+            let olderOutput = Pipe()
+            older.standardOutput = olderOutput
+            older.standardError = FileHandle.nullDevice
+            try older.run()
+            let olderText = olderOutput.fileHandleForReading.readDataToEndOfFile()
+            older.waitUntilExit()
+            check("a version without native modes fails on the script instead of announcing every sample",
+                  older.terminationStatus == 1 && olderText.isEmpty, "\(older.terminationStatus)")
+            // The poll loop works on the row as it is now, one check at a time.
+            var stale = row
+            stale.consecutiveFailures = 2
+            let claimed = await service.claimCheck(stale)
+            let second = await service.claimCheck(stale)
+            var busy = ""
+            do { try await service.manualPause(row.id) } catch { busy = error.localizedDescription }
+            await service.finishCheck(row.id)
+            check("a due check gets the current row and is reserved once",
+                  claimed?.id == row.id && claimed?.consecutiveFailures == nil && second == nil && busy.contains("being checked"), busy)
+            try await service.manualPause(row.id)
+            if case .success = await service.resumeScriptedReminder(id: row.id) {
+                check("manual pause refuses ambient resume", false, "")
+            }
+            await service._testInjectCheckedSaveFailure(true)
+            let rejected = try? await service.candidate(source: "echo C", id: row.id, mode: nil, update: true)
+            await service._testInjectCheckedSaveFailure(false)
+            let restored = await service.reminder(withId: row.id)
+            let original = await service.verifiedScriptSource(for: row)
+            check("failed replacement preserves original", rejected == nil && restored?.scriptPath == row.scriptPath && original.map(WatcherDetector.written) == "echo A", "")
+            _ = try await service.candidate(source: "echo B", id: row.id, mode: nil, update: true)
+            let paused = await service.reminder(withId: row.id)
+            check("updated in place while paused", paused?.isPaused == true && paused?.detector == row.detector, "")
+            let notices = await service.pendingCreationNotices()
+            check("the user is told which watcher got a new script",
+                  notices.contains { $0.contains("script replaced") && $0.contains("native test") && $0.contains("didn't ask") }, "\(notices)")
+            _ = try await service.resumeScriptedReminder(id: row.id, userInitiated: true).get()
+            guard let changed = await service.reminder(withId: row.id),
+                  case .fired("B", let cursor?) = await service.runCheckScript(for: changed) else {
+                throw ReminderService.ScriptValidationError(message: "Update lost baseline or failed to fire.")
+            }
+            await service.commitObservation(cursor, id: row.id)
+            await service.recordFireProduced(id: row.id)
+            await service.reloadFromDisk()
+            if let persisted = await service.reminder(withId: row.id),
+               case .noNews = await service.runCheckScript(for: persisted) {
+                check("native cursor survives reload", true, "")
+            } else {
+                check("native cursor survives reload", false, "")
+            }
+            _ = await service.deleteReminder(id: row.id)
+        } catch {
+            check("native watcher lifecycle", false, "\(error)")
+        }
+
+        do {
+            let service = ReminderService.shared
+            let (row, _) = try await service.createScriptedReminder(triggerDate: Date().addingTimeInterval(3600),
+                prompt: "failing test", recurrence: .daily, scriptSource: "true", deleteAfterFire: false)
+            _ = await service.pauseScriptedReminder(id: row.id)
+            try await service.manualPause(row.id)
+            var ambient = false
+            if case .success = await service.resumeScriptedReminder(id: row.id) { ambient = true }
+            check("a watcher paused by failures can be kept off on request", !ambient, "")
+            _ = await service.deleteReminder(id: row.id)
+        } catch {
+            check("pause after failures", false, "\(error)")
+        }
+
         // MARK: (b) conversation.json — real save path, planted 0644 → 0600, content replaced
         let conversationFile = dataRoot.appendingPathComponent("conversation.json").path
         let imagesDir = dataRoot.appendingPathComponent("images").path

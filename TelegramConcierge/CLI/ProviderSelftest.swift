@@ -318,7 +318,7 @@ struct ProviderSelftest: AsyncParsableCommand {
 
         // 7. /model mirror: a model switch on the active profile survives a
         //    round-trip through another profile.
-        ProviderProfiles.recordModelChange("glm-5.3", textOnly: true)
+        try KeychainHelper.saveBatch(ProviderProfiles.modelChange("glm-5.3", textOnly: true))
         try KeychainHelper.save(key: KeychainHelper.openAICompatibleModelKey, value: "glm-5.3")
         try ProviderProfiles.activate(.custom)
         try ProviderProfiles.activate(.opencode)
@@ -327,10 +327,10 @@ struct ProviderSelftest: AsyncParsableCommand {
               && load(KeychainHelper.textOnlyModelEnabledKey) == "true")
 
         // 8. /effort mirror.
-        ProviderProfiles.recordEffortChange("low")
+        try KeychainHelper.saveBatch(ProviderProfiles.effortChange("low"))
         check("/effort mirror lands in the active profile",
               load(ProviderProfiles.opencodeReasoningEffortKey) == "low")
-        ProviderProfiles.recordEffortChange(nil)
+        try KeychainHelper.saveBatch(ProviderProfiles.effortChange(nil))
         check("/effort off clears the active profile's effort",
               load(ProviderProfiles.opencodeReasoningEffortKey) == nil)
 
@@ -1170,6 +1170,16 @@ struct ProviderSelftest: AsyncParsableCommand {
         let glmMax = (await manager.handleTerminalCommand("/model glm-5.3-flash") ?? []).joined(separator: "\n")
         check("P3 a chat-completions effort GLM accepts ('max') survives a re-switch",
               KeychainHelper.load(key: KeychainHelper.openAICompatibleReasoningEffortKey) == "max" && !glmMax.contains("cleared"), glmMax)
+        // A save can fail, for example while another assistant hangs.
+        let unchanged = KeychainHelper.loadSnapshot()
+        KeychainHelper._testFailWrites = true
+        var unsaved: [String] = []
+        for command in ["/model gpt-5.6-luna", "/effort low"] {
+            unsaved.append((await manager.handleTerminalCommand(command) ?? []).joined(separator: "\n"))
+        }
+        KeychainHelper._testFailWrites = false
+        check("P3 /model and /effort say so when the change could not be saved, and change nothing",
+              unsaved.allSatisfy { $0.contains("✖") && !$0.contains("✅") } && KeychainHelper.loadSnapshot() == unchanged, "\(unsaved)")
 
         // P4 — derivation on read beats a stale slot (hand edits, external writers).
         try KeychainHelper.save(key: ProviderProfiles.runtimeProtocolKey, value: "responses")

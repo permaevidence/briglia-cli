@@ -12,20 +12,19 @@
 # known vector, never against live content), the installer verifies the
 # signed release envelope with the embedded public key, then downloads the
 # exact version-pinned asset it authenticates, enforcing size and SHA-256.
-# Without that capability it falls back to a plainly disclosed TLS bootstrap
-# (checksum from the same origin). Either way, the FIRST install trusts the
-# origin that served this script; the installed binary's pinned key protects
-# every later update.
+# Linux requires a working verifier before any download. macOS tries its
+# built-in verifier first and can still use the disclosed TLS bootstrap
+# (checksum from the same origin) unless signed-only mode is requested.
+# The FIRST install trusts the origin that served this script. The installed
+# binary's pinned key protects every later update.
 #
 #   BRIGLIA_INSTALL_DIR=/some/bin   install location. Default: ~/.local/bin
 #                               (user-writable, so remote /upgrade from
 #                               Telegram never needs a sudo password);
 #                               /usr/local/bin when running as root.
 #   BRIGLIA_RELEASE_BASE=…          alternate releases base (staging/testing)
-#   BRIGLIA_SIGNED_ONLY=1           install only a release whose signature this
-#                               machine verifies: no TLS-only fallback; without
-#                               a working verifier nothing is downloaded or
-#                               placed.
+#   BRIGLIA_SIGNED_ONLY=1           require signature verification on macOS too.
+#                               Linux always requires verification.
 #   BRIGLIA_INSTALL_LOCK_WAIT=60    seconds to wait for the shared placement
 #                               lock (another install placing Briglia now).
 #
@@ -35,7 +34,7 @@ set -euo pipefail
 
 RELEASE_BASE="${BRIGLIA_RELEASE_BASE:-https://github.com/permaevidence/briglia-cli/releases}"
 # Stamped at the key ceremony (64 hex chars of the raw Ed25519 public key).
-# Empty = pre-ceremony build: TLS bootstrap only.
+# Empty = pre-ceremony build. Only macOS can use the TLS bootstrap.
 BRIGLIA_RELEASE_PUBKEY_HEX="621031636aa2bb2edb64a58f2f72de7bc3559b08d717c79b4251f8b1e35b8a95" # STAMP-INSTALLER-KEY
 
 OS="$(uname -s)"
@@ -654,12 +653,15 @@ else
         fi
         exit 1
     fi
-    if [ -n "$BRIGLIA_RELEASE_PUBKEY_HEX" ] && [ "$OS" = "Darwin" ]; then
-        echo "⚠ This Mac's built-in tools could not verify the release signature here; installing over HTTPS/TLS only."
-    elif [ -n "$BRIGLIA_RELEASE_PUBKEY_HEX" ]; then
+    if [ "$OS" = "Linux" ]; then
         echo "⚠ This system lacks python3 or an Ed25519-capable openssl, so the release"
-        echo "  signature CANNOT be verified here. Proceeding over HTTPS/TLS only —"
-        echo "  first-install authenticity rests on the TLS connection to github.com."
+        echo "  signature CANNOT be verified here. Refusing to download or install Briglia."
+        echo "  Install Python 3 and OpenSSL 3 with Ed25519 support, then run the installer again."
+        exit 1
+    fi
+    # Only Darwin can reach the TLS bootstrap.
+    if [ -n "$BRIGLIA_RELEASE_PUBKEY_HEX" ]; then
+        echo "⚠ This Mac's built-in tools could not verify the release signature here; installing over HTTPS/TLS only."
     else
         echo "⚠ Pre-release installer build without an embedded release key —"
         echo "  installing over HTTPS/TLS only."

@@ -5,9 +5,12 @@ import Foundation
 extension ProfileHarness {
     func sharedProbe(_ profile: String?, _ action: String, _ arg: String? = nil, extraEnv: [String: String] = [:]) -> [String: Any] {
         let r = run((profile.map { ["--profile", $0] } ?? []) + ["__shared-login-probe", action] + (arg.map { [$0] } ?? []), extraEnv: extraEnv)
+        let rotation = action == "services" && ServiceProbeFailure.tracks(arg)
+        if rotation, r.status != 0 { return ["ok": false] }
         for line in r.out.split(separator: "\n").reversed() where line.hasPrefix("{") {
             if let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] { return o }
         }
+        if rotation { return ["ok": false] }
         return ["error": "no output: \(r.status) \(r.out.suffix(300))"]
     }
 

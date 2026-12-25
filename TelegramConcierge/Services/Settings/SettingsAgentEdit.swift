@@ -20,6 +20,7 @@ enum SettingsAgentEdit {
     static let formattingNote = "secrets.json was saved through Briglia's settings writer: only the keys you changed were written, and the file was re-serialized (its formatting and key order are Briglia's own)."
 
     static func parse(_ text: String) -> [String: String]? {
+        if ProviderAccounts.enabled { return try? ProviderAccounts.decode(Data(text.utf8)) }
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var out: [String: String] = [:]
@@ -59,6 +60,51 @@ enum SettingsAgentEdit {
         return change
     }
 
+    /// The file tools edit the physical file. Shared keys and the shared
+    /// part of the server list exist only in the effective view. Check the
+    /// physical basis first, then carry effective preconditions through the
+    /// normal settings writer. A field added to an extra is a local override.
+    static func accountDelta(_ delta: Delta, original: [String: String], updated: [String: String]) throws -> Delta {
+        guard ProviderAccounts.enabled else { return delta }
+        let managed = [ProviderAccounts.bindingKey, ProviderAccounts.backendMigrated, ProviderAccounts.webFallback]
+        guard Set(delta.keys).isDisjoint(with: managed) else {
+            throw ProviderAccounts.Failure("Edit the provider fields individually. Account bindings are maintained automatically.")
+        }
+        let raw = try ProviderAccounts.read(StoragePaths.configRoot)
+        let basis = Set(delta.keys).union(CredentialCatalog.Service.dependencies(of: Set(delta.keys)))
+        for key in basis.union([ProviderAccounts.bindingKey]) where !ProviderAccounts.same(raw[key], original[key]) {
+            throw ProviderAccounts.Failure("Provider settings changed. Read the file again before editing.")
+        }
+        let view = try ProviderAccounts.view()
+        guard try ProviderAccounts.read(StoragePaths.configRoot) == raw else { throw ProviderAccounts.Failure() }
+        var result = delta
+        for key in basis { result.expected[key] = .some(view.store[key]) }
+        if delta.keys.contains(ProviderServers.listKey), let bindings = view.bindings {
+            let shared = try ProviderAccounts.servers(view.store).filter { !bindings.privateServers.contains($0.id) }
+            let edited = try ProviderAccounts.servers(updated)
+            guard Set(edited.map(\.id)).isDisjoint(with: shared.map(\.id)) else { throw ProviderAccounts.Failure() }
+            result.deletes.removeAll { $0 == ProviderServers.listKey }
+            result.writes[ProviderServers.listKey] = ProviderServers.encode(edited + shared)
+        }
+        // Never replay a key edit against a different server after a hop.
+        if delta.keys.contains(ProviderProfiles.customApiKeyKey) || delta.keys.contains(ProviderProfiles.customBaseURLKey) {
+            for key in [ProviderServers.customBindingKey, ProviderProfiles.customApiKeyKey, ProviderProfiles.customBaseURLKey] {
+                guard ProviderAccounts.same(raw[key], original[key]) else { throw ProviderAccounts.Failure() }
+                result.expected[key] = view.store[key]
+            }
+        }
+        if delta.keys.contains(KeychainHelper.openAICompatibleApiKeyKey) || delta.keys.contains(KeychainHelper.openAICompatibleBaseURLKey) {
+            for key in [ProviderProfiles.activeProfileKey, KeychainHelper.openAICompatibleBaseURLKey, KeychainHelper.openAICompatibleApiKeyKey] {
+                guard ProviderAccounts.same(raw[key], original[key]) else { throw ProviderAccounts.Failure() }
+                result.expected[key] = view.store[key]
+            }
+        }
+        var next = view.store.merging(result.writes) { $1 }
+        for key in result.deletes { next[key] = nil }
+        try ProviderAccounts.checkKeyAddresses(next, from: view.store)
+        return result
+    }
+
     /// The in-process owner's immediate path (set by the daemon).
     nonisolated(unsafe) static var immediateOwner: (@MainActor (PreparedChange) async -> SettingsCommitResult)?
 
@@ -73,7 +119,9 @@ enum SettingsAgentEdit {
             return .refused("edit refused: the Telegram bot token is managed by /switchbot")
         }
         let prepared: PreparedChange
-        do { prepared = try change(d, label: label) } catch { return .refused("\(error)") }
+        do {
+            prepared = try change(accountDelta(d, original: original, updated: updated), label: label)
+        } catch { return .refused("\(error)") }
         let commit: @MainActor (PreparedChange) async -> SettingsCommitResult = immediateOwner ?? { change in
             let host = OfflineAgentEditHost()
             let writer = SettingsWriter(host: host)

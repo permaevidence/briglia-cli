@@ -2008,7 +2008,7 @@ actor SubagentRunner {
             }
             return nil
         } catch {
-            print("[SubagentRunner] Failed to summarize evicted context: \(error.localizedDescription)")
+            print("[SubagentRunner] Failed to summarize evicted context: \(LogText.reason(error))")
             return nil
         }
     }
@@ -2110,7 +2110,7 @@ actor SubagentRunner {
             try Task.checkCancellation()
             return MarkerNeutralizer.escape(summary)
         } catch {
-            print("[SubagentRunner] Failed to summarize oversized batch: \(error.localizedDescription)")
+            print("[SubagentRunner] Failed to summarize oversized batch: \(LogText.reason(error))")
             return nil
         }
     }

@@ -886,7 +886,7 @@ extension ConversationManager {
             let used = backgroundPruneRequestLedger[ledgerKey, default: 0]
             guard used & 2 == 0 else { throw error }
             backgroundPruneRequestLedger[ledgerKey] = used | 2
-            bgPruneLog("bgprune.converge.reduce", "\(requestKey): \(error.localizedDescription)")
+            bgPruneLog("bgprune.converge.reduce", "\(requestKey): \(LogText.reason(error))")
             let reduction = try await bgPruneReduce(runId: runId, requestKey: requestKey, appliedAlready: false,
                 execution: execution, need: { estimate, maximum, _ in estimate > maximum }, admitted: admitted,
                 liveRounds: liveRounds, afterApply: afterApply, inline: inline)
@@ -899,7 +899,7 @@ extension ConversationManager {
                 bgPruneLog("bgprune.converge.disengaged", requestKey)
                 throw error
             }
-            print("[BackgroundPrune] resending after reduction; first error: \(error.localizedDescription)")
+            print("[BackgroundPrune] resending after reduction; first error: \(LogText.reason(error))")
             let response = try await resend()
             // A successful resend is returned as is; a completed OFF during
             // the resend (or the identity lookup) skips the ON bookkeeping
@@ -1243,7 +1243,7 @@ extension ConversationManager {
                         } catch {
                             if isCancellation(error) { return .cancelled }
                             if !rejectThrownReply(error, "retry \(attempt) after tool refusal") {
-                                print("[ConversationManager] Prune summary retry \(attempt) failed after refusing tool calls: \(error)")
+                                print("[ConversationManager] Prune summary retry \(attempt) failed after refusing tool calls: \(LogText.reason(error))")
                             }
                         }
                     }
@@ -1263,7 +1263,7 @@ extension ConversationManager {
             return rejectedFallback()
         } catch {
             if isCancellation(error) { return .cancelled }
-            print("[ConversationManager] Failed to generate prune summary: \(error)")
+            print("[ConversationManager] Failed to generate prune summary: \(LogText.reason(error))")
             DebugTelemetry.log(
                 .info,
                 summary: "prune summary fallback: request failed",
@@ -1302,7 +1302,7 @@ extension ConversationManager {
             for file in files {
                 if file.data.count > Self.descriptionMaxFileSizeBytes {
                     fallbackDescriptions[file.filename] = "Large file (\(file.data.count / 1024)KB)"
-                    print("[ConversationManager] Skipping \(file.filename) for description: \(file.data.count) bytes exceeds \(Self.descriptionMaxFileSizeBytes) limit")
+                    print("[ConversationManager] Skipping a \(LogText.kind(file.filename)) for description: \(file.data.count) bytes exceeds \(Self.descriptionMaxFileSizeBytes) limit")
                     continue
                 }
                 if file.mimeType.lowercased() == "application/pdf",
@@ -1310,7 +1310,7 @@ extension ConversationManager {
                    doc.pageCount > Self.descriptionMaxPDFPages {
                     if let slicedData = doc.sliceData(pages: 1...Self.descriptionMaxPDFPages) {
                         cappedFiles.append((filename: file.filename, data: slicedData, mimeType: file.mimeType))
-                        print("[ConversationManager] Capped \(file.filename) from \(doc.pageCount) to \(Self.descriptionMaxPDFPages) pages for description")
+                        print("[ConversationManager] Capped a \(LogText.kind(file.filename)) from \(doc.pageCount) to \(Self.descriptionMaxPDFPages) pages for description")
                     } else {
                         fallbackDescriptions[file.filename] = "PDF document (\(doc.pageCount) pages)"
                     }
@@ -1339,7 +1339,7 @@ extension ConversationManager {
                 record.generated = descriptions
                 overlay.merge(descriptions) { current, _ in current }
             } catch {
-                print("[ConversationManager] Failed to generate prune-time file descriptions: \(error)")
+                print("[ConversationManager] Failed to generate prune-time file descriptions: \(LogText.reason(error))")
             }
         }
         return results

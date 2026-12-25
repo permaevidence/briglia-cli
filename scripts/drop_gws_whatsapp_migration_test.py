@@ -11,6 +11,8 @@ from web_subagent_r2_wire_migration import migrate_wire_fixtures as web, swift_b
 from harness_identity_migration import migrate_wire_fixtures as identity
 from agents_md_migration import migrate_wire_fixtures as agents_md
 from image_explicit_send_migration import migrate_wire_fixtures as image
+from manage_reminders_migration import reverse_swift
+from bash_waits_migration import reverse_swift as reverse_waits
 from drop_gws_whatsapp_migration import (RULE, EDITS, BEFORE, AFTER, OLD_MARKER, forward, reverse,
     migrate_wire_fixtures, reverse_candidate)
 
@@ -39,7 +41,9 @@ class DropGwsWhatsAppMigrationTests(unittest.TestCase):
     def test_rule_matches_the_source(self):
         models = (SOURCE / 'Models/ToolModels.swift').read_text()
         provider = (SOURCE / 'Services/EmailCalendarProvider.swift').read_text()
-        self.assertIn('(gh auth, config files)', models)
+        # The reviewed sentence went with the 0.2.87 manage_reminders text;
+        # undoing exactly that change must bring it back.
+        self.assertIn('(gh auth, config files)', reverse_swift(reverse_waits(models.encode())).decode())
         self.assertNotIn('gws login', models)
         self.assertIn('currently messaging from.', models)
         self.assertNotIn('(Telegram or WhatsApp)', models)

@@ -37,6 +37,10 @@ freshly built binary's private-name link. Output lines are read without
 their leading spaces (those suites indent their marks). A break may change
 several places at once: its file is then a list of (file, old, new).
 
+Start it as an ordinary user, not as root: root may write in every folder, so
+the checks PL5 to PL9 do not run, and HB242, HB243 and HB246 would go unseen.
+As root it refuses to start with one of them (choose others with --only).
+
 Usage: python3 scripts/host_contract_break_test.py [--in-place | --keep-build DIR] [--only HB1,HB2] [--check-anchors] [--verbose]
 """
 import argparse
@@ -66,6 +70,7 @@ SESSION = "TelegramConcierge/CLI/TerminalSession.swift"
 MENU = "TelegramConcierge/CLI/Menu/MenuCommand.swift"
 MAIN = "TelegramConcierge/CLI/AdaMain.swift"
 UPGRADE = "TelegramConcierge/CLI/UpgradeService.swift"
+SOLO = "TelegramConcierge/CLI/SoloPublication.swift"
 CONTROL = "TelegramConcierge/Services/ConversationManager+ControlCommands.swift"
 ASSISTANTS = "TelegramConcierge/CLI/AssistantControl.swift"
 SCAN = H + "SupervisorScan.swift"
@@ -508,8 +513,8 @@ BREAKS = [
      "        var status: Int32 = 0\n        _ = waitpid(pid, &status, 0)\n        Foundation.exit(0)\n", group("supervisor"), False),
     # Round 9.
     ("HB137 the record is renamed over whatever took its name while it was written", "HF9", CONTEXT,
-     "        do { try requireAbsentOrPlain(name) } catch {\n            unlinkat(descriptor, temporary, 0)\n            throw error\n        }\n",
-     "", group("units"), False),
+     "            try validate()\n            try requireAbsentOrPlain(name)\n        } catch {",
+     "            try validate()\n        } catch {", group("units"), False),
     ("HB138 the restart record is removed by its name, whichever file has it now", "HF10", "TelegramConcierge/Services/Host/HostExitRecord.swift",
      "        if (try? dir.remove(HostFiles.exit.lastPathComponent, ifStill: identity, contents: data)) == nil {\n",
      "        if (try? dir.remove(HostFiles.exit.lastPathComponent)) == nil, identity.inode >= 0 {\n", group("units"), False),
@@ -549,7 +554,7 @@ BREAKS = [
      "        URL(fileURLWithPath: path).lastPathComponent == lockName\n",
      "        !path.isEmpty\n", group("units"), False),
     ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
-     '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
+     '               : "Restart Briglia to set one up (it starts in setup mode: run `\\(AssistantProfile.commandPrefix) menu`)."\n',
      '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),
     # The landing folder and the other folders macOS guards with a privacy prompt.
     ("HB150 the landing folder is made on the startup path again (as in v0.2.75)", "LD1", SESSION,
@@ -846,6 +851,21 @@ BREAKS = [
     ("HB241 setup runs an Apple shim without developer tools", "DT1", "TelegramConcierge/Services/ToolPacks/PackCLT.swift",
      "        return developerTool(name, probe)\n", "        return path\n", group("developer-tools"), True),
 
+    # The lock beside the program where the user may not write (`sudo`).
+    ("HB242 whoever may not write beside the program is refused", "PL5", SOLO,
+     "        if let name = foreignPlacement(in: dir) { return lock(name, LOCK_SH, in: dir) }\n", "", group("units"), False),
+    ("HB243 there, a held lock file sends readers to the folder", "PL6", SOLO,
+     "        if let name = foreignPlacement(in: dir) { return lock(name, LOCK_SH, in: dir) }\n",
+     "        if let name = foreignPlacement(in: dir) {\n            let result = lock(name, LOCK_SH, in: dir)\n"
+     "            if case .busy = result { return lock(\".\", LOCK_SH, in: dir) }\n            return result\n        }\n", group("units"), False),
+    ("HB244 a missing lock file sends every reader to the folder", "PL1", SOLO,
+     "guard faccessat(dir.descriptor, \".\", W_OK, 0) != 0, rights.contains(errno) else { return nil }\n",
+     "guard faccessat(dir.descriptor, \".\", F_OK, 0) == 0 else { return nil }\n", group("units"), False),
+    ("HB245 a reader does not notice that the program's folder was replaced", "PL4", SOLO,
+     "        return dir.stillNamed() && fstat(fd, &held) == 0\n", "        return fstat(fd, &held) == 0\n", group("units"), False),
+    ("HB246 there, a pipe nobody can open counts as an unreadable lock file", "PL8", SOLO,
+     "            && info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1 ? \".\" : nil\n", "            ? \".\" : nil\n", group("units"), False),
+
     # 0.2.82 X2: activity as observed over the host socket.
     ("X82-A1 a main turn never increments turns_started", "HA3", STATUS,
      "            if working { started += 1 }\n", "", group("socket"), False),
@@ -876,12 +896,8 @@ BREAKS = [
      "                    Task { await flushParkedOutbound() }\n",
      "                    await flushParkedOutbound()\n", group("socket"), False),
     ("X82-A8 the turn finishes without waiting for its final Telegram send", "HA10", "TelegramConcierge/Services/ConversationManager+MidTurn.swift",
-     "                            try await sendText(finalResponse, to: replyTo)\n",
-     "                            if replyTo.kind == .telegram {\n"
-     "                                _ = Task { try? await self.sendText(finalResponse, to: replyTo) }\n"
-     "                            } else {\n"
-     "                                try await sendText(finalResponse, to: replyTo)\n"
-     "                            }\n", group("socket"), False),
+     "                        try await sendText(finalResponse, to: replyTo)\n",
+     "                        if replyTo.kind == .telegram {\n                            _ = Task { try? await self.sendText(finalResponse, to: replyTo) }\n                        } else {\n                            try await sendText(finalResponse, to: replyTo)\n                        }\n", group("socket"), False),
     ("X82-A9 the turn finishes without waiting for its queued document", "HA12", "TelegramConcierge/Services/ConversationManager+MidTurn.swift",
      "                        try await self?.sendDocument(data, filename: filename, caption: caption, mimeType: mimeType, to: replyTo)\n",
      "                        _ = Task { @MainActor [weak self] in\n"
@@ -978,11 +994,14 @@ BREAKS = [
     ("U84-18 a repeated terminal receipt is acknowledged without confirming durability",
      "uncertain receipt 2 not", H + "HostUpdateRequests.swift",
      "                    _ = try files.confirm(current, id: current.id)\n", "", "__upgrade-intent-selftest", False),
+    ("U84-24 a ready update hides that it waits for the other assistants",
+     "a ready update says that it waits for the other assistants", "TelegramConcierge/Services/UpgradeStatus.swift",
+     'let waiting = othersBusy && record.cli?.state == .accepted ? "free" : record.waitingFor',
+     "let waiting = record.waitingFor", "__upgrade-intent-selftest", False),
     ("U84-19 the last recipient check lets update text reach a UI-capable phone",
      "manager-exec-progress-solo no update chat to UI", H + "HostNotices.swift",
-     "let device = phones.first(where: { $0.key.hex == key && $0.pairingGeneration == generation }),\n"
-     "              !device.updatesUI else { return .absent }",
-     "let device = phones.first(where: { $0.key.hex == key && $0.pairingGeneration == generation }) else { return .absent }",
+     "        guard !device.updatesUI else { return .absent }\n",
+     "",
      "__phone-channel-selftest --only manager-exec-progress-solo", False),
     ("U84-20 a solo download sends the coordinated pause warning to the old phone",
      "manager-exec-progress-solo only download at staging", "TelegramConcierge/Services/ConversationManager+UpgradeExecution.swift",
@@ -1063,7 +1082,7 @@ BREAKS = [
      "return admission.closed() != true", "return admission.closed() != nil", group("route-status"), False),
     ("QS84-16 recovery reports an interrupted unjournaled write as refused", "RP70 interrupted after settings write",
      "TelegramConcierge/Services/Settings/SettingsCallerRequests.swift",
-     'records[index].state = "uncertain"', 'records[index].state = records[index].timedSelector == true ? "refused" : "uncertain"',
+     "records[index].state = \"uncertain\"\n                records[index].message = \"Briglia stopped before recording", "records[index].state = records[index].timedSelector == true ? \"refused\" : \"uncertain\"\n                records[index].message = \"Briglia stopped before recording",
      group("route-status"), False),
 ]
 
@@ -1251,6 +1270,10 @@ def main():
         if unknown or not wanted:
             print(f"✖ --only names no known break: {sorted(unknown) or args.only}")
             return 2
+    unseen = {"HB242", "HB243", "HB246"} & {b[0].split()[0] for b in wanted}
+    if unseen and os.geteuid() == 0:
+        print(f"✖ {', '.join(sorted(unseen))} need an ordinary user: root may write in every folder")
+        return 2
     global IN_PLACE
     IN_PLACE = args.in_place
     work = Path(tempfile.mkdtemp(prefix="briglia-host-breaks-"))

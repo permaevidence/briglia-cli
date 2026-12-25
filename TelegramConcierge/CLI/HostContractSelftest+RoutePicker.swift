@@ -276,6 +276,16 @@ enum HostContractRoutePicker {
         let stale = await writer.applyStaged(category: "ai")
         log.check("RP19b a waiting activation cannot copy an obsolete key into the runtime slot",
                   queued.state == .pending && stale?.state == .refused && (try? KeychainHelper.strictSnapshot()) == rotated)
+        owner.busy = true
+        let patient = try await writer.commit(prepare(request("rp-other-saves", "openai", "lab-api-model", "default", from: status())))
+        try KeychainHelper.saveBatch([KeychainHelper.structuredUserContextKey: "a new fact", KeychainHelper.jinaApiKeyKey: "rp-reader"])
+        owner.busy = false
+        let kept = await writer.applyStaged(category: "ai")
+        let chosen = try KeychainHelper.strictSnapshot()
+        log.check("RP19c a waiting choice is taken although memories and a tool's key were saved meanwhile",
+                  patient.state == .pending && kept?.state == .applied && chosen[ProviderProfiles.activeProfileKey] == "openai"
+                  && chosen[KeychainHelper.structuredUserContextKey] == "a new fact" && chosen[KeychainHelper.jinaApiKeyKey] == "rp-reader")
+        try KeychainHelper.transaction { $0 = rotated }
     }
 
     static func legacy(_ log: HostCheckLog, _ login: SubscriptionAuthStore) async throws {

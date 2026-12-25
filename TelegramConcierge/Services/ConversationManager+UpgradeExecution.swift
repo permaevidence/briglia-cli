@@ -198,6 +198,7 @@ extension ConversationManager {
         guard try await checkpoint() else { return }
         settings.solo = solo
         defer {
+            upgradeWaitingFor = []
             if UpgradeBarrier.current()?.state == .stuck { waitForUpgradeRepair(settings) }
             else if solo || upgradeParkedFor != nil { upgradeParkedFor = nil; resumeAdmission() }
         }
@@ -220,6 +221,9 @@ extension ConversationManager {
             if adaCLIVersion.hasSuffix("-dev") { await self.upgradeEventForTesting?("ready") }
             guard solo || (MemberEntry.current?.held == true && self.upgradeMonitorTask?.isCancelled == false) else { return false }
             return await self.readyForUpgrade(work)
+        }
+        settings.onWaiting = { [weak self] names in
+            Task { @MainActor in self?.upgradeWaitingFor = names }
         }
         settings.progress = { [weak self] line in
             Task { @MainActor in

@@ -39,6 +39,25 @@ enum CredentialCatalog {
         /// Masking (`treatment == .redact`) is the other property: the
         /// labelled service keys are masked and stay editable.
         var editProtected = false
+        /// Fixed-endpoint model account. Compatible servers bind the key
+        /// and address together. The runtime slot may be a login generation.
+        var modelAccount = false
+        var service: Service? = nil
+    }
+
+    /// The smallest independent unit of inheritance is a complete service.
+    enum Service: String, CaseIterable, Sendable {
+        case search, voice, images
+
+        var keys: [String] { CredentialCatalog.entries.filter { $0.service == self }.map(\.key) }
+
+        static func dependencies(of keys: Set<String>) -> Set<String> {
+            var result = Set<String>()
+            for group in allCases where !keys.isDisjoint(with: group.keys) {
+                result.formUnion(group.keys)
+            }
+            return result
+        }
     }
 
     /// A key family whose members are constructed at runtime (prefix match).
@@ -138,32 +157,35 @@ enum CredentialCatalog {
         Entry(key: SIWCSurface.invitedKey, treatment: .notSecret),
         Entry(key: ProviderProfiles.subscriptionTextOnlyKey, treatment: .notSecret),
 
+        Entry(key: ProviderAccounts.bindingKey, treatment: .notSecret),
+        Entry(key: ProviderAccounts.backendMigrated, treatment: .notSecret),
+        Entry(key: ProviderAccounts.webFallback, treatment: .notSecret),
         // Model providers (visible by owner decision)
-        Entry(key: KeychainHelper.openRouterApiKeyKey, treatment: .visible),
+        Entry(key: KeychainHelper.openRouterApiKeyKey, treatment: .visible, modelAccount: true),
         Entry(key: KeychainHelper.openAICompatibleApiKeyKey, treatment: .visible),
-        Entry(key: ProviderProfiles.opencodeApiKeyKey, treatment: .visible),
+        Entry(key: ProviderProfiles.opencodeApiKeyKey, treatment: .visible, modelAccount: true),
         Entry(key: ProviderProfiles.customApiKeyKey, treatment: .visible),
-        Entry(key: ProviderProfiles.openaiApiKeyKey, treatment: .visible),
+        Entry(key: ProviderProfiles.openaiApiKeyKey, treatment: .visible, modelAccount: true),
 
         // Web search / extraction
-        Entry(key: KeychainHelper.serperApiKeyKey, treatment: .visible),
-        Entry(key: KeychainHelper.jinaApiKeyKey, treatment: .visible),
-        Entry(key: KeychainHelper.keylessSearchKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.serperApiKeyKey, treatment: .visible, service: .search),
+        Entry(key: KeychainHelper.jinaApiKeyKey, treatment: .visible, service: .search),
+        Entry(key: KeychainHelper.keylessSearchKey, treatment: .notSecret, service: .search),
         Entry(key: KeychainHelper.phoneAppEnabledKey, treatment: .notSecret),
         Entry(key: KeychainHelper.keepAwakeEnabledKey, treatment: .notSecret),
         // /websearch's choice (live menu plan B.4) and the settings writer's
         // bookkeeping (attempt markers, scope publication marker).
-        Entry(key: WebSearchBackend.secretsSelectionKey, treatment: .notSecret),
+        Entry(key: WebSearchBackend.secretsSelectionKey, treatment: .notSecret, service: .search),
         Entry(key: SettingsWriter.scopePublishedKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.webSearchOpenAIApiKeyKey, treatment: .visible),
-        Entry(key: KeychainHelper.webSearchOpenCodeApiKeyKey, treatment: .visible),
+        Entry(key: KeychainHelper.webSearchOpenAIApiKeyKey, treatment: .visible, service: .search),
+        Entry(key: KeychainHelper.webSearchOpenCodeApiKeyKey, treatment: .visible, service: .search),
 
         // Voice transcription
-        Entry(key: KeychainHelper.openAITranscriptionApiKeyKey, treatment: .visible),
+        Entry(key: KeychainHelper.openAITranscriptionApiKeyKey, treatment: .visible, service: .voice),
 
         // Image generation
-        Entry(key: KeychainHelper.geminiApiKeyKey, treatment: .visible),
-        Entry(key: KeychainHelper.openAIImageApiKeyKey, treatment: .visible),
+        Entry(key: KeychainHelper.geminiApiKeyKey, treatment: .visible, service: .images),
+        Entry(key: KeychainHelper.openAIImageApiKeyKey, treatment: .visible, service: .images),
 
         // Email / calendar
         Entry(key: KeychainHelper.agentMailApiKeyKey, treatment: .visible),
@@ -178,16 +200,16 @@ enum CredentialCatalog {
         Entry(key: KeychainHelper.balanceThresholdJinaTokensKey, treatment: .notSecret),
 
         // Image generation settings
-        Entry(key: KeychainHelper.imageGenerationProviderKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.geminiImageModelKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.geminiImageOutputImageCostPerMillionTokensUSDKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.openAIImageModelKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.openAIImagePreciseModelKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.openAIImageQualityKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.openAIImageOutputFormatKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.openAIImageModerationKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.imageGenerationProviderKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.geminiImageModelKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.geminiImageOutputImageCostPerMillionTokensUSDKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.openAIImageModelKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.openAIImagePreciseModelKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.openAIImageQualityKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.openAIImageOutputFormatKey, treatment: .notSecret, service: .images),
+        Entry(key: KeychainHelper.openAIImageModerationKey, treatment: .notSecret, service: .images),
 
         // Persona
         Entry(key: KeychainHelper.assistantNameKey, treatment: .notSecret),
@@ -197,7 +219,7 @@ enum CredentialCatalog {
 
         // Model settings
         Entry(key: KeychainHelper.openRouterModelKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.openRouterWebSearchModelKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.openRouterWebSearchModelKey, treatment: .notSecret, service: .search),
         Entry(key: KeychainHelper.openRouterProvidersKey, treatment: .notSecret),
         Entry(key: OpenRouterPinMap.storageKey, treatment: .notSecret),
         Entry(key: OpenRouterPinMap.corruptBackupKey, treatment: .notSecret),
@@ -206,7 +228,7 @@ enum CredentialCatalog {
         Entry(key: KeychainHelper.openRouterToolSpendLimitPerTurnUSDKey, treatment: .notSecret),
         Entry(key: KeychainHelper.openRouterToolSpendLimitDailyUSDKey, treatment: .notSecret),
         Entry(key: KeychainHelper.openRouterToolSpendLimitMonthlyUSDKey, treatment: .notSecret),
-        Entry(key: KeychainHelper.voiceTranscriptionProviderKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.voiceTranscriptionProviderKey, treatment: .notSecret, service: .voice),
         Entry(key: KeychainHelper.llmProviderKey, treatment: .notSecret),
         Entry(key: KeychainHelper.lmStudioBaseURLKey, treatment: .notSecret),
         Entry(key: KeychainHelper.lmStudioModelKey, treatment: .notSecret),

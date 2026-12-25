@@ -100,6 +100,23 @@ enum MediaRouting {
 
     static var imageBackend: ImageBackend { imageBackend(stored: KeychainHelper.loadSnapshot()) }
 
+    /// Multi-assistant image actors take the whole configuration together.
+    /// A retry must still belong to that same operation, even after a
+    /// reentrant configure call or a settings edit by another process.
+    static func imageConfiguration(for backend: ImageBackend) throws -> [String: String]? {
+        guard ProviderAccounts.enabled else { return nil }
+        let snapshot = try ProviderAccounts.serviceSnapshot()
+        guard servedImageBackend(stored: snapshot) == backend else { throw ProviderAccounts.Failure() }
+        let keys = Set(CredentialCatalog.Service.images.keys)
+        return snapshot.filter { keys.contains($0.key) }
+    }
+
+    static func checkImageConfiguration(_ original: [String: String]?, for backend: ImageBackend) throws {
+        let current = try imageConfiguration(for: backend)
+        guard CredentialCatalog.Service.images.keys.allSatisfy({ ProviderAccounts.same(current?[$0], original?[$0]) })
+        else { throw ProviderAccounts.Failure() }
+    }
+
     /// The image backend that serves a request now, or nil when the selected
     /// one has no key (rule 3, or Gemini selected without a Google key) —
     /// for wording that must not claim images work.

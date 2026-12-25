@@ -3,11 +3,11 @@ import Foundation
 // The menu's Sign in with ChatGPT card (SIWC plan §2.1, §3.2 step 10, §3.10,
 // §5, §5.1). The flow lives in the process that serves the page: the
 // running daemon (live hub) or, with no daemon, this menu process (it then
-// publishes through a short offline commit). Nothing here sends a token,
-// the host ID or an email to the page.
+// publishes through a short offline commit). The saved email is confined
+// to an explicit local card request, separate from the page status.
 
 extension MenuWorkflow {
-    static let siwcActions: Set<String> = ["siwc_method", "siwc_continue", "siwc_paste", "siwc_cancel", "siwc_failed",
+    static let siwcActions: Set<String> = ["siwc_method", "siwc_account", "siwc_continue", "siwc_paste", "siwc_cancel", "siwc_failed",
                                            "siwc_logout", "siwc_use", "siwc_switch_legacy"]
 
     /// The card's data (merged into `chatgpt.siwc`).
@@ -21,6 +21,9 @@ extension MenuWorkflow {
             "manage_usage": SIWCSurface.manageUsageURL,
             "flow": siwcFlow.status.json,
         ]
+        if let opening = siwcOpening, siwcFlow.isWaiting, siwcFlow.status.pending == opening {
+            out["flow"] = ["state": "starting"]
+        }
         // The flow's own outcome in the page's language, so a callback error,
         // the timeout or "saved but not switched" shows after polling too
         // (Codex D-R6), not only as an action's answer.
@@ -35,6 +38,7 @@ extension MenuWorkflow {
         if info.login == "ambiguous" { out["notice"] = L(ChatGPTRoute.chooseAgainMessage, "Scegli di nuovo ChatGPT: la selezione di questo assistente è incompleta o è stata cambiata da un Briglia più vecchio. Non è stato inviato nulla.") }
         if let sharing = SubscriptionSharing.scopeStatus() { out["scope"] = sharing }
         out["legacy_login"] = SIWCSurface.legacyLoginPresent()
+        if !Self.computerMenu { out["individual"] = true }
         return out
     }
 
@@ -55,6 +59,7 @@ extension MenuWorkflow {
     func siwcMessage(_ text: String?) -> String? {
         guard let text else { return nil }
         let it: [String: String] = [
+            SIWCSharedSwitch.refusal.message: "Controlla l’account ChatGPT condiviso e gli assistenti interessati, poi conferma di nuovo il cambio.",
             SIWCFlow.browserFailedHelp: "Se ChatGPT ha mostrato una pagina di errore, il messaggio lì spiega il motivo (per esempio una regola dell\u{2019}account o dello spazio di lavoro). Briglia non ha ricevuto un motivo. Puoi riprovare, usare un altro account o scegliere un altro metodo nelle impostazioni.",
             SIWCFlow.cancelledInBrowser: "L\u{2019}accesso è stato annullato nel browser.",
             SIWCFlow.policyDenied: "ChatGPT ha rifiutato questo accesso per una regola dell\u{2019}account o dello spazio di lavoro (3p_delegated_access_policy_denied). Briglia non ha cambiato nulla. Puoi provare un altro account ChatGPT, chiedere all\u{2019}amministratore o scegliere un altro metodo nelle impostazioni.",
@@ -65,14 +70,19 @@ extension MenuWorkflow {
             "ChatGPT sign-in cancelled.": "Accesso a ChatGPT annullato.",
             CallbackPaste.Rejection.expired.rawValue + " " + SIWCFlow.browserFailedHelp: "Questo link di accesso è scaduto. Se ChatGPT ha mostrato una pagina di errore, il messaggio lì spiega il motivo. Briglia non ha ricevuto un motivo. Puoi riprovare, usare un altro account o scegliere un altro metodo nelle impostazioni.",
             CallbackPaste.Rejection.expired.rawValue: "Questo link di accesso è scaduto.",
-            SIWCFlow.savedNotSwitchedMessage: "Accesso annullato. ChatGPT aveva già restituito l\u{2019}accesso, quindi è salvato, ma Briglia non è passata a usarlo. Usa “Usa ChatGPT per Briglia” se lo vuoi.",
+            SIWCFlow.savedNotSwitchedMessage: "Accesso annullato. ChatGPT aveva già restituito l\u{2019}accesso, quindi è salvato, ma Briglia non è passato a usarlo. Usa “Usa ChatGPT per Briglia” se lo vuoi.",
+            SIWCFlow.saveUnconfirmedMessage: "Briglia non ha potuto confermare il salvataggio dell\u{2019}accesso. Gli assistenti usano ancora l\u{2019}account ChatGPT precedente.",
+            SIWCFlow.switchUnconfirmedMessage: "Hai effettuato l\u{2019}accesso, ma non è confermato che tutti gli assistenti usino il nuovo account. Controlla ChatGPT in briglia menu.",
             SIWCFlow.cancelledElsewhere: "Questo accesso a ChatGPT è stato annullato (da un\u{2019}operazione sulla memoria o da un ripristino). Ricomincia.",
-            SIWCFlow.ownerChangedMessage: "Briglia si è avviata mentre accedevi, quindi questo accesso non è stato salvato. Accedi di nuovo dal Briglia in funzione.",
-            "Signed in. Briglia is busy with a task, so it switches to Sign in with ChatGPT when the task finishes.": "Accesso fatto. Briglia è occupata, quindi passerà ad Accedi con ChatGPT quando finisce il lavoro in corso.",
+            SIWCFlow.ownerChangedMessage: "Briglia si è avviato mentre accedevi, quindi questo accesso non è stato salvato. Accedi di nuovo dal Briglia in funzione.",
+            "Signed in. Briglia is busy with a task, so it switches to Sign in with ChatGPT when the task finishes.": "Accesso fatto. Briglia è occupato, quindi passerà ad Accedi con ChatGPT quando finisce il lavoro in corso.",
             "Signed out of ChatGPT (Sign in with ChatGPT).": "Disconnesso da ChatGPT (Accedi con ChatGPT).",
             SIWCLogoutOutcome.unconfirmedMessage: "Disconnesso su questo computer; la disconnessione remota non è confermata. Scollega Briglia in Impostazioni ChatGPT → Utilizzo (chatgpt.com/settings/usage).",
         ]
-        return lang == "it" ? (it[text] ?? text) : text
+        guard lang == "it" else { return text }
+        return it[text] ?? text
+            .replacingOccurrences(of: SIWCFlow.notUsedYet.lead, with: "Hai effettuato l\u{2019}accesso, ma questo assistente non usa ancora ChatGPT: ")
+            .replacingOccurrences(of: SIWCFlow.notUsedYet.end, with: " Scegli “Usa ChatGPT per Briglia” in briglia menu, oppure invia /subscription use.")
     }
 
     /// ChatGPT model/effort/use on the SIWC route (nil = not this route).
@@ -118,8 +128,158 @@ extension MenuWorkflow {
         }
     }
 
-    func performSIWC(_ action: String, _ body: [String: Any]) async -> (Bool, String?) {
+    // The local router supplies a positive generation after checking the
+    // cookie and POST headers. Terminal calls use zero, phone calls carry
+    // a task-local scope. Neither is supplied by the request body.
+    private static var computerMenu: Bool { AssistantProfile.isDefault && !MenuChild.active }
+    var siwcAccountRefusal: String {
+        L("Check the ChatGPT account and assistants again before continuing.",
+          "Controlla di nuovo l’account ChatGPT e gli assistenti prima di continuare.")
+    }
+
+    struct MenuSIWCAccount {
+        let login: String
+        let choice: SIWCSurface.AccountChoice
+        let basis: String
+        let reusableID: String?
+
+        var json: [String: Any] {
+            var out: [String: Any] = ["login": login, "basis": basis, "switch_required": choice.switchRequired]
+            if login == "signed_out" || login == "sign_in_required" { out["email"] = choice.email }
+            if let proposal = choice.proposal {
+                out["names"] = proposal.names
+                out["name_count"] = proposal.names.count
+                out["switch_confirmation"] = proposal.confirmation
+            }
+            return out
+        }
+    }
+
+    func siwcAccountCard(_ admission: MenuValidity.Ticket) throws -> MenuSIWCAccount {
+        guard admission.generation > 0, validity.authCheck != nil, Self.requestScope == nil, origin == "menu", Self.computerMenu,
+              closing == nil, !env.assistants.restoreGateUp(), validity.isValid(admission),
+              !["waiting", "finishing", "cancelling"].contains(siwcFlow.status.state) else { throw SIWCSharedSwitch.refusal }
+        let store = SIWCStore.resolved()
+        let stored = try KeychainHelper.strictSnapshot()
+        let info = SIWCSurface.info(stored: stored, store: store)
+        guard SIWCSurface.optedIn(stored), try SIWCSurface.checkedScope(store) == .shared,
+              ["signed_out", "sign_in_required", "invalid_client", "plan_usage_off"].contains(info.login)
+                || (info.login == "signed_in" && info.selected) else { throw SIWCSharedSwitch.refusal }
+        let choice = SIWCSurface.accountChoice(store: store)
+        let regs = try store.readRegistrations(), file = try store.readTokens()
+        let saved = SIWCSurface.reusableRegistration(regs, tokens: file)
+        guard choice.email == saved.flatMap(SIWCSurface.displayEmail),
+              (saved == nil) == (info.login == "invalid_client") else { throw SIWCSharedSwitch.refusal }
+        // A comparison value for this page and this exact reusable login,
+        // even in solo mode or when no displayable email is available.
+        // The switch itself always requires the flow's own evidence.
+        let id = saved?.clientId ?? regs?.active ?? ""
+        let fields: [String] = [siwcCardNonce.uuidString, String(admission.generation), String(admission.epoch),
+                      info.login, id, saved?.sub ?? "", file?.record(id)?.generation ?? "",
+                      choice.email ?? "", String(choice.switchRequired), choice.proposal?.confirmation ?? ""]
+        return MenuSIWCAccount(login: info.login, choice: choice,
+                               basis: RuntimeFS.sha256(try SIWCStore.encode(fields)), reusableID: saved?.clientId)
+    }
+
+    struct MenuSIWCStart {
+        let pending: String
+        let client: String
+    }
+
+    private func siwcContinue(_ body: [String: Any], _ admission: MenuValidity.Ticket) async -> (Bool, String?) {
+        let refused = (false, Optional(siwcAccountRefusal))
+        guard let request = SIWCRemote.Start(body), request.opensLink == nil,
+              !env.assistants.restoreGateUp() else { return refused }
+        let fresh = request.new == true
+        let store = SIWCStore.resolved()
+        let client: String
+        if body["account_basis"] != nil || fresh {
+            guard let card = try? siwcAccountCard(admission), body["account_basis"] as? String == card.basis else { return refused }
+            if fresh {
+                if card.choice.switchRequired {
+                    guard let proposal = card.choice.proposal, !proposal.names.isEmpty,
+                          request.confirmation == proposal.confirmation else { return refused }
+                } else if request.confirmation != nil { return refused }
+                client = SIWCEndpoint.dynamicClient
+            } else {
+                guard card.login != "signed_in", let id = card.reusableID else { return refused }
+                client = id
+            }
+        } else {
+            // First use has no account card. A missing flag must never
+            // silently register a replacement for a broken saved client.
+            do {
+                let regs = try store.readRegistrations(), file = try store.readTokens()
+                if let regs, !regs.registrations.isEmpty {
+                    guard admission.generation == 0 || !Self.computerMenu,
+                          let saved = SIWCSurface.reusableRegistration(regs, tokens: file) else { return refused }
+                    client = saved.clientId
+                } else {
+                    guard Self.computerMenu else { return refused }
+                    client = SIWCEndpoint.dynamicClient
+                }
+            } catch { return refused }
+        }
+        guard validity.isValid(admission) else { return refused }
+        siwcCardNonce = UUID()
+        let mode: SIWCFlow.Mode = request.mode == "paste" || !env.browserLikely ? .paste : .browser
+        let status = await siwcFlow.start(mode: mode, consent: body["consent"] as? Bool == true,
+                                         newRegistration: fresh, confirmedSharedSwitch: request.confirmation)
+        guard status.state == "waiting", let pending = status.pending else {
+            return (false, siwcMessage(status.message))
+        }
+        Self.requestPending?.siwcStart = MenuSIWCStart(pending: pending, client: client)
+        siwcOpening = pending
+        if request.confirmation != nil { siwcMenuSwitch = pending }
+        if validity.isValid(admission) {
+            _ = await SIWCSurface.setOptIn(true, origin: "menu")
+            await reload()
+        }
+        return (true, nil)
+    }
+
+    /// Recheck after start and reload have suspended. Only the exact
+    /// unexpired attempt we are returning may occupy the pending slot.
+    /// The flow and writer independently check the proposal at activation.
+    func siwcCanOpen(_ start: MenuSIWCStart, confirmation: String?) -> Bool {
+        let status = siwcFlow.status
+        guard siwcFlow.isWaiting, status.pending == start.pending, !env.assistants.restoreGateUp(),
+              let url = status.url, let items = URLComponents(string: url)?.queryItems,
+              items.first(where: { $0.name == "client_id" })?.value == start.client else { return false }
+        do {
+            let store = SIWCStore.resolved()
+            let scope = try SIWCSurface.checkedScope(store)
+            let regs = try store.readRegistrations()
+            guard var file = try store.readTokens(), store.pendingIsCurrent(file, start.pending),
+                  (file.pendingLoginBy ?? AssistantProfile.defaultName) == AssistantProfile.selectedName else { return false }
+            if start.client != SIWCEndpoint.dynamicClient {
+                return SIWCSurface.reusableRegistration(regs, tokens: file)?.clientId == start.client
+            }
+            guard scope == .shared, Self.computerMenu else { return false }
+            guard let regs, regs.active != nil else { return confirmation == nil }
+            guard try SIWCSharedSwitch.requiresConfirmation() else { return confirmation == nil }
+            guard let confirmation else { return false }
+            // Read-only copy for comparing the pre-start proposal. Never
+            // clear a live marker or ignore another attempt's reservation.
+            file.pendingLogin = nil
+            file.pendingLoginBy = nil
+            file.pendingExpiresAt = nil
+            return try SIWCSharedSwitch.proposal(store: store, registrations: regs, file: file).confirmation == confirmation
+        } catch { return false }
+    }
+
+    func performSIWC(_ action: String, _ body: [String: Any], _ admission: MenuValidity.Ticket) async -> (Bool, String?) {
+        guard Self.requestScope == nil, origin == "menu" else { return (false, nil) }
+        if admission.generation > 0, ["siwc_paste", "siwc_cancel", "siwc_failed"].contains(action) {
+            guard let pending = body["pending"] as? String, pending == siwcFlow.status.pending else {
+                return (false, siwcAccountRefusal)
+            }
+        }
         switch action {
+        case "siwc_account":
+            guard admission.generation > 0, Self.computerMenu else { return (false, nil) }
+            Self.requestPending?.wantsSIWCAccount = true
+            return (true, nil)
         case "siwc_method":
             // Opening the selector or choosing in it switches nothing: it
             // only shows that method's sign-in (§2.1 "Choose sign-in method").
@@ -133,16 +293,12 @@ extension MenuWorkflow {
             await reload()
             return r.state == .applied ? (true, nil) : (false, r.message ?? L("Not saved.", "Non salvato."))
         case "siwc_continue":
-            let mode: SIWCFlow.Mode = str(body, "mode") == "paste" || !env.browserLikely ? .paste : .browser
-            let status = await siwcFlow.start(mode: mode, consent: body["consent"] as? Bool == true,
-                                              newRegistration: body["new"] as? Bool == true)
-            if status.state == "waiting" { _ = await SIWCSurface.setOptIn(true, origin: "menu") }
-            await reload()
-            return status.state == "waiting" ? (true, nil) : (false, siwcMessage(status.message))
+            return await siwcContinue(body, admission)
         case "siwc_paste":
             // (0.2.80) Decided on the result of the attempt this paste acted
             // on, not on the flow's status after the reload's suspension.
-            let result = await siwcFlow.pasteResult(str(body, "text"))
+            let validity = self.validity
+            let result = await siwcFlow.pasteResult(str(body, "text"), authority: { try validity.check(admission) })
             // An idle paste can see a previous final, complete with its id.
             // Only the paste that ended the attempt owns its extra outcome.
             if result.endedAttempt, ["done", "failed", "cancelled"].contains(result.status.state),
@@ -157,7 +313,11 @@ extension MenuWorkflow {
             default: return (true, nil)
             }
         case "siwc_cancel", "siwc_failed":
-            _ = await siwcFlow.cancel(browserFailed: action == "siwc_failed")
+            if let pending = body["pending"] as? String {
+                _ = await siwcFlow.cancelAttempt(pending, browserFailed: action == "siwc_failed")
+            } else {
+                _ = await siwcFlow.cancel(browserFailed: action == "siwc_failed")
+            }
             await reload()
             return (true, nil)   // the card shows the outcome (flow_message), once
         case "siwc_logout":

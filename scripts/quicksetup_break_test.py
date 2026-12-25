@@ -34,7 +34,7 @@ SERVER = "F5 hand-off: "
 # test: "selftest" (__quicksetup-selftest --only 19.), "server" (--only "2. server") or "e2e" (quicksetup_terminal_test.py)
 BREAKS = [
     ("Q1 the name is saved around the settings writer", "selftest", "qs A: every save went through the settings writer seam", T,
-     '            let r = await act(["action": "name", "name": name])',
+     '            let r = await act(["action": "name", "name": name].merging(chosen) { mine, _ in mine })',
      '            try? KeychainHelper.saveBatch([KeychainHelper.userNameKey: name]); let r: (ok: Bool, message: String) = (true, "")'),
     ("Q2 the removed OpenAI sentence comes back", "selftest", "qs A: the removed OpenAI sentence is not shown", T,
      '                io.say("✔ The key works.")',

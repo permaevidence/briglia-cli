@@ -509,49 +509,32 @@ struct BashJobsSelftest: AsyncParsableCommand {
         }
         try await section18()
 
-        // MARK: 5. Per-turn wait ledger (Phase 3)
-        print("Wait ledger")
+        // MARK: 5. Wait length and the pace of repeated checks
+        print("Wait rules")
         func section19() async throws {
+            func granted(_ seconds: Double) -> Double? {
+                if case .granted(let s) = BashWaitLedger.admit(requestedSeconds: seconds) { return s }
+                return nil
+            }
+            check("a wait gets the requested time, from 1 second to 4 minutes",
+                  granted(30) == 30 && granted(240) == 240 && granted(500) == 240 && granted(0.2) == 1)
+
+            BashWaitLedger.checkSpacingForTesting = nil
+            let silent = BashWaitLedger.Output(stdout: 5, stderr: 0), t = ContinuousClock.now
+            func at(_ s: Int) -> ContinuousClock.Instant { t.advanced(by: .seconds(s)) }
             var ledger = BashWaitLedger()
-            let t0 = ContinuousClock.now
-
-            var g1: Double = -1
-            if case .granted(let s) = ledger.admit(handle: "bash_1", requestedSeconds: 30, now: t0) { g1 = s }
-            check("first wait grants the requested time", g1 == 30, detail: "granted=\(g1)")
-
-            var g2: Double = -1
-            if case .granted(let s) = ledger.admit(handle: "bash_2", requestedSeconds: 500, now: t0.advanced(by: .seconds(10))) { g2 = s }
-            check("later wait clamps to per-call cap and window remainder",
-                  g2 == 110, detail: "granted=\(g2) (window 120 - 10 elapsed)")
-
-            var g3: Double = -1
-            if case .granted(let s) = ledger.admit(handle: "bash_3", requestedSeconds: 60, now: t0.advanced(by: .seconds(100))) { g3 = s }
-            check("wait near window end clamps to remainder", g3 == 20, detail: "granted=\(g3)")
-
-            var exhausted = false
-            if case .refused(let reason) = ledger.admit(handle: "bash_4", requestedSeconds: 5, now: t0.advanced(by: .seconds(121))),
-               reason.contains("window") { exhausted = true }
-            check("expired window refuses further waits", exhausted)
-
-            ledger.recordWaitTimeout(handle: "bash_5")
-            var repeatRefused = false
-            if case .refused(let reason) = ledger.admit(handle: "bash_5", requestedSeconds: 5, now: t0.advanced(by: .seconds(1))),
-               reason.contains("timed out") { repeatRefused = true }
-            check("repeat wait on a timed-out handle is refused", repeatRefused)
-
-            var otherStillOK = false
-            if case .granted = ledger.admit(handle: "bash_6", requestedSeconds: 5, now: t0.advanced(by: .seconds(1))) { otherStillOK = true }
-            check("other handles unaffected by the repeat-timeout guard", otherStillOK)
-
-            // A fresh ledger (new turn) forgets both the window and the guard.
-            var fresh = BashWaitLedger()
-            var freshOK = false
-            if case .granted(let s) = fresh.admit(handle: "bash_5", requestedSeconds: 120, now: t0.advanced(by: .seconds(200))), s == 120 { freshOK = true }
-            check("a new turn's ledger resets window and guards", freshOK)
-
-            var floorOK = false
-            if case .granted(let s) = fresh.admit(handle: "bash_7", requestedSeconds: 0.2, now: t0.advanced(by: .seconds(200))), s == 1 { floorOK = true }
-            check("sub-second requests clamp up to the 1s floor", floorOK)
+            var holds: [Double] = []
+            for _ in 0..<3 {
+                holds.append(ledger.hold("a", silent, now: at(0)))
+                ledger.checked("a", silent, now: at(0))
+            }
+            check("two checks are prompt, the third unchanged one is held for a minute", holds == [0, 0, 60], detail: "\(holds)")
+            check("the time since the last check counts",
+                  ledger.hold("a", silent, now: at(45)) == 15 && ledger.hold("a", silent, now: at(61)) == 0)
+            check("new output and other commands are prompt",
+                  ledger.hold("a", .init(stdout: 5, stderr: 1), now: at(1)) == 0 && ledger.hold("b", silent, now: at(1)) == 0)
+            ledger.checked("a", .init(stdout: 6, stderr: 0), now: at(1))
+            check("new output starts the count again", ledger.hold("a", .init(stdout: 6, stderr: 0), now: at(1)) == 0)
         }
         try await section19()
 
@@ -634,25 +617,13 @@ struct BashJobsSelftest: AsyncParsableCommand {
         try await section21()
 
         if let handle = expiredHandle {
-            // The expired initial wait armed the repeat-timeout guard: a
-            // manage-wait on the same handle this "turn" is refused without
-            // blocking.
-            let result = await executor.executeBashManage(
-                manageCall("{\"mode\":\"wait\",\"handle\":\"\(handle)\",\"wait_seconds\":2}"))
-            let obj = (try? JSONSerialization.jsonObject(with: Data(result.content.utf8))) as? [String: Any] ?? [:]
-            check("repeat-timeout guard refuses a later wait on that handle",
-                  (obj["wait_refused"] as? String)?.contains("timed out") == true
-                  && obj["waited_seconds"] as? Int == 0
-                  && obj["status"] as? String == "running",
-                  detail: result.content.prefix(300).description)
-
-            // A fresh run (ledger reset) admits waits on it again.
-            await executor.resetBashWaitLedger()
+            // An expired wait never blocks the next one.
             let again = await executor.executeBashManage(
                 manageCall("{\"mode\":\"wait\",\"handle\":\"\(handle)\",\"wait_seconds\":1}"))
             let againObj = (try? JSONSerialization.jsonObject(with: Data(again.content.utf8))) as? [String: Any] ?? [:]
-            check("new turn's ledger admits the handle again",
-                  againObj["wait_timed_out"] as? Bool == true && againObj["wait_refused"] == nil,
+            check("a command can be waited for again in the same turn",
+                  againObj["wait_timed_out"] as? Bool == true && againObj["wait_refused"] == nil
+                  && (againObj["message"] as? String)?.contains("Wait again") == true,
                   detail: again.content.prefix(300).description)
 
             // list: running job enumerable, summary carries no stream content.
@@ -832,12 +803,12 @@ struct BashJobsSelftest: AsyncParsableCommand {
             check("main bash_manage pairs suppression with list passivity",
                   mainManage.function.description.contains("via output or wait")
                   && mainManage.function.description.contains("Passive audit"))
-            check("main bash_manage states the explicit-waits ledger exemption",
-                  mainManage.function.description.contains("Explicit waits")
-                  && mainManage.function.description.contains("never count"))
-            check("subagent bash_manage states the explicit-waits ledger exemption",
-                  subManage.function.description.contains("Explicit waits")
-                  && subManage.function.description.contains("never count"))
+            check("main bash_manage says that waits can be repeated and unchanged checks are slowed down",
+                  mainManage.function.description.contains("You can wait again as often as needed")
+                  && mainManage.function.description.contains("at most once a minute"))
+            check("subagent bash_manage says that waits can be repeated and unchanged checks are slowed down",
+                  subManage.function.description.contains("You can wait again as often as needed")
+                  && subManage.function.description.contains("at most once a minute"))
             check("subagent schemas state there is no automatic notification",
                   subBash.function.description.contains("NO automatic exit notification")
                   && subManage.function.description.contains("NO automatic exit notification"))
@@ -852,7 +823,7 @@ struct BashJobsSelftest: AsyncParsableCommand {
 
         // MARK: Strict integer lifecycle values (non-integers rejected)
         print("Strict lifecycle integers")
-        await executor.resetBashWaitLedger()  // fresh turn window on slow CI
+        await executor.resetBashWaitLedger()  // a new run
         func section26() async throws {
             let fractional = await executor.executeBash(bashCall(#"{"command":"printf z","wait_seconds":0.5}"#))
             check("wait_seconds 0.5 rejected (would silently detach as 0)",
@@ -1089,7 +1060,7 @@ struct BashJobsSelftest: AsyncParsableCommand {
 
         // MARK: Boolean lifecycle values rejected (CFBoolean-aware)
         print("Boolean lifecycle values")
-        await executor.resetBashWaitLedger()  // fresh turn window on slow CI
+        await executor.resetBashWaitLedger()  // a new run
         func section30() async throws {
             let boolKill = await executor.executeBash(bashCall(#"{"command":"printf b","kill_after_seconds":true}"#))
             check("kill_after_seconds:true rejected (not a 1s deadline)",
@@ -1209,15 +1180,14 @@ struct BashJobsSelftest: AsyncParsableCommand {
             check("default policy: deadline-crossed result minted a receipt",
                   crossed.bashReceipt != nil)
 
-            // Default (implicit) waits never charge the turn's wait ledger:
-            // after two defaults, an explicit wait is still admitted.
+            // Default (implicit) waits leave a later explicit wait alone.
             BashTools.quickDefaultSeconds = 1
             _ = await executor.executeBash(bashCall(#"{"command":"true"}"#))
             _ = await executor.executeBash(bashCall(#"{"command":"true"}"#))
             let explicitAfter = await executor.executeBash(bashCall(#"{"command":"sleep 20","wait_seconds":1}"#))
             let explicitObj = (try? JSONSerialization.jsonObject(with: Data(explicitAfter.content.utf8))) as? [String: Any] ?? [:]
             let explicitHandle = explicitObj["handle"] as? String ?? ""
-            check("default policy: implicit waits don't charge the wait ledger",
+            check("default policy: an explicit wait still works after implicit ones",
                   explicitObj["wait_refused"] == nil && explicitObj["wait_timed_out"] as? Bool == true,
                   detail: explicitAfter.content.prefix(300).description)
             if !explicitHandle.isEmpty {
@@ -1248,8 +1218,8 @@ struct BashJobsSelftest: AsyncParsableCommand {
         print("Render-race normalization")
         func sectionRenderRace() async throws {
             // Pure contract: a settled snapshot strips wait_timed_out and the
-            // promised-notification message and never arms the repeat-timeout
-            // guard; running snapshots pass through untouched; wait_refused
+            // promised-notification message and never counts as an expired
+            // wait; running snapshots pass through untouched; wait_refused
             // survives either way (the v0.1.33 refused-wait-mints case).
             let (normSettled, expSettled) = BashTools.normalizeTerminalRender(
                 settled: true,
@@ -1281,7 +1251,6 @@ struct BashJobsSelftest: AsyncParsableCommand {
             var consistent = true
             var raceDetail = ""
             for i in 0..<8 {
-                if i == 4 { await executor.resetBashWaitLedger() }  // stay well inside the wait window
                 let r = await executor.executeBash(bashCall(#"{"command":"sleep 1","wait_seconds":1}"#))
                 let obj = (try? JSONSerialization.jsonObject(with: Data(r.content.utf8))) as? [String: Any] ?? [:]
                 let status = obj["status"] as? String ?? "?"
@@ -1306,6 +1275,70 @@ struct BashJobsSelftest: AsyncParsableCommand {
             _ = await BackgroundProcessRegistry.shared.drainCompletions()
         }
         try await sectionRenderRace()
+
+        // MARK: Repeated checks and waits on a silent command
+        print("Repeated checks")
+        func sectionRepeatedChecks() async throws {
+            defer { BashWaitLedger.checkSpacingForTesting = nil }
+            BashWaitLedger.checkSpacingForTesting = 4
+            await executor.resetBashWaitLedger()
+            let gate = tempRoot.appendingPathComponent("checks-gate")
+            let start = await BashTools.runBackground(
+                command: "until [ -e '\(gate.path)' ]; do sleep 0.1; done; echo checks-$((40+2)); sleep 60")
+            guard let handle = payload(start)["handle"] as? String else {
+                check("repeated checks: job started", false, detail: start.content)
+                return
+            }
+            func look(_ mode: String, _ extra: [String: Any] = [:]) async -> (seconds: Double, result: [String: Any]) {
+                let args = try! JSONSerialization.data(withJSONObject: extra.merging(["mode": mode, "handle": handle]) { a, _ in a })
+                let t0 = ContinuousClock.now
+                let message = await executor.executeBashManage(manageCall(String(decoding: args, as: UTF8.self)))
+                let result = (try? JSONSerialization.jsonObject(with: Data(message.content.utf8))) as? [String: Any] ?? [:]
+                return (BashWaitLedger.seconds(t0.duration(to: .now)), result)
+            }
+            let first = await look("output"), second = await look("output"), third = await look("output")
+            check("two checks answer at once, the third is held and says so",
+                  first.seconds < 2 && second.seconds < 2 && third.seconds > 2.5 && third.result["status"] as? String == "running"
+                    && first.result["note"] == nil && second.result["note"] == nil
+                    && (third.result["note"] as? String)?.contains("mode='wait'") == true,
+                  detail: "\(first.seconds) \(second.seconds) \(third.seconds) \(third.result)")
+
+            // Very short waits in a row are checks as well.
+            let short = await look("wait", ["wait_seconds": 1])
+            check("a very short wait after several checks lasts as long as a held check",
+                  short.seconds > 2.5 && short.result["wait_timed_out"] as? Bool == true && short.result["wait_refused"] == nil,
+                  detail: "\(short.seconds) \(short.result)")
+
+            BashWaitLedger.checkSpacingForTesting = 60
+            let opener = Task { try await Task.sleep(nanoseconds: 2_000_000_000); try Data().write(to: gate) }
+            let released = await look("output")
+            _ = await opener.result
+            check("new output ends the hold and is in the answer",
+                  released.seconds < 30 && (released.result["stdout"] as? String)?.contains("checks-42") == true
+                    && released.result["note"] == nil, detail: "\(released.seconds) \(released.result)")
+
+            // Two unchanged checks later the pace applies again. Input clears it.
+            _ = await look("output")
+            _ = await look("input", ["text": "x"])
+            let afterInput = await look("output")
+            check("a check after input answers at once", afterInput.seconds < 2, detail: "\(afterInput.seconds)")
+
+            // /stop during a hold answers at once.
+            _ = await look("output")
+            let heldCall = manageCall("{\"mode\":\"output\",\"handle\":\"\(handle)\"}")
+            let heldSince = ContinuousClock.now
+            let held = Task { _ = await executor.executeBashManage(heldCall) }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            held.cancel()
+            await held.value
+            let stopped = BashWaitLedger.seconds(heldSince.duration(to: .now))
+            check("/stop ends a held check", stopped < 10, detail: "\(stopped)")
+
+            _ = await BashTools.kill(handle: handle)
+            _ = await awaitSettled(handle, seconds: 8)
+            _ = await BackgroundProcessRegistry.shared.drainCompletions()
+        }
+        try await sectionRepeatedChecks()
 
         // MARK: Historical v1 records are inert (§6.5.1)
         func section33() async throws {

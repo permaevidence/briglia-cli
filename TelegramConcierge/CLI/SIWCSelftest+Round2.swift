@@ -135,23 +135,105 @@ extension SIWCSelftest {
         chmod(denied.path, 0o700)
         c.check("R8: an unsearchable parent makes the census uncertain", census == nil)
         // Production .live removal with a symlinked extras root whose target becomes unsearchable.
+        // The group directory is a sibling of this invocation's XDG config base.
+        // Keep the original directories open across the move and restoration.
+        let scratch = root.deletingLastPathComponent()
+        let base = scratch.appendingPathComponent("config")
+        let profiles = base.appendingPathComponent(AssistantProfile.extrasDirName)
+        let prefix = "briglia-siwc-test-"
+        guard root.lastPathComponent == "round2",
+              scratch.deletingLastPathComponent().path == FileManager.default.temporaryDirectory.path,
+              scratch.lastPathComponent.hasPrefix(prefix),
+              UUID(uuidString: String(scratch.lastPathComponent.dropFirst(prefix.count))) != nil,
+              AssistantProfile.configBase().path == base.path,
+              MachinePaths.defaultConfigRoot().path == base.appendingPathComponent(StoragePaths.productDirName).path else {
+            throw SIWCError(.local, "R8: unexpected selftest store paths")
+        }
+        func pin(_ url: URL, under parent: HostDir? = nil) throws -> HostDir {
+            let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            let fd = parent.map { openat($0.descriptor, url.lastPathComponent, flags) } ?? open(url.path, flags)
+            guard fd >= 0 else { throw SIWCError(.local, "R8: cannot open \(url.lastPathComponent)") }
+            let dir = HostDir(descriptor: fd) {
+                var held = stat(), named = stat()
+                return parent?.stillNamed() != false && fstat(fd, &held) == 0 && lstat(url.path, &named) == 0
+                    && named.st_mode & S_IFMT == S_IFDIR && named.st_uid == geteuid() && named.st_mode & 0o077 == 0
+                    && HostDir.FileIdentity(held) == HostDir.FileIdentity(named)
+            }
+            guard dir.stillNamed() else { throw SIWCError(.local, "R8: unsafe \(url.lastPathComponent) directory") }
+            return dir
+        }
+        let invocation = try pin(scratch)
+        let configDir = try pin(base, under: invocation)
         let machine = SIWCStore(directory: MachinePaths.defaultConfigRoot())
         _ = try? await machine.retireAll(); _ = try machine.removeFiles()
         let extra = SIWCStore(directory: AssistantProfile.extraConfigRoot("r2-host"))
+        let leaf = "r2-host"
+        guard configDir.stillNamed(), extra.directory.path == profiles.appendingPathComponent(leaf).path else {
+            throw SIWCError(.local, "R8: unexpected extra store path")
+        }
+        if mkdirat(configDir.descriptor, AssistantProfile.extrasDirName, 0o700) != 0, errno != EEXIST {
+            throw SIWCError(.local, "R8: cannot create the temporary extras root")
+        }
+        let parent = try pin(profiles, under: configDir)
+        func absent() -> Bool {
+            var entry = stat()
+            return parent.stillNamed() && fstatat(parent.descriptor, leaf, &entry, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
+        }
+        // The existing permission case moves the whole extras root. Never move a sibling with it.
+        guard absent(), try FileManager.default.contentsOfDirectory(atPath: profiles.path).isEmpty,
+              mkdirat(parent.descriptor, leaf, 0o700) == 0 else {
+            throw SIWCError(.local, "R8: could not claim a fresh r2-host fixture")
+        }
+        let fixture = try pin(extra.directory, under: parent)
         _ = try await signIn(extra, .live, clientId: "oaiappR2Host", new: true, tokens: tokens("r2host"))
         let extras = AssistantProfile.configBase().appendingPathComponent(AssistantProfile.extrasDirName)
+        let names = [extra.tokenFile, extra.registrationsFile, extra.keyFile, extra.lockFile].map(\.lastPathComponent).sorted()
+        func fileIdentity(_ name: String) throws -> HostDir.FileIdentity {
+            var info = stat()
+            guard fixture.stillNamed(), fstatat(fixture.descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_uid == geteuid() else {
+                throw SIWCError(.local, "R8: unsafe r2-host file \(name)")
+            }
+            return HostDir.FileIdentity(info)
+        }
+        func fixtureFiles() throws -> [HostDir.FileIdentity] {
+            guard fixture.stillNamed(), extras.path == profiles.path,
+                  try FileManager.default.contentsOfDirectory(atPath: extras.path) == [leaf],
+                  try FileManager.default.contentsOfDirectory(atPath: extra.directory.path).sorted() == names else {
+                throw SIWCError(.local, "R8: unexpected r2-host directory or contents")
+            }
+            return try names.map(fileIdentity)
+        }
+        let created = try fixtureFiles()
         let targetParent = root.appendingPathComponent("external-extras")
         try PrivateStorage.ensureDirectory(targetParent)
         let target = targetParent.appendingPathComponent("profiles")
         try FileManager.default.moveItem(at: extras, to: target)
         try FileManager.default.createSymbolicLink(at: extras, withDestinationURL: target)
+        c.check("R8: teardown refuses the symlinked extras root", !fixture.stillNamed())
         c.check("R8: a reachable symlinked extra keeps the host", try SIWCHost.removeIfUnused(.live, now: extra.nowSeconds) == .keptInUse)
         chmod(targetParent.path, 0o000)
         let outcome = try SIWCHost.removeIfUnused(.live, now: extra.nowSeconds)
         chmod(targetParent.path, 0o700)
         c.check("R8: an inaccessible extras path keeps the host (uncertain)", outcome == .unreadable
                 && FileManager.default.fileExists(atPath: SIWCHost.Paths.live.hostFile.path) && (try? extra.readRegistrations()?.registrations.count) == 1)
+        guard configDir.stillNamed(), try FileManager.default.destinationOfSymbolicLink(atPath: extras.path) == target.path else {
+            throw SIWCError(.local, "R8: extras link changed before restoration")
+        }
         try FileManager.default.removeItem(at: extras)
         try FileManager.default.moveItem(at: target, to: extras)
+
+        // Even an empty store counts in the shared-switch census. Remove only
+        // the restored fixture, without recursive deletion or a fallback sweep.
+        guard try fixtureFiles() == created else { throw SIWCError(.local, "R8: r2-host files changed during restoration") }
+        for (name, identity) in zip(names, created) {
+            guard try fileIdentity(name) == identity, unlinkat(fixture.descriptor, name, 0) == 0 else {
+                throw SIWCError(.local, "R8: cannot remove r2-host file \(name)")
+            }
+        }
+        guard fixture.stillNamed(), unlinkat(parent.descriptor, leaf, AT_REMOVEDIR) == 0 else {
+            throw SIWCError(.local, "R8: cannot remove restored r2-host")
+        }
+        c.check("R8: no r2-host remains for later groups", absent())
     }
 }

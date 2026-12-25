@@ -242,6 +242,7 @@ extension ConversationManager {
             return PhoneSurfaceRefusal(code: "restoring", text: "Briglia is replacing its memory right now. Try again in a moment.")
         }
         if admissionPaused { return PhoneSurfaceRefusal(code: "updating", text: Self.updatingRefusal) }
+        if mainIdentityRequest != nil { return words(for: .busy) }
         return nil
     }
 
@@ -473,7 +474,7 @@ extension ConversationManager {
     /// link to ask (the mark is written last, after the link's reset is on
     /// disk: with the mark and an old pairing both there, an old phone's
     /// resend could find its message archived and be taken twice).
-    func resetPhoneLink() -> PhoneAnswer {
+    func resetPhoneLink(withComputer: Bool = false) -> PhoneAnswer {
         if let refusal = phoneOperationRefusal { return PhoneAnswer(ok: false, code: refusal.code, message: refusal.text) }
         // (Phone polish Part B, Codex R4) the reset moves the released-carrier
         // mark in the preferences: not while the setup → full switch runs.
@@ -493,6 +494,7 @@ extension ConversationManager {
             let why = words(for: refusal)
             return PhoneAnswer(ok: false, code: why.code, message: why.text)
         }
+        if AssistantProfile.isDefault { PhoneMainMembership.live.remindOthers() }
         switch PhoneLinkEpoch.writeFresh(directory: link.dataDirectory) {
         case .written: break
         case .notWritten:
@@ -501,27 +503,44 @@ extension ConversationManager {
         case .notDurable:
             return PhoneAnswer(ok: false, code: "unknown_outcome", message: "The reset did not finish (the disk reported a failure). Run it again.")
         }
+        // The other assistants see the new epoch and do the same reset
+        // (`PhoneExtraMembership.pendingReset`).
+        let everywhere = AssistantProfile.isDefault ? " for all assistants on this computer" : ""
         switch link.reset() {
         case .taken:
+            if AssistantProfile.isDefault { PhoneMainMembership.live.forgetUnreadable() }
             // Not earlier than any message of a phone that is loaded: a
             // clock that went back must not leave one protected for ever.
             let newest = (messages + pendingMidTurnMessages).filter(Self.isPhoneCarrier).map(\.timestamp).max()
             let mark = max(Date(), newest ?? .distantPast)
             Prefs.store.set(mark.timeIntervalSince1970, forKey: Self.phoneCarriersReleasedKey)
             print("[ConversationManager] Phone app: the phone link was reset.")
-            if !Self.phoneSecurityNoticesMutedForTesting, let telegram = telegramAddress {
+            // (The first assistant already said it for all of them.)
+            if !withComputer, !Self.phoneSecurityNoticesMutedForTesting, let telegram = telegramAddress {
                 phoneSecurityNotices += 1
                 Task { [weak self] in
-                    try? await self?.sendText("📱 The Briglia app's phone link was reset: every phone was removed.", to: telegram)
+                    try? await self?.sendText("📱 The Briglia app's phone link was reset\(everywhere): every phone was removed.", to: telegram)
                 }
             }
-            return PhoneAnswer(ok: true, code: "reset", message: "The phone link was reset. Every phone was removed; pair them again to use the app.")
+            return PhoneAnswer(ok: true, code: "reset", message: "The phone link was reset\(everywhere). Every phone was removed; pair them again to use the app.")
         case .refused(let refusal):
             let why = words(for: refusal)
             return PhoneAnswer(ok: false, code: why.code, message: why.text)
         case .unknown:
             return PhoneAnswer(ok: false, code: "unknown_outcome", message: "The reset did not finish (the disk reported a failure). Run it again.")
         }
+    }
+
+    func resetWithComputer(_ link: PhoneLinkService) -> Bool {
+        // (The first assistant finishes its own, and then says so.)
+        resetPhoneLink(withComputer: AssistantProfile.isExtra).ok
+    }
+
+    /// After a reset the phone link has no key and nothing to do. For what
+    /// this computer does by itself it goes too, as after a restart: the
+    /// next pairing makes it again.
+    func dropPhoneLinkWithoutKey() async {
+        if phoneLink?.hasNoKey == true { await stopPhoneLink() }
     }
 
     // MARK: Chat commands (/phones, /unpair): listed and handled only with the switch on

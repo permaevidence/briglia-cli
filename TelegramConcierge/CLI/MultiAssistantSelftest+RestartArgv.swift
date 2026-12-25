@@ -276,6 +276,10 @@ extension ProfileHarness {
         let line = UpgradeBarrier.notRestartedStatusLine(paths: barrierPaths, registryPaths: regPaths)
         check("NR4: /status names the assistant that did not restart",
               line?.contains("did not restart by itself") == true && line?.contains("9.9.9") == true, line ?? "nil")
+        let ways = [false, true].map { UpgradeBarrier.notRestartedText(names: ["Work"], version: "9.9.9", includesDefault: $0) }
+        check("NR4: both languages say how to start it again, with the words on the buttons",
+              ways.allSatisfy { $0.contains("press ‘Turn on’") && $0.contains("premi ‘Accendi’") }
+                && !ways[0].contains("Terminal") && !ways[0].contains("‘Start’"), ways.joined(separator: "\n"))
         let doctor = Doctor.readOnlyReport(paths: barrierPaths, registryPaths: regPaths)
         check("NR4: `briglia doctor --read-only` shows it too", doctor.contains { $0.contains("did not restart by itself") }, doctor.joined(separator: "\n"))
         if let live = startChild(["__member-probe", "--assistant", "--hold", "20"]) {

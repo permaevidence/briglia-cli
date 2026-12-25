@@ -63,7 +63,7 @@ enum Endpoints {
 // MARK: - Web Search Backend
 /// Which gateway serves every LLM call in the web pipeline. Selected in
 /// onboarding and Settings ("Ricerca e lettura") via `selectionKey`.
-enum WebSearchBackend: String {
+enum WebSearchBackend: String, Sendable {
     /// The ONE backend/model resolver of the web pipeline and the Web
     /// researcher subagent (Codex R1a review R1). `requested` is the stored
     /// web model setting (an OpenRouter-style `vendor/model` slug; default
@@ -116,7 +116,8 @@ enum WebSearchBackend: String {
 
     /// The raw stored choice: secrets.json first, then the old preference.
     static func storedSelection(stored: [String: String]) -> String? {
-        stored[secretsSelectionKey] ?? Prefs.store.string(forKey: selectionKey)
+        if ProviderAccounts.enabled { return stored[secretsSelectionKey] }
+        return stored[secretsSelectionKey] ?? Prefs.store.string(forKey: selectionKey)
     }
 
     /// Saves a /websearch choice: secrets.json (the source of truth) plus the
@@ -138,6 +139,7 @@ enum WebSearchBackend: String {
     /// Startup migration: a preference value is copied into secrets.json if
     /// that has none (the preference stays as the mirror).
     static func migrateSelectionToSecrets() {
+        guard !ProviderAccounts.enabled else { return }
         guard let raw = Prefs.store.string(forKey: selectionKey), parseSelectable(raw) != nil else { return }
         _ = try? KeychainHelper.conditionalTransaction { store in
             if store[secretsSelectionKey] == nil { store[secretsSelectionKey] = raw }
@@ -149,10 +151,9 @@ enum WebSearchBackend: String {
     static func selection(stored: [String: String]) -> (backend: WebSearchBackend, followsMainOpenRouter: Bool) {
         if followsSubscription(stored: stored) { return (.chatgpt, false) }
         if followsOpenRouter(stored: stored) { return (.openrouter, true) }
-        func has(_ keys: String...) -> Bool { keys.contains { !(stored[$0] ?? "").isEmpty } }
         return (resolve(override: nil, stored: storedSelection(stored: stored),
-                        hasOpenAIKey: has(KeychainHelper.webSearchOpenAIApiKeyKey, KeychainHelper.openAITranscriptionApiKeyKey, KeychainHelper.openAIImageApiKeyKey),
-                        hasLegacyOpenRouterKey: has(KeychainHelper.openRouterApiKeyKey)), false)
+                        hasOpenAIKey: usesOpenAI(stored),
+                        hasLegacyOpenRouterKey: !(stored[KeychainHelper.openRouterApiKeyKey] ?? "").isEmpty), false)
     }
 
     /// Backends the user can store with /websearch or setup-api. `.chatgpt`
@@ -180,10 +181,7 @@ enum WebSearchBackend: String {
     /// snapshot so the two can never disagree.
     static var activeSelection: (backend: WebSearchBackend, followsMainOpenRouter: Bool) {
         if let processOverride { return (processOverride, false) }
-        let stored = KeychainHelper.loadSnapshot()
-        if followsSubscription(stored: stored) { return (.chatgpt, false) }
-        if followsOpenRouter(stored: stored) { return (.openrouter, true) }
-        return (configured, false)
+        return selection(stored: KeychainHelper.loadSnapshot())
     }
 
     /// Pure rule: the main provider is OpenRouter with a key (selftest seam).
@@ -277,11 +275,12 @@ enum WebSearchBackend: String {
     /// The stored/inferred backend, ignoring the subscription follow — what
     /// serves when the main provider is not the subscription.
     static var configured: WebSearchBackend {
-        resolve(
+        let snapshot = KeychainHelper.loadSnapshot()
+        return resolve(
             override: nil,
-            stored: storedSelection(stored: KeychainHelper.loadSnapshot()),
-            hasOpenAIKey: !storedKey(for: .openai).isEmpty,
-            hasLegacyOpenRouterKey: !(KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "").isEmpty
+            stored: storedSelection(stored: snapshot),
+            hasOpenAIKey: usesOpenAI(snapshot),
+            hasLegacyOpenRouterKey: !(snapshot[KeychainHelper.openRouterApiKeyKey] ?? "").isEmpty
         )
     }
 
@@ -341,9 +340,21 @@ enum WebSearchBackend: String {
     /// Mirrors WebOrchestrator.apiKey(for:) minus that instance's in-memory
     /// OpenRouter key (which can carry an env-var override for live tests).
     static func storedKey(for backend: WebSearchBackend) -> String {
+        storedKey(for: backend, snapshot: KeychainHelper.loadSnapshot())
+    }
+
+    static func usesOpenAI(_ snapshot: [String: String]) -> Bool {
+        // A removed borrowed key fails on the selected backend. It cannot
+        // cause inference to switch to a different account.
+        if let source = snapshot[ProviderAccounts.webFallback].flatMap(ProviderAccounts.WebFallback.init(rawValue:)),
+           source == .voice || source == .images { return true }
+        return !storedKey(for: .openai, snapshot: snapshot).isEmpty
+    }
+
+    static func storedKey(for backend: WebSearchBackend, snapshot: [String: String]) -> String {
         func first(_ keys: String...) -> String {
             for key in keys {
-                if let value = KeychainHelper.load(key: key), !value.isEmpty { return value }
+                if let value = snapshot[key], !value.isEmpty { return value }
             }
             return ""
         }
@@ -351,13 +362,22 @@ enum WebSearchBackend: String {
         case .openrouter:
             return first(KeychainHelper.openRouterApiKeyKey)
         case .openai:
+            if let source = snapshot[ProviderAccounts.webFallback] {
+                let dedicated = first(KeychainHelper.webSearchOpenAIApiKeyKey)
+                if !dedicated.isEmpty { return dedicated }
+                switch ProviderAccounts.WebFallback(rawValue: source) {
+                case .voice: return first(KeychainHelper.openAITranscriptionApiKeyKey)
+                case .images: return first(KeychainHelper.openAIImageApiKeyKey)
+                default: return ""
+                }
+            }
             return first(KeychainHelper.webSearchOpenAIApiKeyKey,
                          KeychainHelper.openAITranscriptionApiKeyKey,
                          KeychainHelper.openAIImageApiKeyKey)
         case .chatgpt:
             // The login generation, not a secret: the credential itself is
             // read per request from the subscription store.
-            guard followsSubscription(stored: KeychainHelper.loadSnapshot()) else { return "" }
+            guard followsSubscription(stored: snapshot) else { return "" }
             return first(KeychainHelper.openAICompatibleApiKeyKey)
         case .opencode:
             let dedicated = first(KeychainHelper.webSearchOpenCodeApiKeyKey)
@@ -368,8 +388,11 @@ enum WebSearchBackend: String {
             // lose its key when the main agent hops to another provider.
             let profileKey = first(ProviderProfiles.opencodeApiKeyKey)
             if !profileKey.isEmpty { return profileKey }
-            let mainBase = KeychainHelper.load(key: KeychainHelper.openAICompatibleBaseURLKey) ?? ""
-            if SessionAffinity.isOpenCodeBaseURL(mainBase) {
+            let mainBase = snapshot[KeychainHelper.openAICompatibleBaseURLKey] ?? ""
+            let usesGo = ProviderAccounts.enabled
+                ? ProviderServers.normalizeBase(mainBase) == OpenCodeGo.baseURL
+                : SessionAffinity.isOpenCodeBaseURL(mainBase)
+            if usesGo {
                 return first(KeychainHelper.openAICompatibleApiKeyKey)
             }
             return ""
@@ -658,7 +681,7 @@ struct StageNoCompletion {
         func n(_ i: Int?) -> String { i.map(String.init) ?? "-" }
         var line = "kind=\(kind.rawValue) provider=\(v(provider)) finish=\(v(finishReason)) native=\(v(nativeFinishReason)) completion_tokens=\(n(completionTokens)) reasoning_tokens=\(n(reasoningTokens)) gen=\(v(generationId)) body_bytes=\(bodyBytes)"
         if let cost = usage?.cost?.value { line += " cost=\(cost)" }
-        if let detail, !detail.isEmpty { line += " detail=\(detail.prefix(300))" }
+        if let detail, !detail.isEmpty { line += " detail=\(LogText.reason(detail))" }
         return line
     }
 }
@@ -1165,7 +1188,7 @@ actor WebOrchestrator {
                 // A failed round after context has been gathered should not
                 // discard that work: salvage by forcing the final answer.
                 guard anyResultsRetrieved, !Self.isUsageExhausted(error) else { throw error }
-                webLog("[WebOrchestrator] agent.round\(round) failed (\(error.localizedDescription)); forcing final answer from gathered context")
+                webLog("[WebOrchestrator] agent.round\(round) failed (\(LogText.reason(error))); forcing final answer from gathered context")
                 appendUser("(A research step failed: \(error.localizedDescription). Write the final answer now using everything gathered so far; no more tool calls are available.)")
                 return try await forcedFinalAnswer(main: main, chat: chat, responses: responses, mode: mode, executionID: executionID)
             }
@@ -1447,7 +1470,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "main model returned no usable agent round for '\(stage)' (model \(model)): \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] main stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] main stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(attempt) * 1_500_000_000))
             attempt += 1
         }
@@ -1499,7 +1522,7 @@ actor WebOrchestrator {
                     headers: try requestHeaders(for: backend, url: backend.endpoint, lane: .ephemeral(executionID)),
                     timeout: generous ? 600 : 120,
                     label: "\(backend.rawValue) \(stage)",
-                    retryTimeouts: !generous
+                    retryTimeouts: !generous, authorization: .model(backend)
                 )
             } catch let httpError as HTTPError where httpError.statusCode == 400 && !droppedReasoning {
                 // Some gateways reject function tools combined with reasoning
@@ -1510,7 +1533,7 @@ actor WebOrchestrator {
                     throw httpError
                 }
                 droppedReasoning = true
-                webLog("[WebOrchestrator] \(stage) REASONING_DROPPED_FOR_TOOLS backend=\(backend.rawValue): \(httpError.localizedDescription.prefix(200))")
+                webLog("[WebOrchestrator] \(stage) REASONING_DROPPED_FOR_TOOLS backend=\(backend.rawValue): \(LogText.reason(httpError))")
                 body = ORChatReq(
                     model: body.model, messages: body.messages,
                     stream: body.stream, reasoning: nil, reasoning_effort: nil, provider: body.provider,
@@ -1552,7 +1575,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "\(backend.rawValue) returned no usable agent round for '\(stage)' (model \(resolvedModel(for: backend, requested: agentMdl))): \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] \(backend.rawValue) stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] \(backend.rawValue) stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(attempt) * 1_500_000_000))
             attempt += 1
         }
@@ -1597,7 +1620,8 @@ actor WebOrchestrator {
                 label: "openai \(stage)",
                 retryTimeouts: !generous,
                 usageRecord: ResponsesUsageStore.Record(requestID: UUID(), operationID: executionID,
-                    provider: .openaiAPI, model: String(model.prefix(128)), lane: "ephemeral", operation: .webResearch, attempt: 1)
+                    provider: .openaiAPI, model: String(model.prefix(128)), lane: "ephemeral", operation: .webResearch, attempt: 1),
+                authorization: .model(.openai)
             )
 
             var detail = "empty response body"
@@ -1631,7 +1655,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "openai returned no usable agent round for '\(stage)' (model \(model)): \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] openai stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] openai stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(attempt) * 1_500_000_000))
             attempt += 1
         }
@@ -1689,7 +1713,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "chatgpt returned no usable agent round for '\(stage)' (model \(model)): \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] chatgpt stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] chatgpt stage=\(stage) empty agent round (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(attempt) * 1_500_000_000))
             attempt += 1
         }
@@ -1800,7 +1824,7 @@ actor WebOrchestrator {
             let pages = docs.map { doc -> FetchToolPayload.Page in
                 let (kept, truncated) = WebAgentSupport.clampExcerpts(doc.excerpts, totalBudget: perDocBudget)
                 if truncated {
-                    webLog("[WebOrchestrator] fetch payload truncated url=\(doc.url) budget=\(perDocBudget)")
+                    webLog("[WebOrchestrator] fetch payload truncated site=\(LogText.site(doc.url)) budget=\(perDocBudget)")
                 }
                 return FetchToolPayload.Page(
                     url: doc.url,
@@ -1864,8 +1888,9 @@ actor WebOrchestrator {
 
         // The search service for THIS call (KEYLESS_WEB plan A.3), from one
         // configuration value; the Serper path is literally today's.
-        let config = webConfig.current
-        let service = KeylessSearchSwitch.resolve(serperKey: config.serperKey, snapshot: KeychainHelper.loadSnapshot())
+        let snapshot = try ProviderAccounts.serviceSnapshot()
+        let serper = ProviderAccounts.enabled ? snapshot[KeychainHelper.serperApiKeyKey] ?? "" : webConfig.current.serperKey
+        let service = KeylessSearchSwitch.resolve(serperKey: serper, snapshot: snapshot)
 
         // One failed query must not sink its siblings: collect per-query
         // outcomes instead of letting the first error cancel the group.
@@ -1876,7 +1901,7 @@ actor WebOrchestrator {
                         try Task.checkCancellation()
                         switch service {
                         case .serper:
-                            return (q, try await self.serperSearch(q, apiKey: config.serperKey), nil)
+                            return (q, try await self.serperSearch(q, apiKey: serper), nil)
                         case .parallelKeyless:
                             return (q, try await self.parallelSearch(q), nil)
                         case .none:
@@ -2139,7 +2164,7 @@ actor WebOrchestrator {
                     label: "\(backend.rawValue) \(stage)",
                     retryTimeouts: retryTimeouts,
                     fetch: deadline.map { d in { @Sendable request in try await d.fetch(request) } },
-                    deadline: deadline
+                    deadline: deadline, authorization: .model(backend)
                 )
             } catch let exceeded as ExtractorDeadlineExceeded {
                 // The deadline ended Briglia's wait: a failed attempt. When a
@@ -2180,7 +2205,7 @@ actor WebOrchestrator {
                 // still guards the decode — drop the format and continue.
                 let detail = httpError.localizedDescription.lowercased()
                 guard detail.contains("response_format") || detail.contains("json_schema") else { throw httpError }
-                webLog("[WebOrchestrator] \(stage) RESPONSE_FORMAT_DROPPED backend=\(backend.rawValue): \(httpError.localizedDescription.prefix(200))")
+                webLog("[WebOrchestrator] \(stage) RESPONSE_FORMAT_DROPPED backend=\(backend.rawValue): \(LogText.reason(httpError))")
                 body.response_format = nil
                 continue
             }
@@ -2250,7 +2275,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "\(backend.rawValue) returned no completion for stage '\(stage)' (model \(resolvedModel)): \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] \(backend.rawValue) stage=\(stage) returned no completion (attempt \(completionAttempt)/\(maxCompletionAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] \(backend.rawValue) stage=\(stage) returned no completion (attempt \(completionAttempt)/\(maxCompletionAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(completionAttempt) * 1_500_000_000))
             completionAttempt += 1
             deadline = makeDeadline()
@@ -2307,7 +2332,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "chatgpt returned no completion for stage '\(stage)' (model \(resolvedModel)): \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] chatgpt stage=\(stage) returned no completion (attempt \(attempt)/\(maxAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] chatgpt stage=\(stage) returned no completion (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(attempt) * 1_500_000_000))
             attempt += 1
         }
@@ -2351,7 +2376,7 @@ actor WebOrchestrator {
                     headers: try requestHeaders(for: .opencode, url: url, lane: .ephemeral(executionID)),
                     timeout: timeout, label: "opencode \(stage)",
                     fetch: { @Sendable request in try await deadline.fetch(request) },
-                    deadline: deadline)
+                    deadline: deadline, authorization: .model(.opencode))
                 if let resp = try? JSONDecoder().decode(OAIResponsesResp.self, from: data) {
                     let text = SubscriptionWebTransport.outputText(resp)
                     webLog("[WebOrchestrator] opencode response stage=\(stage) mode=\(modeLabel(mode)) api=responses status=\(resp.status ?? "nil") chars=\(text.count) tokens=\(resp.usage?.input_tokens.map(String.init) ?? "?")/\(resp.usage?.output_tokens.map(String.init) ?? "?")")
@@ -2373,7 +2398,7 @@ actor WebOrchestrator {
                     NSLocalizedDescriptionKey: "opencode returned no completion for stage '\(stage)' (model \(model)) after \(maxAttempts) attempts: \(detail)"
                 ])
             }
-            webLog("[WebOrchestrator] opencode stage=\(stage) returned no completion (attempt \(attempt)/\(maxAttempts)): \(detail). Retrying...")
+            webLog("[WebOrchestrator] opencode stage=\(stage) returned no completion (attempt \(attempt)/\(maxAttempts)): \(LogText.reason(detail)). Retrying...")
             try await Task.sleep(nanoseconds: UInt64(Double(attempt) * 1_500_000_000))
             attempt += 1
         }
@@ -2470,9 +2495,9 @@ actor WebOrchestrator {
         }
         await ToolServiceHealth.shared.recordSuccess(.webSearchFree)
         if hits.isEmpty {
-            webLog("[WebPipeline] parallel EMPTY (0 results) query=\"\(q)\"")
+            webLog("[WebPipeline] parallel EMPTY (0 results) query=\(LogText.size(q))")
         } else {
-            webLog("[WebPipeline] parallel ok results=\(hits.count) query=\"\(q)\"")
+            webLog("[WebPipeline] parallel ok results=\(hits.count) query=\(LogText.size(q))")
         }
         return SerperSearchResp(
             organic: hits.map { SerperSearchResp.Organic(title: $0.title, link: $0.link, snippet: $0.snippet, date: $0.date) },
@@ -2483,7 +2508,8 @@ actor WebOrchestrator {
         let req = SerperSearchReq(q: q, num: perQueryDepth)
         let data: Data
         do {
-            data = try await httpJSONPostWithRetry(url: Endpoints.serperSearchURL, body: req, headers: ["X-API-KEY": serperApiKey], timeout: 60, label: "serper search")
+            data = try await httpJSONPostWithRetry(url: Endpoints.serperSearchURL, body: req, headers: ["X-API-KEY": serperApiKey],
+                                                   timeout: 60, label: "serper search", authorization: .serper)
         } catch {
             await ToolServiceHealth.shared.recordFailure(.webSearch, error: error.localizedDescription)
             throw error
@@ -2497,9 +2523,9 @@ actor WebOrchestrator {
                 // a burst of empties across varied queries in the log is the
                 // signature of quota exhaustion, so leave the trail.
                 let extras = "answerBox=\(resp.answerBox != nil) knowledgeGraph=\(resp.knowledgeGraph != nil) topStories=\(resp.topStories?.count ?? 0)"
-                webLog("[WebPipeline] serper EMPTY (0 organic) query=\"\(q)\" \(extras)")
+                webLog("[WebPipeline] serper EMPTY (0 organic) query=\(LogText.size(q)) \(extras)")
             } else {
-                webLog("[WebPipeline] serper ok organic=\(organicCount) query=\"\(q)\"")
+                webLog("[WebPipeline] serper ok organic=\(organicCount) query=\(LogText.size(q))")
             }
             return resp
         } catch {
@@ -2516,7 +2542,8 @@ actor WebOrchestrator {
         guard let proxyURL = URL(string: Endpoints.jinaReaderBaseURL + target) else { throw URLError(.badURL) }
         // Key, headers and "is this request keyless" are fixed together,
         // before any pacing wait (KEYLESS_WEB plan A.6).
-        let jinaApiKey = webConfig.current.jinaKey
+        let jinaApiKey = ProviderAccounts.enabled
+            ? (try ProviderAccounts.serviceSnapshot()[KeychainHelper.jinaApiKeyKey] ?? "") : webConfig.current.jinaKey
         let keyless = jinaApiKey.isEmpty
         var req = URLRequest(url: proxyURL)
         req.httpMethod = "GET"
@@ -2537,10 +2564,11 @@ actor WebOrchestrator {
                 let pacer = JinaKeylessPacer.shared
                 data = try await httpDataWithRetry(request: req, label: "jina reader (no key)", maxAttempts: 3, fetch: { request in
                     try await pacer.acquire()
-                    return try await URLSession.shared.data(for: request)
+                    try WebAuthorization.jina.validate(request)
+                    return try await KeyedHTTP.serviceData(for: request)
                 })
             } else {
-                data = try await httpDataWithRetry(request: req, label: "jina reader", maxAttempts: 3)
+                data = try await httpDataWithRetry(request: req, label: "jina reader", maxAttempts: 3, authorization: .jina)
             }
         } catch {
             if keyless {
@@ -2548,7 +2576,7 @@ actor WebOrchestrator {
                 if let blocked = JinaKeylessDomainBlocked.classify(error) {
                     // Jina's shared anonymous block: a per-page message,
                     // neither a health failure nor a success.
-                    webLog("[WebPipeline] jina keyless domain block url=\(target)")
+                    webLog("[WebPipeline] jina keyless domain block site=\(LogText.site(target))")
                     throw blocked
                 }
                 if error is JinaKeylessRateLimited { throw error }
@@ -2564,9 +2592,9 @@ actor WebOrchestrator {
         if contentLength < 200 {
             // Not retried: a page can genuinely be empty — but the length and
             // URL in the log distinguish paywalls/bot-blocks from real content.
-            webLog("[WebPipeline] jina THIN content (\(contentLength) chars) url=\(target)")
+            webLog("[WebPipeline] jina THIN content (\(contentLength) chars) site=\(LogText.site(target))")
         } else {
-            webLog("[WebPipeline] jina ok chars=\(text.count) url=\(target)")
+            webLog("[WebPipeline] jina ok chars=\(text.count) site=\(LogText.site(target))")
         }
         let lines = text.split(separator: "\n", maxSplits: 20, omittingEmptySubsequences: true)
         var title: String? = nil
@@ -2615,14 +2643,14 @@ actor WebOrchestrator {
             for key in excerptCache.keys where key.hasPrefix(normalizedURL + "|") {
                 excerptCache.removeValue(forKey: key)
             }
-            webLog("[WebOrchestrator] web_fetch refresh: caches evicted url=\(normalizedURL)")
+            webLog("[WebOrchestrator] web_fetch refresh: caches evicted site=\(LogText.site(normalizedURL))")
         }
 
         // Tier 2 cache: exact (url, offset, prompt) hit.
         prunedExcerptCache()
         let excerptKey = "\(normalizedURL)|s\(sectionOffset)|\(trimmedPrompt)"
         if let hit = excerptCache[excerptKey], Date().timeIntervalSince(hit.cachedAt) < webFetchCacheTTL {
-            webLog("[WebOrchestrator] web_fetch excerpt cache hit url=\(normalizedURL)")
+            webLog("[WebOrchestrator] web_fetch excerpt cache hit site=\(LogText.site(normalizedURL))")
             return (hit.payload, hit.fetchedAt, true)
         }
 
@@ -2637,7 +2665,7 @@ actor WebOrchestrator {
             rawMarkdown = md.markdown
             fetchedAt = md.fetchedAt
             servedFromCache = true
-            webLog("[WebOrchestrator] web_fetch markdown cache hit url=\(normalizedURL)")
+            webLog("[WebOrchestrator] web_fetch markdown cache hit site=\(LogText.site(normalizedURL))")
         } else {
             fetchedAt = HarnessClock.now()
             let (title, content) = try await fetchWithJinaReader(originalURL: url, includeImageCaptions: true)
@@ -2669,7 +2697,7 @@ actor WebOrchestrator {
             } catch where Self.isUsageExhausted(error) {
                 throw error
             } catch {
-                webLog("[WebOrchestrator] web_fetch compression failed, returning truncated raw markdown: \(error.localizedDescription)")
+                webLog("[WebOrchestrator] web_fetch compression failed, returning truncated raw markdown: \(LogText.reason(error))")
                 // Fall back to truncated raw markdown so the agent still gets something.
                 excerpt = String(rawMarkdown.prefix(postCap))
             }
@@ -2826,7 +2854,7 @@ actor WebOrchestrator {
                         )
                         return ChunkOutcome(index: i, text: out)
                     } catch {
-                        webLog("[WebOrchestrator] web_fetch chunk \(absoluteSection)/\(totalChunks) failed: \(error.localizedDescription)")
+                        webLog("[WebOrchestrator] web_fetch chunk \(absoluteSection)/\(totalChunks) failed: \(LogText.reason(error))")
                         return ChunkOutcome(index: i, text: nil, usageExhausted: Self.isUsageExhausted(error))
                     }
                 }
@@ -2884,7 +2912,7 @@ actor WebOrchestrator {
             } catch where Self.isUsageExhausted(error) {
                 throw error
             } catch {
-                webLog("[WebOrchestrator] web_fetch merge pass failed, hard-truncating stitched result: \(error.localizedDescription)")
+                webLog("[WebOrchestrator] web_fetch merge pass failed, hard-truncating stitched result: \(LogText.reason(error))")
             }
             if stitched.count > postCap {
                 let endIdx = stitched.index(stitched.startIndex, offsetBy: postCap)
@@ -3111,7 +3139,7 @@ actor WebOrchestrator {
         // from stored settings via the shared resolver.
         // An empty instance key (never configured in this process) falls back
         // to the stored key: the OpenRouter follow can hold before a reload.
-        if backend == .openrouter, !openRouterApiKey.isEmpty { return openRouterApiKey }
+        if backend == .openrouter, !ProviderAccounts.enabled, !openRouterApiKey.isEmpty { return openRouterApiKey }
         return WebSearchBackend.storedKey(for: backend)
     }
 
@@ -3128,6 +3156,7 @@ actor WebOrchestrator {
                 NSLocalizedDescriptionKey: "internal: chatgpt web requests go through SubscriptionWebTransport"])
         }
         let key = apiKey(for: backend)
+        if ProviderAccounts.enabled, key.isEmpty { throw ProviderAccounts.Failure() }
         var headers = ["Authorization": "Bearer \(key)"]
         for (name, value) in try SessionAffinity.headers(url: url, apiKey: key, lane: lane) {
             headers[name] = value

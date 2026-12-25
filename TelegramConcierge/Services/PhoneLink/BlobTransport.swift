@@ -328,8 +328,10 @@ enum BlobHTTP {
 
     static func exchange(
         _ method: HTTPMethod, _ endpoint: BlobEndpoint, headers extra: [(String, String)] = [], body: [UInt8]? = nil,
-        maximumBody: Int, timeoutSeconds: Int64, group: EventLoopGroup
+        maximumBody: Int, timeoutSeconds: Int64, group: EventLoopGroup, permission: PhonePermission? = nil,
+        currentPing: (@MainActor @Sendable () -> Bool)? = nil
     ) async throws -> Response {
+        guard permission?.allows() != false else { throw Failure.guarded }
         // Where the socket goes: the loopback seam's own address, or a
         // checked address of the resolved name.
         let target: SocketAddress
@@ -387,6 +389,7 @@ enum BlobHTTP {
         }
         for (name, value) in extra { head.headers.add(name: name, value: value) }
         let channel: Channel
+        guard permission?.allows() != false else { throw Failure.guarded }
         do {
             channel = try await ClientBootstrap(group: loop)
                 .connectTimeout(.seconds(min(timeoutSeconds, 30)))
@@ -407,17 +410,38 @@ enum BlobHTTP {
         } catch {
             throw Failure.connect
         }
-        let deadline = loop.scheduleTask(in: .seconds(timeoutSeconds)) {
-            promise.fail(Failure.timeout)
+        let submit: @Sendable () -> Scheduled<Void> = { [head] in
+            let deadline = loop.scheduleTask(in: .seconds(timeoutSeconds)) {
+                promise.fail(Failure.timeout)
+                channel.close(promise: nil)
+            }
+            channel.write(HTTPClientRequestPart.head(head), promise: nil)
+            if let body, !body.isEmpty {
+                var buffer = channel.allocator.buffer(capacity: body.count)
+                buffer.writeBytes(body)
+                channel.write(HTTPClientRequestPart.body(.byteBuffer(buffer)), promise: nil)
+            }
+            channel.writeAndFlush(HTTPClientRequestPart.end(nil), promise: nil)
+            return deadline
+        }
+        let deadline: Scheduled<Void>?
+        if let currentPing {
+            // Connecting suspends. Serialize the final check and enqueue with
+            // local registration changes and hold delegated authority through it.
+            deadline = await MainActor.run {
+                guard currentPing() else { return nil }
+                guard let permission else { return submit() }
+                var sent: Scheduled<Void>?
+                _ = permission.handoff { sent = submit() }
+                return sent
+            }
+        } else {
+            deadline = permission?.allows() == false ? nil : submit()
+        }
+        guard let deadline else {
             channel.close(promise: nil)
+            throw Failure.guarded
         }
-        channel.write(HTTPClientRequestPart.head(head), promise: nil)
-        if let body, !body.isEmpty {
-            var buffer = channel.allocator.buffer(capacity: body.count)
-            buffer.writeBytes(body)
-            channel.write(HTTPClientRequestPart.body(.byteBuffer(buffer)), promise: nil)
-        }
-        channel.writeAndFlush(HTTPClientRequestPart.end(nil), promise: nil)
         defer {
             deadline.cancel()
             channel.close(promise: nil)

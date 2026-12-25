@@ -159,7 +159,7 @@ extension SIWCStore {
     /// `activate` with this store's SIWC lock already held (the settings
     /// writer takes it in its lock order, §3.9 "Locks").
     func activateLocked(_ expect: ActivationExpectation, effect: SIWCEffectMark? = nil,
-                        pointerEffect: SIWCEffectMark? = nil) throws -> String {
+                        pointerEffect: SIWCEffectMark? = nil, sharedSwitch: SIWCSharedSwitch.Receipt? = nil) throws -> String {
         let pointerMark = pointerEffect ?? effect
         do {
             guard var file = try readTokens(), var record = file.record(expect.clientId),
@@ -204,6 +204,7 @@ extension SIWCStore {
             if registrations.active != expect.clientId || pointerMark != nil {
                 registrations.active = expect.clientId
                 registrations.activeLastEffect = pointerMark
+                registrations.sharedSwitch = sharedSwitch
                 if let pointerMark { registrations.lastAttempt = pointerMark.attempt }
                 try writeRegistrations(registrations)
             }

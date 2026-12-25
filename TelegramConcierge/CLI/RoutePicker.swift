@@ -3,7 +3,6 @@ import Foundation
 
 /// The host's quick picker only selects existing routes. Both status and
 /// apply use this projection, including the inactive profiles' own slots.
-@MainActor
 enum RoutePicker {
     typealias Profile = ProviderProfiles.Profile
     typealias Object = [String: Any]
@@ -137,7 +136,7 @@ enum RoutePicker {
         return projectedServers(store)
     }
 
-    private nonisolated static func projectedServers(_ input: [String: String]) -> [String: String] {
+    nonisolated static func projectedServers(_ input: [String: String]) -> [String: String] {
         var store = input
         guard let list = ProviderServers.decode(store) else { return store }
         let carriers: [Profile] = [.local, .custom]
@@ -194,15 +193,47 @@ enum RoutePicker {
             onOpenCodeRuntime: profile == .opencode).reasoningEffort ?? "default"
     }
 
-    private static func efforts(_ profile: Profile, model: String, responses: Bool) -> [String] {
+    /// The effort saved with the provider in use. A local server has none.
+    private static func runtimeEffort(_ profile: Profile, _ stored: [String: String]) -> String? {
+        switch profile {
+        case .local: return nil
+        case .openrouter: return HostStoredState.nonEmpty(stored, KeychainHelper.openRouterReasoningEffortKey)
+        default: return stored[KeychainHelper.openAICompatibleReasoningEffortKey]
+        }
+    }
+
+    /// The AI an assistant uses, decided from one snapshot of its own
+    /// settings alone, so any assistant's will do. For display only. nil
+    /// when they name no complete provider and model.
+    static func running(_ stored: [String: String]) -> HostDisplayRoster.AI? {
+        guard let profile = HostStoredState.nonEmpty(stored, ProviderProfiles.activeProfileKey).flatMap(Profile.init(rawValue:)),
+              let model = HostStoredState.effectiveModel(profile, stored) else { return nil }
+        let responses = ProviderProfiles.runtimeProtocolValue(stored: stored, model: nil) == ProviderWireProtocol.responses.rawValue
+        return .init(label: HostStoredState.modelLabel(profile, model),
+                     effort: effectiveEffort(runtimeEffort(profile, stored), profile: profile, model: model, responses: responses))
+    }
+
+    // Take only the effort tables from the actor. A creation worker can
+    // then project routes and check external login stores on its own task.
+    struct Levels: Sendable {
+        let router: [String]
+        let compatible: [String]
+
+        @MainActor init() {
+            router = ConversationManager.effortLevels(for: .openRouter)
+            compatible = ConversationManager.effortLevels(for: .openAICompatible)
+        }
+    }
+
+    private static func efforts(_ profile: Profile, model: String, responses: Bool, tables: Levels) -> [String] {
         if profile == .local { return ["default"] }
-        if profile == .openrouter { return ConversationManager.effortLevels(for: .openRouter) }
+        if profile == .openrouter { return tables.router }
         if responses {
             let levels = ResponsesAdapter.allowedEfforts(model: model)
             return ["default"] + levels.filter { effectiveEffort($0, profile: profile, model: model, responses: true) == $0 }
         }
         var result = ["default"]
-        for level in ConversationManager.effortLevels(for: .openAICompatible) {
+        for level in tables.compatible {
             let sent = effectiveEffort(level, profile: profile, model: model, responses: false)
             if !result.contains(sent) { result.append(sent) }
         }
@@ -210,7 +241,8 @@ enum RoutePicker {
     }
 
     private static func row(_ profile: Profile, server: ProviderServers.Server? = nil,
-                            model savedModel: String, saved: String?, stored: [String: String], active: String?) -> Row? {
+                            model savedModel: String, saved: String?, stored: [String: String], active: String?,
+                            tables: Levels) -> Row? {
         let id = server.map { "server:" + $0.id } ?? profile.rawValue
         guard validID(savedModel), saved.map(validID) ?? true,
               profile != .openrouter || OpenRouterPinMap.isValidModelID(savedModel) else { return nil }
@@ -222,13 +254,7 @@ enum RoutePicker {
             guard ProviderReadiness.isReady(stored),
                   let running = HostStoredState.effectiveModel(profile, stored, server: server) else { return nil }
             model = running
-            switch profile {
-            case .openrouter:
-                raw = HostStoredState.nonEmpty(stored, KeychainHelper.openRouterReasoningEffortKey)
-            case .local: break
-            default:
-                raw = stored[KeychainHelper.openAICompatibleReasoningEffortKey]
-            }
+            if profile != .local { raw = runtimeEffort(profile, stored) }
         }
         guard validID(model), raw != "default" else { return nil }
         let responses = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: model) == .responses)
@@ -239,7 +265,7 @@ enum RoutePicker {
         }
         let models = items.map { item -> Model in
             let wire = server?.responses ?? (ProviderProfiles.wireProtocol(profile, model: item.id) == .responses)
-            var levels = efforts(profile, model: item.id, responses: wire)
+            var levels = efforts(profile, model: item.id, responses: wire, tables: tables)
             // A saved max on a pass-through chat endpoint remains selectable.
             if item.id == model, !wire, current == "max", !levels.contains(current) { levels.append(current) }
             let preferred = profile == .openai || server != nil ? "default" : "high"
@@ -253,7 +279,12 @@ enum RoutePicker {
     /// Keep ordinary provider status unchanged. Only the picker can commit
     /// this overlay. Never seed over a partial profile, materialize a
     /// different key, or duplicate an already backed key into a new profile.
-    private static func selection(_ projected: [String: String], from base: [String: String])
+    @MainActor static func selection(_ projected: [String: String], from base: [String: String])
+        -> (store: [String: String], snapshot: Snapshot) {
+        selection(projected, from: base, tables: Levels())
+    }
+
+    static func selection(_ projected: [String: String], from base: [String: String], tables: Levels)
         -> (store: [String: String], snapshot: Snapshot) {
         var stored = projected
         for key in [ProviderProfiles.opencodeApiKeyKey, ProviderProfiles.customApiKeyKey] {
@@ -279,18 +310,41 @@ enum RoutePicker {
                     $0.id == old.id && $0.baseURL.utf8.elementsEqual(old.baseURL.utf8)
                         && $0.apiKey?.utf8.elementsEqual((old.apiKey ?? "").utf8) == true
                 }
-                if !retained { return (base, choicesSnapshot(base, original: base, servers: [])) }
+                if !retained { return (base, choicesSnapshot(base, original: base, servers: [], tables: tables)) }
             }
         }
-        return (stored, choicesSnapshot(stored, original: base, servers: servers))
+        return (stored, choicesSnapshot(stored, original: base, servers: servers, tables: tables))
     }
 
-    static func snapshot(_ projected: [String: String], migratingFrom base: [String: String]? = nil) -> Snapshot {
+    @MainActor static func snapshot(_ projected: [String: String], migratingFrom base: [String: String]? = nil) -> Snapshot {
         selection(projected, from: base ?? projected).snapshot
     }
 
+    /// Also used by creation with the captured selection fields and mode.
+    /// No settings or directory lookup when the caller supplies the mode.
+    nonisolated static func legacyLogin(_ stored: [String: String], multi: Bool? = nil) -> SettingsSubscriptionExpectation? {
+        let directory = SubscriptionSharing.storeDirectory(stored: stored)
+        guard stored[ChatGPTRoute.routeKey] == nil,
+              let state = try? SubscriptionAuthStore(directory: directory).read(),
+              let credential = state.credential, state.pendingLogin == nil,
+              ProviderProfiles.chatgptLoginConfigured(state, value: { HostStoredState.nonEmpty(stored, $0) },
+                                                      stored: stored, multi: multi)
+        else { return nil }
+        let account = SubscriptionSharing.fingerprint(credential.account)
+        // Explicit /provider may choose a new shared account.
+        // A model picker can only follow the same account.
+        let bound = stored[SubscriptionSharing.accountFingerprintKey]
+        guard bound == nil || bound == account,
+              stored[ProviderProfiles.subscriptionGenerationKey] == state.generation || bound == account
+        else { return nil }
+        var login = SettingsSubscriptionExpectation(store: directory.path, generation: state.generation,
+                                                    requireUsable: true, requireNoPending: true)
+        login.accountFingerprint = account
+        return login
+    }
+
     private static func choicesSnapshot(_ stored: [String: String], original: [String: String],
-                                        servers: [ProviderServers.Server]) -> Snapshot {
+                                        servers: [ProviderServers.Server], tables: Levels) -> Snapshot {
         return SettingsCapture.evaluate(store: stored) {
             var result = Snapshot()
             var routing: Object = [:]
@@ -312,28 +366,14 @@ enum RoutePicker {
                         result.official = op
                         routing["official"] = [op.registrationFingerprint, op.identityFingerprint, op.projectedGeneration]
                     } else {
-                        let directory = SubscriptionSharing.storeDirectory(stored: stored)
-                        guard stored[ChatGPTRoute.routeKey] == nil,
-                              let state = try? SubscriptionAuthStore(directory: directory).read(),
-                              let credential = state.credential, state.pendingLogin == nil,
-                              ProviderProfiles.chatgptLoginConfigured(state, value: { HostStoredState.nonEmpty(stored, $0) }, stored: stored)
-                        else { continue }
-                        let account = SubscriptionSharing.fingerprint(credential.account)
-                        // Explicit /provider may choose a new shared account.
-                        // A model picker can only follow the same account.
-                        let bound = stored[SubscriptionSharing.accountFingerprintKey]
-                        guard bound == nil || bound == account,
-                              stored[ProviderProfiles.subscriptionGenerationKey] == state.generation || bound == account
-                        else { continue }
-                        var login = SettingsSubscriptionExpectation(store: directory.path, generation: state.generation,
-                                                                    requireUsable: true, requireNoPending: true)
-                        login.accountFingerprint = account
+                        guard let login = legacyLogin(stored), let account = login.accountFingerprint else { continue }
                         result.legacy = login
-                        routing["legacy"] = [state.generation, account]
+                        routing["legacy"] = [login.generation, account]
                     }
                     routing["scope"] = SubscriptionSharing.scope(stored: stored).rawValue
                 } else if !ProviderProfiles.isConfigured(profile) { continue }
-                guard let row = row(profile, model: model, saved: effort, stored: stored, active: active) else { continue }
+                guard let row = row(profile, model: model, saved: effort, stored: stored, active: active,
+                                    tables: tables) else { continue }
                 result.rows.append(row)
                 if let textOnly { routing[row.id] = textOnly }
             }
@@ -351,11 +391,12 @@ enum RoutePicker {
                 guard validID(server.id), servers.filter({ $0.id == server.id }).count == 1,
                       canReplaceCarrier || (!server.keyed && server.id != stored[ProviderServers.customBindingKey]),
                       ProviderServers.normalizeBase(server.baseURL) != nil,
-                      !server.keyed || (!OpenRouterPinMap.trimmed(server.apiKey).isEmpty && ProviderServers.keySafe(server.baseURL)),
+                      // Saving checks the address. One that is saved can be used, so it is in the list too.
+                      !server.keyed || !OpenRouterPinMap.trimmed(server.apiKey).isEmpty,
                       server.wireProtocol == nil || server.responses || server.wireProtocol == ProviderWireProtocol.chatCompletions.rawValue,
                       !server.responses || (try? ResponsesAdapter.endpoint(server.baseURL)) != nil,
                       let row = row(server.carrier, server: server, model: server.model, saved: server.effort,
-                                    stored: stored, active: active)
+                                    stored: stored, active: active, tables: tables)
                 else { continue }
                 result.rows.append(row)
                 routing[row.id] = ["endpoint": server.baseURL, "keyed": server.keyed, "responses": server.responses,
@@ -424,7 +465,7 @@ enum RoutePicker {
     /// Called only inside the setup-api capture, after caller-id replay.
     /// No user-supplied key, host list, endpoint or activation option enters
     /// any provider helper. The writer validates the capture again at idle.
-    static func apply(_ request: Object) async throws -> OpenRouterProviderPin.PinOutcome? {
+    @MainActor static func apply(_ request: Object) async throws -> OpenRouterProviderPin.PinOutcome? {
         guard let capture = SettingsCapture.current, !capture.readOnly, request.count == 1,
               let choice = request["route_picker"] as? [String: String], choice.count == 4,
               let basis = choice["basis"], SIWCStore.wellFormedMAC(basis),
@@ -439,7 +480,17 @@ enum RoutePicker {
         guard let pending = try? SettingsPendingStore.read(), pending.slots.values.allSatisfy(\.isEmpty) else {
             throw SetupAPICore.APIError(code: "conflict", message: SettingsWriter.pickerPendingMessage)
         }
+        return try await captureRoute(row, model: model, effort: effort, current: current,
+                                      base: base, stored: stored, capture: capture)
+    }
 
+    /// Both pickers use the same validated profile activation and login
+    /// preconditions. Only v1 reaches the implicit OpenRouter preset path.
+    static func captureRoute(_ row: Row, model: String, effort: String, current: Snapshot,
+                             base: [String: String], stored: [String: String],
+                             capture: SettingsCaptureBox,
+                             isolation: isolated (any Actor)? = #isolation) async throws -> OpenRouterProviderPin.PinOutcome? {
+        let provider = row.id
         try Task.checkCancellation()
         // Only a validated selection can carry the projection to the writer.
         // Its expected values still refer to the unprojected on-disk store.

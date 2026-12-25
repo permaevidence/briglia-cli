@@ -357,7 +357,7 @@ final class TelegramPairSession {
             Task { @MainActor in session.requestCancel() }
         }
         Thread.detachNewThread {
-            while let line = readLine(strippingNewline: true) {
+            while let line = WizardIO.nextLine() {
                 if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
                 let op = ((try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any])?["op"] as? String
                 if op == "cancel" {

@@ -67,19 +67,29 @@ final class PhoneLinkDisk: @unchecked Sendable {
         return (saves, reads)
     }
 
+    func failedCoordination() {
+        lock.withLock { failed += 1 }
+    }
+
     func read(_ name: String) -> PhoneLinkStored<[UInt8]> {
         lock.lock()
         reads += 1
         let hidden = unreadable.contains(name)
         lock.unlock()
         if hidden { return .unreadable }
+        if name == LinkFile.pairings.rawValue {
+            do {
+                guard let data = try AssistantRegistry.readFile(url(name), limit: PhonePrivateFile.limit) else { return .absent }
+                return .value(Array(data))
+            } catch { return .unreadable }
+        }
         var information = stat()
         if lstat(url(name).path, &information) != 0 { return errno == ENOENT ? .absent : .unreadable }
         guard let data = try? Data(contentsOf: url(name)) else { return .unreadable }
         return .value(Array(data))
     }
 
-    func write(_ name: String, _ bytes: [UInt8]) throws {
+    func write(_ name: String, _ bytes: [UInt8], validate: () throws -> Void = {}) throws {
         lock.lock()
         saves += 1
         var injected: (fault: Fault, thenUnreadable: Bool)?
@@ -95,7 +105,7 @@ final class PhoneLinkDisk: @unchecked Sendable {
         do {
             if let injected {
                 if injected.fault == .after {
-                    try PrivateStorage.writeAtomicallyPhased(Data(bytes), to: url(name), mode: 0o600)
+                    try PrivateStorage.writeAtomicallyPhased(Data(bytes), to: url(name), mode: 0o600, validate: validate)
                 }
                 if injected.thenUnreadable {
                     lock.lock()
@@ -104,7 +114,7 @@ final class PhoneLinkDisk: @unchecked Sendable {
                 }
                 throw Injected()
             }
-            try PrivateStorage.writeAtomicallyPhased(Data(bytes), to: url(name), mode: 0o600)
+            try PrivateStorage.writeAtomicallyPhased(Data(bytes), to: url(name), mode: 0o600, validate: validate)
         } catch {
             lock.lock()
             failed += 1
@@ -180,19 +190,78 @@ final class PhoneLinkDisk: @unchecked Sendable {
 /// `AssistantLink`'s storage over the disk.
 struct PhoneLinkStorage: LinkStorage {
     let disk: PhoneLinkDisk
+    var publisher: PhoneMainMembership? = nil
+    var publicKey: LinkPublicKey? = nil
+    var observer: PhoneAuthorityScope? = nil
 
     func load(_ file: LinkFile) -> LinkStored {
         switch disk.read(file.rawValue) {
-        case .absent: return .absent
-        case .value(let bytes): return .bytes(bytes)
+        case .absent:
+            if file == .pairings { observer?.observed(nil) }
+            return .absent
+        case .value(let bytes):
+            if file == .pairings { observer?.observed(bytes) }
+            return .bytes(bytes)
         case .unreadable: return .unreadable
         }
     }
 
+    /// A failed save ends the whole link, and with it every open question of
+    /// a phone. Another thread or another assistant that holds one of the
+    /// locks for an instant is not a failure, so the save waits for it.
     mutating func save(_ file: LinkFile, _ bytes: [UInt8]) throws {
-        if file == .pairings { UpgradeAuthority.publication.lock() }
+        let deadline = Date(timeIntervalSinceNow: PhoneMainMembership.patience)
+        if file == .pairings {
+            if observer != nil {
+                guard UpgradeAuthority.publication.lock(before: deadline) else {
+                    disk.failedCoordination()
+                    throw PhoneLinkDisk.Injected()
+                }
+            } else {
+                UpgradeAuthority.publication.lock()
+            }
+        }
         defer { if file == .pairings { UpgradeAuthority.publication.unlock() } }
-        try disk.write(file.rawValue, bytes)
+        let held: ProfileFileLock?
+        do {
+            held = file == .pairings && concernsOthers(bytes)
+                ? try PhoneMainMembership.writer(disk.directory, until: deadline) : nil
+        } catch {
+            disk.failedCoordination()
+            throw PhoneLinkDisk.Injected()
+        }
+        defer {
+            if let held {
+                if let publisher, let publicKey {
+                    try? publisher.publish(key: publicKey)
+                }
+                held.release()
+            }
+        }
+        if file == .pairings, let grant = PhoneGrantWrite.active, grant.scope === observer {
+            try disk.write(file.rawValue, bytes, validate: grant.validate)
+            grant.saved = Data(bytes)
+        } else {
+            try disk.write(file.rawValue, bytes)
+            if file == .pairings { observer?.observed(bytes) }
+        }
+    }
+
+    /// What `MainMembership` tells another assistant changes only while none
+    /// of them is looking, and so does a new pairing code. Message numbers
+    /// and a code that ends concern none of them: such a save never waits,
+    /// or an assistant that hangs in the middle of a look would cut the
+    /// first one off from its phones.
+    private func concernsOthers(_ bytes: [UInt8]) -> Bool {
+        func document(_ bytes: [UInt8]) -> LinkJSON? { try? LinkJSON.parse(bytes: bytes, maximumBytes: PhonePrivateFile.limit) }
+        func phones(_ list: LinkJSON) -> [LinkJSON?] {
+            (list.member("devices")?.arrayValue ?? []).flatMap { [$0.member("key"), $0.member("pairing")] }
+        }
+        func code(_ list: LinkJSON) -> LinkJSON? { list.member("pending")?.member("digest") }
+        guard case .value(let stored) = disk.read(LinkFile.pairings.rawValue),
+              let old = document(stored), let new = document(bytes) else { return true }
+        return phones(old) != phones(new) || ["wipe", "retired", "removed"].contains { old.member($0) != new.member($0) }
+            || (code(new) != nil && code(new) != code(old))
     }
 }
 
@@ -205,6 +274,21 @@ struct PhoneLinkKeyStore: Sendable {
     /// that is not there succeeds.
     var remove: @Sendable () throws -> Void = {}
 
+    /// The persisted identity is available even while the service is off.
+    /// A diagnostic or roster read must never start the service or mint a key.
+    func publicIdentity() -> PhoneLinkStored<LinkPublicKey> {
+        switch load() {
+        case .absent: return .absent
+        case .unreadable: return .unreadable
+        case .value(let key): return .value(key.publicKey)
+        }
+    }
+
+    static func mainPublicIdentity() -> PhoneLinkStored<LinkPublicKey> {
+        guard AssistantProfile.isDefault else { return .unreadable }
+        return secretStore.publicIdentity()
+    }
+
     static let secretStore = PhoneLinkKeyStore(
         load: {
             // A secret store that cannot be read is not "no key".
@@ -214,7 +298,16 @@ struct PhoneLinkKeyStore: Sendable {
             return .value(key)
         },
         save: { key in
-            try KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: LinkHex.encode(key.secretBytes()))
+            let hex = LinkHex.encode(key.secretBytes())
+            guard AssistantProfile.isDefault else {
+                return try KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: hex)
+            }
+            // Repeat QR's own absent test under the writer lock. If a
+            // competing creator won, the next offer reloads its key.
+            try KeychainHelper.transaction { store in
+                guard (store[KeychainHelper.phoneLinkKeyKey] ?? "").isEmpty else { throw PhonePrivateFile.Unknown() }
+                store[KeychainHelper.phoneLinkKeyKey] = hex
+            }
         },
         remove: {
             try KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)

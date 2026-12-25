@@ -84,12 +84,15 @@ enum UpgradeCoordinator {
         return nil
     }
 
-    static let alreadyRunning = "An update or a recovery is already running on this computer. / Un aggiornamento o un ripristino è già in corso su questo computer."
+    static let alreadyRunning = "An update or a recovery is already running on this computer. Try again in a moment. / Un aggiornamento o un ripristino è già in corso su questo computer. Riprova tra poco."
 
     // MARK: Lock and the previous barrier
 
-    static func acquire(_ paths: UpgradeBarrier.Paths = .live) -> Result<ProfileFileLock, UpgradeJournal.Failure> {
-        switch UpgradeFiles.take(paths.lock) {
+    /// A command in its own process may wait: a status answer or a new
+    /// assistant holds this lock too, for a moment.
+    static func acquire(_ paths: UpgradeBarrier.Paths = .live,
+                        waitSeconds: Double = 0) -> Result<ProfileFileLock, UpgradeJournal.Failure> {
+        switch UpgradeFiles.take(paths.lock, waitSeconds: waitSeconds) {
         case .acquired(let l): return .success(l)
         case .busy: return .failure(.init(alreadyRunning, reason: .busy))
         case .failed(let why): return .failure(.init(why))
@@ -503,7 +506,7 @@ enum UpgradeCoordinator {
     /// a stuck barrier. Returns the text for the user and a success flag.
     static func recoverCommand(_ settings: Settings = Settings()) -> (ok: Bool, text: String) {
         let lock: ProfileFileLock
-        switch acquire(settings.paths) {
+        switch acquire(settings.paths, waitSeconds: 2) {
         case .success(let l): lock = l
         case .failure(let why): return (false, why.description)
         }

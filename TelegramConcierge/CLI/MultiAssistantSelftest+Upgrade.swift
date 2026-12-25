@@ -266,12 +266,22 @@ extension ProfileHarness {
         var seq = 130
         let rollBack = ["prepared", "moved-binary-aside", "moved-bundle-aside", "moved-binary-in", "moved-bundle-in", "placed"]
         let finish = ["verified", "installed", "journal-committed", "barrier-committed"]
-        for point in rollBack + finish {
+        // The second time as after a power cut and a restart that gave the
+        // disk another number.
+        for (point, restarted) in (rollBack + finish).map({ ($0, false) }) + rollBack.map({ ($0, true) }) {
             seq += 1
             setStagedSequence(fx.staged, seq)
             let before = installedMarker(fx)
             let k = runFrom(fx, ["upgrade", "--yes"], extra: ["BRIGLIA_UPGRADE_KILL": point])
             guard k.status == 91 else { check("kill \(point): coordinator died there", false, k.out); continue }
+            if restarted {
+                guard case .value(var j) = UpgradeBarrier.journal(barrierPaths), let disk = j.originalDevice else {
+                    check("kill \(point): the journal has the disk's number", false); continue
+                }
+                j.originalDevice = disk + 1
+                j.stagedDevice = j.stagedDevice.map { $0 + 1 }
+                do { try UpgradeBarrier.writeJournal(j, barrierPaths) } catch { check("kill \(point): another disk number", false, "\(error)"); continue }
+            }
             if point != "prepared", rollBack.contains(point), case .value(let j) = UpgradeBarrier.journal(barrierPaths) {
                 check("kill \(point): the old binary's backup is retained until commit",
                       FileManager.default.fileExists(atPath: j.backupBinary))
@@ -282,7 +292,7 @@ extension ProfileHarness {
             let rec = run(["upgrade", "--recover"])
             let state = UpgradeBarrier.current(barrierPaths)?.state
             if rollBack.contains(point) {
-                check("kill \(point): sessions refused, then --recover restores the old pair (cancelled)",
+                check("kill \(point)\(restarted ? ", another disk number" : ""): sessions refused, then --recover restores the old pair (cancelled)",
                       refused.status == 75 && rec.status == 0 && state == .cancelled && installedMarker(fx) == before
                       && FileManager.default.fileExists(atPath: fx.exe.path), "\(refused.status) \(rec.out) \(String(describing: state))")
             } else {

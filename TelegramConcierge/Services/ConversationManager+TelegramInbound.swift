@@ -30,7 +30,7 @@ extension ConversationManager {
     private func noteUnavailableAttachment(name: String, detail: String, notifyUser: String? = nil) async {
         let note = "[Attachment '\(name)' could not be retrieved: \(detail) The file is NOT available on disk.]"
         pendingAttachmentNotes.append(note)
-        print("[ConversationManager] \(note)")
+        print("[ConversationManager] An attachment (\(LogText.kind(name))) could not be retrieved: \(LogText.reason(detail))")
         if let notice = notifyUser {
             try? await sendText(notice)
         }
@@ -95,7 +95,7 @@ extension ConversationManager {
                 let about = details.map { ", \(MarkerNeutralizer.escape($0))" } ?? ""
                 pendingAttachmentNotes.append("[Audio file '\(MarkerNeutralizer.escape(displayName))'\(about) received as a file: \(fileURL.path) — not transcribed; use transcribe_media if the user asks about its content]")
             }
-            print("[ConversationManager] Buffered audio file: \(fileName) (\(displayName), \(data.count) bytes)")
+            print("[ConversationManager] Buffered audio file: \(fileName) (\(data.count) bytes)")
         } catch {
             guard !interruptedReplay else { return }
             await noteFailedAttachmentDownload(name: displayName, error: error, referenced: referenced)
@@ -132,6 +132,24 @@ extension ConversationManager {
         case "audio/flac", "audio/x-flac": return "flac"
         default: return "m4a"
         }
+    }
+
+    /// A stored document's extension, from the sender's file name. The path is
+    /// shown to the model and may end up in a shell command, so only plain
+    /// letters and digits are kept.
+    static func documentExtension(_ name: String) -> String {
+        let kept = URL(fileURLWithPath: name).pathExtension.unicodeScalars
+            .filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) }.prefix(16)
+        return kept.isEmpty ? "bin" : String(String.UnicodeScalarView(kept))
+    }
+
+    /// Sender filenames are labels for failure notices only. Keep the label on one line.
+    private static func videoDisplayName(_ name: String?) -> String {
+        let leaf = name?.replacingOccurrences(of: "\\", with: "/").components(separatedBy: "/").last ?? ""
+        let label = leaf.components(separatedBy: CharacterSet.controlCharacters.union(.newlines))
+            .joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        guard !label.isEmpty, label != ".", label != ".." else { return "video" }
+        return MarkerNeutralizer.escape(label)
     }
 
     func processUpdate(_ update: TelegramUpdate) async {
@@ -171,9 +189,8 @@ extension ConversationManager {
             noteUserActivity(on: address)
         }
 
-        // Stage 4 (§28.6 S4-P2): a bot the owner created for this manager.
-        // Only with coordination active in the default assistant; otherwise
-        // the message takes today's path.
+        // Stage 4 (§28.6 S4-P2): a bot the owner created for this manager
+        // (the default assistant; an extra takes the ordinary path).
         if let created = telegramMessage.managedBotCreated, managedBotsActiveHere {
             await handleManagedBotCreatedMessage(created, sender: telegramMessage.from)
             return
@@ -239,7 +256,7 @@ extension ConversationManager {
             } else {
                 pendingForwardContext = newForwardContext
             }
-            print("[ConversationManager] User forwarded message from: \(forwardSource)")
+            print("[ConversationManager] User forwarded a message")
         }
         
         // Extract reply context if user is replying to a previous message
@@ -281,7 +298,7 @@ extension ConversationManager {
                 } else {
                     pendingReplyContext = newReplyContext
                 }
-                print("[ConversationManager] User replied to: \(replyContent.prefix(100))")
+                print("[ConversationManager] User replied to a message (\(LogText.size(replyContent)))")
             }
             
             // Download attachments from replied-to message (add to pending referenced)
@@ -315,13 +332,12 @@ extension ConversationManager {
                     do {
                         let documentData = try await telegramService.downloadDocument(fileId: document.fileId)
                         guard !interruptedReplay else { return }
-                        let ext = URL(fileURLWithPath: originalName).pathExtension
-                        let fileName = "ref_\(UUID().uuidString.prefix(8)).\(ext.isEmpty ? "bin" : ext)"
+                        let fileName = "ref_\(UUID().uuidString.prefix(8)).\(Self.documentExtension(originalName))"
                         let fileURL = documentsDirectory.appendingPathComponent(fileName)
                         try PrivateStorage.writeAtomically(documentData, to: fileURL)
 
                         pendingReferencedDocuments.append((fileName: fileName, fileSize: documentData.count))
-                        print("[ConversationManager] Buffered referenced document: \(fileName) (\(originalName), \(documentData.count) bytes)")
+                        print("[ConversationManager] Buffered referenced document: \(fileName) (\(documentData.count) bytes)")
                     } catch {
                         guard !interruptedReplay else { return }
                         await noteFailedAttachmentDownload(name: originalName, error: error, referenced: true)
@@ -437,7 +453,7 @@ extension ConversationManager {
                 switch result {
                 case .transcribed(let transcription):
                     triggerText = transcription
-                    print("[ConversationManager] Transcribed voice: \(transcription)")
+                    print("[ConversationManager] Transcribed voice (\(LogText.size(transcription)))")
                 case .failed(let notice):
                     try? await sendText(notice)
                     return
@@ -466,13 +482,12 @@ extension ConversationManager {
                     let documentData = try await telegramService.downloadDocument(fileId: document.fileId)
                     guard !interruptedReplay else { return }
 
-                    let ext = URL(fileURLWithPath: originalName).pathExtension
-                    let fileName = "\(UUID().uuidString.prefix(8)).\(ext.isEmpty ? "bin" : ext)"
+                    let fileName = "\(UUID().uuidString.prefix(8)).\(Self.documentExtension(originalName))"
                     let fileURL = documentsDirectory.appendingPathComponent(fileName)
                     try PrivateStorage.writeAtomically(documentData, to: fileURL)
 
                     pendingDocuments.append((fileName: fileName, fileSize: documentData.count))
-                    print("[ConversationManager] Buffered document: \(fileName) (\(originalName), \(documentData.count) bytes)")
+                    print("[ConversationManager] Buffered document: \(fileName) (\(documentData.count) bytes)")
                 } catch {
                     guard !interruptedReplay else { return }
                     await noteFailedAttachmentDownload(name: originalName, error: error, referenced: false)
@@ -518,7 +533,7 @@ extension ConversationManager {
         }
         // Video message - treated as a document for storage and email purposes
         else if let video = telegramMessage.video {
-            let displayName = video.fileName ?? "video"
+            let displayName = Self.videoDisplayName(video.fileName)
 
             if let declaredSize = video.fileSize, declaredSize > Self.telegramBotDownloadLimitBytes {
                 await noteOversizedAttachment(name: displayName, sizeBytes: declaredSize, referenced: false)
@@ -530,7 +545,7 @@ extension ConversationManager {
                     let videoData = try await telegramService.downloadDocument(fileId: video.fileId)
                     guard !interruptedReplay else { return }
 
-                    // Use original filename if available, otherwise generate one with proper extension
+                    // Only the MIME allowlist influences the generated storage name.
                     let ext: String
                     if let mimeType = video.mimeType {
                         switch mimeType {
@@ -544,7 +559,7 @@ extension ConversationManager {
                         ext = "mp4"
                     }
 
-                    let fileName = video.fileName ?? "\(UUID().uuidString.prefix(8)).\(ext)"
+                    let fileName = "\(UUID().uuidString).\(ext)"
                     let fileURL = documentsDirectory.appendingPathComponent(fileName)
                     try PrivateStorage.writeAtomically(videoData, to: fileURL)
 

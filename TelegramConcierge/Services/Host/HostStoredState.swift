@@ -32,6 +32,10 @@ enum HostStoredState {
     /// cannot be searched, a file that cannot be read and a file that does
     /// not decode are all not known.
     static func settings() -> HostStored<[String: String]> {
+        if ProviderAccounts.enabled {
+            guard let store = try? ProviderAccounts.view().storeWithStoredProfile else { return .notKnown }
+            return .value(store)
+        }
         switch HostFiles.read(settingsFile) {
         case .absent: return .value([:])
         case .notKnown: return .notKnown
@@ -196,6 +200,10 @@ enum HostStoredState {
         return .value(link.devices.map { ConversationManager.phoneDisplayName($0.name) })
     }
 
+    static func connectedPhones() -> HostStored<[String]> {
+        settings().value.map(pairedPhoneNames) ?? .notKnown
+    }
+
     /// The email settings a window shows: the provider, the last four
     /// characters of the saved AgentMail key (never the key), the inbox
     /// address.
@@ -215,6 +223,21 @@ enum HostStoredState {
         ]
     }
 
+    /// Discovery remains spawn-free and takes no supervisor or registry lock.
+    /// `supervisor` is somebody who may run the first assistant too. Our own
+    /// runner for the others is told as `own_runner` instead.
+    static func assistants() -> [String: Any] {
+        let present = registryPresent()
+        var facts: [String: Any] = [
+            "registry": json(present, absent: false),
+            "supervisor": json(supervisorRunning(), absent: false)
+        ]
+        if AssistantProfile.isDefault {
+            ExtrasRunner.addFacts(to: &facts, presence: present, paths: .live)
+        }
+        return facts
+    }
+
     /// Whether an assistants registry exists on this computer.
     static func registryPresent() -> HostStored<Bool> {
         var info = stat()
@@ -232,8 +255,8 @@ enum HostStoredState {
         return .value(runs)
     }
 
-    /// The read-only block a window shows: the assistant's name, the
-    /// provider and model in the menu's words, the bot's handle, the paired
+    /// The read-only block a window shows: the assistant's name and (when
+    /// readable) its character, the provider and model in the menu's words, the bot's handle, the paired
     /// phones' names. No key or token is in it. `decided`: the provider
     /// decision the caller already made from these settings, so one reply
     /// never carries two (nil: made here).
@@ -244,6 +267,7 @@ enum HostStoredState {
                     "phones": json(phones, absent: [String]())]
         }
         var out: [String: Any] = ["assistant_name": AssistantName.current(load: { store[$0] })]
+        if let first = MachineDirectory().firstAssistant() { out["assistant_character"] = first.character.rawValue }
         switch decided ?? provider(store) {
         case .value(let profile):
             out["provider"] = profile.displayName

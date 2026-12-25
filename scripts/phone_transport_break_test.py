@@ -104,11 +104,11 @@ VOID = """            guard !indeterminate else {
 COALESCE = """        if case .connectivity(let up) = event {
             // The run of connectivity changes at the end of the queue.
             var wasDown = false
-            while case .connectivity(let earlier)? = items.last {
+            while case .connectivity(let earlier)? = items.last?.event {
                 if earlier == 0 { wasDown = true }
                 items.removeLast()
             }
-            if up > 0, wasDown { items.append(.connectivity(up: 0)) }
+            if up > 0, wasDown { items.append(Received(event: .connectivity(up: 0), route: nil)) }
         }
 """
 EXPIRED_GUARD = "        guard running, let entry = handed[index][eventID], entry.serial == serial else { return }\n"
@@ -268,8 +268,8 @@ BREAKS = [
     ("P13 an unserved subscription is not noticed", "PP16b", SET,
      "        watchSubscription(index, connections[index], seen: 0)\n", "", "publish"),
     ("P14 reading does not stop for a slow consumer", "PF1", SET,
-     "                if inbox.push(.wrap(event, relay: index, live: caughtUp[index])) >= RelaySet.inboxHighWater { pauseReading() }\n",
-     "                inbox.push(.wrap(event, relay: index, live: caughtUp[index]))\n", "flow"),  # (S11: the anchor follows `live`; same mutation)
+     "                if inbox.push(.wrap(event, relay: index, live: caughtUp[index]), route: liveRoutes[index]) >= RelaySet.inboxHighWater {\n                    pauseReading()\n                }\n",
+     "                inbox.push(.wrap(event, relay: index, live: caughtUp[index]), route: liveRoutes[index])\n", "flow"),  # (S11: the anchor follows `live`; same mutation)
     ("P15 reading never starts again", "PF2", SET,
      "            guard left <= RelaySet.inboxLowWater, let self else { return }\n", "            guard left < 0, let self else { return }\n", "flow"),
     ("P16 deletion requests are not transmitted", "PP17", SET,
@@ -282,8 +282,8 @@ BREAKS = [
     # ended, and `submit` takes nothing while the set is not running.
     # The break removes both.)
     ("P19 a stopped set keeps publishing", "PP18", SET,
-     ("    private func submit(_ transmission: Transmission) {\n        guard running else { return }\n", TAKE_CLOSED),
-     ("    private func submit(_ transmission: Transmission) {\n", "            return request\n"), "publish"),
+     ("        guard running else {\n            handed?(false)\n            return\n        }\n", TAKE_CLOSED),
+     ("", "            return request\n"), "publish"),
     # (The window is checked where a launch is scheduled and where it
     # runs: the break removes both.)
     ("P20 no window: every publish waits for its answer at once", "PF0", SET,
@@ -318,7 +318,7 @@ BREAKS = [
     ("H9 a new pairing keeps the earlier pairing's chat", "PK20", SIM,
      "        do {\n            try store.eraseChat(of: offer.assistant.hex)\n        } catch {\n            throw Failure.chat\n        }\n", "", "link-lifecycle"),
     ("H10 a new pairing uses the old key", "PK20", SIM,
-     "        let fresh = LinkSecretKey.generate(entropy: &entropy)\n", "        let fresh = key\n", "link-lifecycle"),
+     "        let fresh = reservedForTesting ?? LinkSecretKey.generate(entropy: &entropy)\n", "        let fresh = reservedForTesting ?? key\n", "link-lifecycle"),
     ("H11 a wss:// relay is dialled without --live", "PM9", SIM,
      "        guard configuration.allowLive else { throw Failure.liveRelay(address) }\n", "", "sim"),
     # (With two relays the second copy of a wrap would be deleted as a
@@ -360,7 +360,7 @@ BREAKS = [
     ("P24 an event a relay left unanswered is not counted as its silence", "PP21", SET, "        silences[index] += 1\n", "", "publish-liveness"),
     ("P25 an event given up at its deadline stays in the relay's session", "PP19", SET, "        sessions[index].abandon(eventID)\n", "", "publish-liveness"),
     ("P26 ephemeral transmissions have no deadline at a relay", "PP23", SET,
-     "                if hand(wrap, to: index, ticket: nil, recipient: transmission.recipient.hex) { taken = true }\n",
+     "                if hand(wrap, to: index, ticket: nil, recipient: transmission.recipient.hex, permission: permission) { taken = true }\n",
      "                perform(sessions[index].publish(wrap), index)\n                taken = true\n", "publish-liveness"),
     ("P27 deletion requests have no deadline at a relay", "PP24", SET,
      "            for index in lines.indices where lines[index].isWritable { hand(event, to: index, ticket: nil, recipient: nil) }\n",
@@ -493,12 +493,10 @@ BREAKS = [
     # The queue of connectivity changes.
     ("S22 every change of connectivity that nobody took is kept", "PR9", SET, COALESCE, "", "frames"),
     ("S23 a run of changes keeps only its last one: a loss of every connection is dropped", "PR10", SET,
-     "            if up > 0, wasDown { items.append(.connectivity(up: 0)) }\n", "", "frames"),
+     "            if up > 0, wasDown { items.append(Received(event: .connectivity(up: 0), route: nil)) }\n", "", "frames"),
     ("S24 changes are joined across what was delivered between them", "PR11", SET,
-     "            while case .connectivity(let earlier)? = items.last {\n                if earlier == 0 { wasDown = true }\n                items.removeLast()\n            }\n",
-     "            let wraps = items.filter { if case .wrap = $0 { return true }; return false }\n"
-     "            wasDown = items.contains { if case .connectivity(let earlier) = $0 { return earlier == 0 }; return false }\n"
-     "            items = wraps\n", "frames"),
+     "            while case .connectivity(let earlier)? = items.last?.event {\n                if earlier == 0 { wasDown = true }\n                items.removeLast()\n            }\n",
+     "            let wraps = items.filter { if case .wrap = $0.event { return true }; return false }\n            wasDown = items.contains { if case .connectivity(let earlier) = $0.event { return earlier == 0 }; return false }\n            items = wraps\n", "frames"),
 
     # ---- corrections after the third review. R8: what the owner asked of a
     # relay set and the loop has not taken yet is void at a withdrawal and
@@ -525,6 +523,13 @@ BREAKS = [
     ("P42 an event is handed to a line although the set was ended while it was made", "PP37", SET,
      LOOK_CLOSED, "        guard let recipient else { return true }\n", "publish-pending"),
     ("P43 nothing looks before an event is handed to a line", "PP30", SET, LAST_LOOK, "", "publish-pending"),
+    ("P50 an answer that no relay took counts as sent", "PP44", SET,
+     "        defer { handed?(taken) }\n", "        defer { handed?(true) }\n", "publish-pending"),
+    ("P51 a stored answer that is on its way counts as not taken, and is sent again and again", "PP44", SET,
+     "        if taken {\n            tickets[key]?.handed = nil\n", "        if !taken {\n            tickets[key]?.handed = nil\n", "publish-pending"),
+    ("P52 a stored answer that was stopped stays, and leaves later beside the next try", "PP44", SET,
+     "        } else {\n            retire(key)\n        }\n", "        } else {\n            tickets[key]?.handed = nil\n            handed(false)\n        }\n",
+     "publish-pending"),
     # R9: a pairing asked while the device key cannot be read. (Two rules
     # keep it from erasing and replacing: the gate in `pair`, and the
     # unstarted link while the key cannot be read. H64 and H66 remove one

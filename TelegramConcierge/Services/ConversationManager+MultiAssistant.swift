@@ -15,11 +15,8 @@ extension ConversationManager {
             doc: doc, me: AssistantProfile.selectedName, waitingFor: upgradeWaitingFor,
             barrier: (barrier?.isActive ?? false) ? barrier : nil, ctx: MultiAssistant.context(),
             chatgptScope: ProviderProfiles.activeProfile() == .chatgpt ? SubscriptionSharing.scopeStatus() : nil,
-            includeUpdates: includeUpdates,
-            running: { r in
-                guard let dir = MemberLeases.directory(profile: r.name, generation: r.generation) else { return false }
-                return !MemberLeases.users(dir, assistantsOnly: true).isEmpty
-            })
+            includeUpdates: includeUpdates, failed: { AssistantControl.didNotStart($0) },
+            running: AssistantControl.isRunning)
         if !lines.isEmpty, let managed = managedBotStatusLine() { lines.append(managed) }
         if includeUpdates, let missed = UpgradeBarrier.notRestartedStatusLine() { lines.append(missed) }
         return lines
@@ -29,11 +26,13 @@ extension ConversationManager {
     nonisolated static func multiAssistantStatusLines(doc: AssistantRegistry.Document, me: String, waitingFor: [String],
                                                       barrier: UpgradeBarrier.Record?, ctx: MultiAssistant.Context?,
                                                       chatgptScope: String?, includeUpdates: Bool = true,
+                                                      failed: (AssistantRegistry.Record) -> Bool = { _ in false },
                                                       running: (AssistantRegistry.Record) -> Bool) -> [String] {
         guard doc.records.filter({ $0.state == "active" }).count >= 2 else { return [] }
         var lines: [String] = []
         let others = doc.records.filter { $0.name != me }.map { r in
-            "\(r.displayName) " + (r.state == "active" ? (running(r) ? "running" : "stopped") : r.state)
+            let on = running(r)
+            return "\(r.displayName) " + AssistantControl.stateWords(r, running: on, failed: !on && failed(r))
         }
         lines.append("Assistant: \(doc.record(me)?.displayName ?? me) (profile \(me)) · others: \(others.joined(separator: ", "))")
         if includeUpdates, let barrier {

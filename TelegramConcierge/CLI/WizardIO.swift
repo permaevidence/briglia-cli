@@ -12,9 +12,22 @@ import FoundationNetworking
 /// and no-echo secret entry with a masked preview (`sk-…3k9f`) so the user
 /// can verify what was pasted without it ever appearing on screen.
 enum WizardIO {
+    /// The next line, for a thread that may still wait for one when the
+    /// program ends. On Linux `exit()` waits for the lock of stdin, and
+    /// `readLine()` holds it until a line comes: so wait without it first.
+    static func nextLine() -> String? {
+        #if os(Linux)
+        if let input = stdin, input.pointee._IO_read_ptr == input.pointee._IO_read_end {
+            var waiting = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            while poll(&waiting, 1, -1) < 0, errno == EINTR {}
+        }
+        #endif
+        return readLine(strippingNewline: true)
+    }
+
     /// Script the same prompt, default and validation loops in offline tests.
     struct Terminal {
-        var read: (_ hidden: Bool) -> String? = { _ in readLine(strippingNewline: true) }
+        var read: (_ hidden: Bool) -> String? = { _ in WizardIO.nextLine() }
         var write: (String) -> Void = { print($0, terminator: ""); fflush(stdout) }
         var echo = Echo()
         func say(_ line: String) { write(line + "\n") }

@@ -27,6 +27,9 @@ enum SettingsPendingStore {
         var ticket: String
         var change: PreparedChange
         var stagedAt: Date
+        /// At the last try another assistant had its settings in hand. For
+        /// /status and the menu only.
+        var heldUp: Bool?
     }
 
     struct Active: Codable {
@@ -89,6 +92,7 @@ enum SettingsPendingStore {
         /// Route-qualified SIWC effects of this attempt (SIWC plan §3.9
         /// "Recovery evidence"): per record or pointer, non-secret.
         var siwcEffects: [SIWCJournalEffect]? = nil
+        var phonePicker: PhonePickerBinding?
     }
 
     struct Result: Codable, Equatable {
@@ -104,12 +108,17 @@ enum SettingsPendingStore {
 
     /// A change that carried the caller's own request id
     /// (`SettingsCallerRequests`): its digest, and its outcome once known.
+    /// Known gap: the phone link's own receipt keeps a message's number, not
+    /// which choice it was. After a restart between a choice and its answer
+    /// the phone hears "uncertain" and fetches the current choices instead.
     struct CallerRecord: Codable, Equatable {
         var id: String
         var digest: String
         /// Only time-limited selector admissions need protection past the
         /// ordinary replay window while the ID is still admissible.
         var timedSelector: Bool?
+        var phonePicker: PhonePickerBinding?
+        var pickerAttempt: String?
         /// "in_flight", then applied | pending | busy | refused | partial | uncertain.
         var state: String
         var code: String?
@@ -127,12 +136,26 @@ enum SettingsPendingStore {
         /// absent in older files, and dropped if an older version rewrites
         /// the file).
         var callerRequests: [CallerRecord]?
+        // Only a validated selection can become the shared picker status.
+        // Rejected input and caller identities never enter this projection.
+        var picker: PickerReceipt?
 
         var isEmpty: Bool {
-            slots.values.allSatisfy(\.isEmpty) && attempts.isEmpty && lastResults.isEmpty && (callerRequests ?? []).isEmpty
+            picker == nil && slots.values.allSatisfy(\.isEmpty) && attempts.isEmpty && lastResults.isEmpty && (callerRequests ?? []).isEmpty
         }
 
-        mutating func appendResult(_ r: Result) {
+        mutating func appendResult(_ result: Result, pickerCode: String? = nil, confirmedAttempt: String? = nil) {
+            var r = result
+            if let id = r.clientRequestId, PickerIntent.isReceipt(id) { r.message = nil }
+            if let id = r.clientRequestId, let caller = callerRequests?.last(where: { $0.id == id }),
+               caller.phonePicker != nil {
+                guard ["pending", "in_flight"].contains(caller.state), caller.ticket == r.ticket,
+                      caller.pickerAttempt == confirmedAttempt,
+                      confirmedAttempt != nil || !["applied", "persisted"].contains(r.state) else { return }
+            }
+            if let id = r.clientRequestId, picker?.id == id {
+                picker?.settle(r.state, code: pickerCode)
+            }
             lastResults.append(r)
             if lastResults.count > SettingsPendingStore.maxResults {
                 lastResults.removeFirst(lastResults.count - SettingsPendingStore.maxResults)
@@ -143,6 +166,11 @@ enum SettingsPendingStore {
             if let id = r.clientRequestId, var records = callerRequests,
                let index = records.lastIndex(where: { $0.id == id }) {
                 records[index].state = r.state
+                if picker?.id == id { records[index].code = picker?.code }
+                if records[index].phonePicker != nil {
+                    records[index].code = PickerReceipt.outcome(r.state, code: pickerCode)
+                    records[index].pickerAttempt = nil
+                }
                 records[index].message = r.message
                 if r.ticket != nil { records[index].ticket = r.ticket }
                 callerRequests = records
@@ -154,15 +182,103 @@ enum SettingsPendingStore {
 
     struct Damaged: Error, CustomStringConvertible { let description: String }
 
-    private static let processLock = NSLock()
+    private static let processLock = HostContext.LaunchLock()
     /// Selftest seam: fail the next writes (nothing reaches disk).
     nonisolated(unsafe) static var failWritesForTesting = false
     /// Selftest seam: runs after each successful write with the new document.
     nonisolated(unsafe) static var afterWriteForTesting: ((Document) -> Void)?
 
+    // Keep the process and file decisions together. Ordinary snapshots
+    // use only the process side. Only serialized snapshots wait for flock.
+    enum Access {
+        case snapshot, idle, maintenance
+
+        func enter(_ lock: HostContext.LaunchLock) throws {
+            switch self {
+            case .snapshot: lock.read()
+            case .idle: guard lock.tryRead() else { throw PhonePrivateFile.Unknown() }
+            case .maintenance: guard lock.tryWrite() else { throw PhonePrivateFile.Unknown() }
+            }
+        }
+
+        var fileMode: Int32 {
+            switch self {
+            case .snapshot: return LOCK_SH
+            case .idle: return LOCK_SH | LOCK_NB
+            case .maintenance: return LOCK_EX | LOCK_NB
+            }
+        }
+    }
+
+    // Never create, convert or retry here. PhonePrivateFile's exclusive
+    // mode would add a wait to the maintenance path.
+    private static func existingLock(_ before: stat, _ access: Access) throws -> ProfileFileLock {
+        let flags = (access == .idle ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let fd = open(lockURL.path, flags)
+        guard fd >= 0 else { throw Damaged(description: "cannot open \(lockURL.path)") }
+        let lock = ProfileFileLock.adopting(fd, path: lockURL.path)
+        var held = stat()
+        guard fstat(fd, &held) == 0, HostDir.FileIdentity(before) == HostDir.FileIdentity(held)
+        else { throw Damaged(description: "changed \(lockURL.path)") }
+        try PhonePrivateFile.check(held)
+        guard flock(fd, access.fileMode) == 0, try MainIdentity.named(lock)
+        else { throw Damaged(description: "cannot lock \(lockURL.path)") }
+        return lock
+    }
+
+    private struct IdleIdentity {
+        typealias File = PhonePrivateFile
+        let lock: ProfileFileLock?
+        let stamp: String?
+
+        init(_ access: Access) throws {
+            // Keep the original inconclusive result on lock contention.
+            do { lock = try File.info(lockURL).map { try existingLock($0, access) } }
+            catch { throw File.Unknown() }
+            stamp = try File.info(url).map(PhonePublicIdentity.fileStamp)
+            guard stamp == nil || lock != nil else { throw File.Unknown() }
+            if stamp != nil {
+                guard let data = try File.read(url) else { throw File.Unknown() }
+                let doc = try decodeDocument(data)
+                guard doc.attempts.isEmpty, doc.slots.values.allSatisfy(\.isEmpty) else { throw File.Unknown() }
+            }
+        }
+
+        func validate() throws {
+            guard try File.info(url).map(PhonePublicIdentity.fileStamp) == stamp else { throw File.Unknown() }
+            if let lock {
+                guard try MainIdentity.named(lock) else { throw File.Unknown() }
+            } else if try File.info(lockURL) != nil { throw File.Unknown() }
+        }
+    }
+
+    /// Immediate observation only. Neither file is created, and no
+    /// maintenance scope or caller callback runs under the reader.
+    static func checkIdleMainIdentity() throws {
+        try Access.idle.enter(processLock)
+        defer { processLock.unlock() }
+        let idle = try IdleIdentity(.idle)
+        defer { idle.lock?.release() }
+        try idle.validate()
+    }
+
+    /// Called under the main settings gate and secrets writer. Prove that
+    /// there is nothing to supersede, keeping pending work excluded through
+    /// the rename. The ordinary hooks would recursively lock this store.
+    static func withIdleMainIdentity(_ body: (() throws -> Void) throws -> Void) throws {
+        try Access.maintenance.enter(processLock)
+        defer { processLock.unlock() }
+        let idle = try IdleIdentity(.maintenance)
+        defer { idle.lock?.release() }
+        try SettingsSupersede.$maintenanceWrite.withValue(true) {
+            try body(idle.validate)
+        }
+    }
+
     /// Strict read: absent → empty; unreadable or malformed → throws.
     static func read() throws -> Document {
-        processLock.lock(); defer { processLock.unlock() }
+        try Access.snapshot.enter(processLock)
+        defer { processLock.unlock() }
         return try readUnlocked()
     }
 
@@ -184,6 +300,10 @@ enum SettingsPendingStore {
             if try !presence() { return Document() }
             throw Damaged(description: "\(url.path) cannot be read: \(error.localizedDescription)")
         }
+        return try decodeDocument(data)
+    }
+
+    private static func decodeDocument(_ data: Data) throws -> Document {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let doc = try? decoder.decode(Document.self, from: data), doc.version == 1 else {
@@ -193,7 +313,7 @@ enum SettingsPendingStore {
     }
 
     private static func withStoreLock<T>(_ body: () throws -> T) throws -> T {
-        processLock.lock(); defer { processLock.unlock() }
+        processLock.write(); defer { processLock.unlock() }
         try PrivateStorage.ensureDirectory(StoragePaths.configRoot)
         let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Damaged(description: "cannot open \(lockURL.path)") }
@@ -205,7 +325,20 @@ enum SettingsPendingStore {
     /// Wait out even a writer paused between its admission check and rename.
     /// Do not encode, normalize or write the settings document on a lookup.
     static func serializedRead() throws -> Document {
-        try withStoreLock { try readUnlocked() }
+        // Choose before taking either lock. First use and directory
+        // tightening still belong to the original exclusive path.
+        var root = stat()
+        guard lstat(StoragePaths.configRoot.path, &root) == 0, root.st_mode & S_IFMT == S_IFDIR,
+              root.st_mode & 0o077 == 0, let before = try PhonePrivateFile.info(lockURL)
+        else { return try withStoreLock { try readUnlocked() } }
+
+        try Access.snapshot.enter(processLock)
+        defer { processLock.unlock() }
+        let lock = try existingLock(before, .snapshot)
+        defer { lock.release() }
+        let doc = try readUnlocked()
+        guard try MainIdentity.named(lock) else { throw Damaged(description: "changed \(lockURL.path)") }
+        return doc
     }
 
     /// Read-modify-write under the in-process lock and the cross-process
@@ -253,7 +386,7 @@ enum SettingsPendingStore {
     /// `/deleteuserdata` deletes the file; Mind import discards it.
     static func remove() throws {
         SettingsSupersede.discardInvalidations()
-        processLock.lock(); defer { processLock.unlock() }
+        processLock.write(); defer { processLock.unlock() }
         let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         defer { if fd >= 0 { close(fd) } }
         if fd >= 0 { _ = flock(fd, LOCK_EX) }

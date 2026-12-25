@@ -80,7 +80,7 @@ struct MenuCommand: AsyncParsableCommand {
                 print("Nothing changed.")
                 return
             }
-            _ = AgentServiceSupport.run("systemctl", ["--user", "stop", AgentServiceSupport.userUnitName])
+            _ = AgentServiceSupport.run("systemctl", ["--user", "stop", AgentServiceSupport.ownUnitName])
             serviceWasRunning = true
             var acquired: InstanceLease?
             for _ in 0..<40 {
@@ -89,7 +89,7 @@ struct MenuCommand: AsyncParsableCommand {
             }
             guard let acquired else {
                 print("Briglia didn't stop in time. Starting it again; try `briglia menu` in a minute.")
-                _ = AgentServiceSupport.run("systemctl", ["--user", "start", AgentServiceSupport.userUnitName])
+                _ = AgentServiceSupport.run("systemctl", ["--user", "start", AgentServiceSupport.ownUnitName])
                 throw ExitCode(1)
             }
             legacyLease = acquired
@@ -121,15 +121,15 @@ struct MenuCommand: AsyncParsableCommand {
             if serviceWasRunning {
                 // Same health rule as `setup-api service restart`: only a
                 // settled "active" a moment after the start counts.
-                let result = AgentServiceSupport.run("systemctl", ["--user", "start", AgentServiceSupport.userUnitName])
+                let result = AgentServiceSupport.run("systemctl", ["--user", "start", AgentServiceSupport.ownUnitName])
                 Thread.sleep(forTimeInterval: 2.0)
-                let state = AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.userUnitName]).output
+                let state = AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.ownUnitName]).output
                 if result.status == 0 && SetupAPICore.restartLeftUnitHealthy(isActiveOutput: state) {
                     print("✓ Briglia is running in the background again.")
                 } else {
                     print("✖ Briglia didn't start again (\(result.status == 0 ? state.trimmingCharacters(in: .whitespacesAndNewlines) : result.output)).")
-                    print("  See what went wrong: journalctl --user -u \(AgentServiceSupport.userUnitName) -n 40")
-                    print("  Then try: briglia service install")
+                    print("  See what went wrong: journalctl --user -u \(AgentServiceSupport.ownUnitName) -n 40")
+                    print("  Then try: \(AssistantProfile.commandPrefix) service install")
                 }
             }
             #endif
@@ -292,11 +292,12 @@ struct MenuCommand: AsyncParsableCommand {
             leaseBox.release()
             pairing.end()
             #if os(Linux)
-            _ = AgentServiceSupport.run("systemctl", ["--user", "disable", "--now", AgentServiceSupport.userUnitName])
+            _ = AgentServiceSupport.run("systemctl", ["--user", "disable", "--now", AgentServiceSupport.ownUnitName])
             print("■ Briglia is stopped and won't start by itself when this computer turns on.")
             #else
             print("■ Briglia is stopped.")
             #endif
+            if let note = AssistantControl.stayingOnNote(AssistantControl.stayingOn(service: false), MenuEnvironment.defaultLanguage()) { print(note) }
             print("To start it again, type: briglia menu")
             return
         }
@@ -328,7 +329,7 @@ struct MenuCommand: AsyncParsableCommand {
 
     #if os(Linux)
     static func serviceActive() -> Bool {
-        AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.userUnitName])
+        AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.ownUnitName])
             .output.trimmingCharacters(in: .whitespacesAndNewlines) == "active"
     }
     #endif

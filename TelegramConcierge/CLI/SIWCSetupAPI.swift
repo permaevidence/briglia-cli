@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -62,9 +63,18 @@ enum SIWCSetupAPI {
         SetupAPICore.errorResponse(code: "no_owner", message: "No Briglia owns a ChatGPT sign-in right now. Start one with siwc_start and \"wait\": true, or paste in the terminal or Telegram.")
     }
 
+    /// Reject duplicate members before a dictionary can hide an ambiguous
+    /// account choice. Keep the original parser for legacy requests.
+    static func validEnvelope(_ request: [String: Any], data: Data) -> Bool {
+        guard ["new", "opens_link", "switch_confirmation"].contains(where: { request[$0] != nil }) else { return true }
+        return request["action"] as? String == "siwc_start" &&
+            (try? LinkJSON.parse(bytes: Array(data), maximumBytes: data.count)) != nil
+    }
+
     @MainActor
     static func perform(_ request: [String: Any], forward: ([String: Any]) async -> SIWCRemote.ClientResult = { await SIWCRemote.forward($0) },
-                        flow: SIWCFlow = .shared) async -> [String: Any] {
+                        flow: SIWCFlow = .shared,
+                        wait: @MainActor (SIWCRemote.Start, SIWCFlow) async -> [String: Any] = { await waitMode($0, flow: $1) }) async -> [String: Any] {
         let action = request["action"] as? String ?? ""
         let remoteAction: [String: String] = ["siwc_start": "start", "siwc_paste": "paste", "siwc_status": "status",
                                               "siwc_cancel": "cancel", "siwc_failed": "failed"]
@@ -76,7 +86,14 @@ enum SIWCSetupAPI {
             return SetupAPICore.errorResponse(code: "invalid_value", message: "pending goes with \(action)_attempt, not \(action).")
         }
         var body: [String: Any] = ["action": namedActions[action] ?? remoteAction[action] ?? "status"]
-        if action == "siwc_start" { body["mode"] = request["mode"] as? String ?? "browser" }
+        var start: SIWCRemote.Start?
+        if action == "siwc_start" {
+            guard let parsed = SIWCRemote.Start(request) else {
+                return SetupAPICore.errorResponse(code: "invalid_value", message: SIWCRemote.invalidStart)
+            }
+            start = parsed
+            body = parsed.body
+        }
         // A named action's attempt first: its missing or invalid `pending`
         // is `invalid_value` whatever else is missing.
         if named {
@@ -92,6 +109,12 @@ enum SIWCSetupAPI {
         switch await forward(body) {
         case .reply(let reply):
             var out = reply
+            if start?.new == true {
+                guard let checked = out.removeValue(forKey: "account_checked"), BashTools.isJSONBoolean(checked),
+                      checked as? Bool == true else {
+                    return SetupAPICore.errorResponse(code: "owner_protocol_unsupported", message: SettingsClient.unsupportedMessage)
+                }
+            }
             if named {
                 guard out.removeValue(forKey: "attempt_checked") as? Bool == true else {
                     return SetupAPICore.errorResponse(code: "owner_protocol_unsupported", message: SettingsClient.unsupportedMessage)
@@ -112,8 +135,8 @@ enum SIWCSetupAPI {
             return SetupAPICore.errorResponse(code: "uncertain", message: "The connection to Briglia was lost; check siwc_status.")
         case .noOwner: break
         }
-        guard action == "siwc_start", request["wait"] as? Bool == true else { return noOwner() }
-        return await waitMode(request, flow: flow)
+        guard let start, request["wait"] as? Bool == true else { return noOwner() }
+        return await wait(start, flow)
     }
 
     /// Offline wait mode: this process owns the attempt until callback,
@@ -124,8 +147,7 @@ enum SIWCSetupAPI {
     /// before the attempt exists. A signal before then (start-up, the owner
     /// lookup) ends the process with no answer; nothing exists to clean up.
     @MainActor
-    static func waitMode(_ request: [String: Any], flow: SIWCFlow) async -> [String: Any] {
-        let mode = SIWCFlow.Mode(rawValue: request["mode"] as? String ?? "browser") ?? .browser
+    static func waitMode(_ start: SIWCRemote.Start, flow: SIWCFlow) async -> [String: Any] {
         // SIGTERM / SIGINT: the attempt, its pending marker and its host
         // reservation are cleared; the answer is {"state":"cancelled"}. The
         // handler runs on the main queue and sets the latch there, at once;
@@ -174,7 +196,13 @@ enum SIWCSetupAPI {
             return gate.waitAnswered(seconds: bound)
         }
         guard registered else { return [barrierEndingKey: true] }
-        let started = await flow.start(mode: mode)
+        return await waitForSignIn(start, flow: flow, latch: latch)
+    }
+
+    /// Kept separate from signal and barrier registration for offline tests.
+    @MainActor
+    static func waitForSignIn(_ start: SIWCRemote.Start, flow: SIWCFlow, latch: WaitSignalLatch) async -> [String: Any] {
+        let started = await start.run(flow)
         guard started.state == "waiting", let url = started.url, let pending = started.pending else {
             return SetupAPICore.errorResponse(code: "refused", message: started.message ?? "ChatGPT sign-in could not start.")
         }
@@ -218,9 +246,16 @@ enum SIWCSetupAPI {
     static func statusFields(stored: [String: String] = KeychainHelper.loadSnapshot()) -> [String: Any] {
         var out: [String: Any] = [:]
         out["chatgpt_route"] = SIWCSurface.route(stored) ?? NSNull()
-        let info = SIWCSurface.info(stored: stored)
+        let store = SIWCStore(directory: SubscriptionSharing.storeDirectory(stored: stored))
+        let info = SIWCSurface.info(stored: stored, store: store)
         out["chatgpt_plan_state"] = info.selected ? (info.login == "signed_in" ? (info.planState?.rawValue ?? "ok") : info.login) : NSNull()
         out["siwc_opt_in"] = SIWCSurface.optedIn(stored)
+        let choice = SIWCSurface.accountChoice(store: store)
+        out["siwc_account_v1"] = true
+        out["chatgpt_account"] = choice.email ?? NSNull()
+        out["chatgpt_switch_required"] = choice.switchRequired
+        out["chatgpt_shared_with"] = choice.proposal?.names ?? []
+        out["chatgpt_switch_confirmation"] = choice.proposal?.confirmation ?? NSNull()
         return out
     }
 }

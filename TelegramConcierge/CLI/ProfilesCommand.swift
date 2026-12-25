@@ -1,4 +1,5 @@
 import ArgumentParser
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -7,24 +8,14 @@ import Darwin
 #endif
 
 /// `briglia profiles …` — extra assistants on this computer
-/// (MULTI_ASSISTANT_PLAN v5 §10.1). Stage 1 of R1 ships HIDDEN (plan D1):
-/// the command is not listed and refuses to run unless
-/// `BRIGLIA_EXPERIMENTAL_PROFILES=1` is set. `remove`, `stop`, the
-/// supervisor and the menu arrive with the later stages.
+/// (MULTI_ASSISTANT_PLAN v5 §10.1). Available to everyone, also while only
+/// the first assistant exists.
 struct ProfilesCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "profiles",
-        abstract: "Manage extra assistants on this computer (experimental).",
-        shouldDisplay: false,
-        subcommands: [List.self, Add.self, Remove.self, Stop.self]
+        abstract: "Manage the assistants on this computer.",
+        subcommands: [List.self, Add.self, Start.self, Stop.self, Rename.self, Remove.self]
     )
-
-    static func requireExperimental() throws {
-        guard AssistantProfile.experimentalEnabled else {
-            print("✖ Several assistants on one computer are not available in this version yet.")
-            throw ExitCode(2)
-        }
-    }
 
     static func requireDefault() throws {
         guard AssistantProfile.isDefault else {
@@ -37,7 +28,6 @@ struct ProfilesCommand: ParsableCommand {
         static let configuration = CommandConfiguration(commandName: "list", abstract: "List the assistants on this computer.")
 
         func run() throws {
-            try ProfilesCommand.requireExperimental()
             let doc: AssistantRegistry.Document?
             do { doc = try AssistantRegistry.read(.live) } catch {
                 print("✖ \(error)")
@@ -50,8 +40,9 @@ struct ProfilesCommand: ParsableCommand {
             for r in doc.records.sorted(by: { ($0.name == AssistantProfile.defaultName ? "" : $0.name) < ($1.name == AssistantProfile.defaultName ? "" : $1.name) }) {
                 let bot = r.bot.current == nil ? "no bot" : "bot set"
                 let inbox = r.inbox.current == nil ? "no inbox" : "inbox set"
-                let state = r.state == "active" ? "" : " · \(r.state)"
-                print("\(r.name)\t\(r.displayName)\t\(bot)\t\(inbox)\(state)")
+                let running = AssistantControl.isRunning(r)
+                let state = AssistantControl.stateWords(r, running: running, failed: !running && AssistantControl.didNotStart(r))
+                print("\(r.name)\t\(r.displayName)\t\(bot)\t\(inbox)\t\(state)")
             }
         }
     }
@@ -68,6 +59,9 @@ struct ProfilesCommand: ParsableCommand {
         @Option(name: .customLong("home"), help: "Home folder (default ~/Briglia/<profile>).")
         var home: String?
 
+        @Option(name: .customLong("character"), help: "Its character: \(AssistantCharacter.allCases.map(\.rawValue).joined(separator: ", ")) (default: a free one).")
+        var character: String?
+
         @Flag(name: .customLong("copy-keys"), help: "Copy the default assistant's API keys and model choices (never its bot, ChatGPT login, inbox or spend).")
         var copyKeys = false
 
@@ -75,7 +69,6 @@ struct ProfilesCommand: ParsableCommand {
         var botTokenStdin = false
 
         func run() async throws {
-            try ProfilesCommand.requireExperimental()
             try ProfilesCommand.requireDefault()
             try IdentityMigration.gateMutatingEntry()
             let botToken: String? = botTokenStdin
@@ -85,20 +78,41 @@ struct ProfilesCommand: ParsableCommand {
                 print("✖ That doesn't look like a bot token (format 123456789:AA…, from @BotFather).")
                 throw ExitCode(2)
             }
+            let chosen = try ProfilesCommand.known(character)
             let display = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             let homeFolder = home.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
                 ?? LandingZone.defaultExtraHome(name)
             do {
                 try await AssistantControl.create(AssistantControl.CreateRequest(
-                    profile: name, displayName: display, homeFolder: homeFolder, botToken: botToken, copyKeys: copyKeys),
+                    profile: name, displayName: display, homeFolder: homeFolder, botToken: botToken,
+                    copyKeys: copyKeys, character: chosen),
                     autostart: true)
             } catch {
                 print("✖ \(error)")
                 throw ExitCode(1)
             }
             print("✔ Added the assistant ‘\(display)’ (profile \(name)). Home folder: \(homeFolder.path)")
-            print("  Start it with: briglia --profile \(name) daemon")
+            // The labs decide themselves when it runs.
+            if !(adaCLIVersion.hasSuffix("-dev") && ProcessInfo.processInfo.environment["BRIGLIA_TEST_ADD_ONLY"] == "1") {
+                let language = MenuEnvironment.defaultLanguage()
+                do { print("  " + (try AssistantControl.start(name, language: language))) } catch {
+                    print("  ⚠ \(error)")
+                    print(language == "it" ? "  Non è ancora acceso. Accendilo con: briglia profiles start \(name)"
+                        : "  It isn’t on yet. Turn it on with: briglia profiles start \(name)")
+                }
+            }
+            print("  \(ManagedBots.workAreaNote)")
         }
+    }
+
+    /// The character a user typed.
+    static func known(_ character: String?) throws -> AssistantCharacter? {
+        guard let character else { return nil }
+        guard let known = AssistantCharacter(rawValue: character.lowercased()) else {
+            print("✖ Unknown character. Choose one of: \(AssistantCharacter.allCases.map(\.rawValue).joined(separator: ", ")).")
+            throw ExitCode(2)
+        }
+        return known
     }
 }
 
@@ -118,8 +132,8 @@ enum ProfileProvisioning {
     static let copyableSecretKeys: [String] = [
         KeychainHelper.llmProviderKey, ProviderProfiles.activeProfileKey, ProviderProfiles.runtimeProtocolKey,
         ProviderProfiles.runtimeNativeMediaKey, ProviderServers.listKey, ProviderServers.customBindingKey,
-        ProviderServers.localBindingKey,
-        KeychainHelper.openRouterApiKeyKey, KeychainHelper.openRouterModelKey, KeychainHelper.openRouterWebSearchModelKey,
+        ProviderServers.localBindingKey, OpenRouterPinMap.storageKey,
+        KeychainHelper.openRouterApiKeyKey, KeychainHelper.openRouterModelKey,
         KeychainHelper.openRouterProvidersKey, KeychainHelper.openRouterReasoningEffortKey, ProviderProfiles.openrouterTextOnlyKey,
         ProviderProfiles.opencodeApiKeyKey, ProviderProfiles.opencodeModelKey, ProviderProfiles.opencodeReasoningEffortKey,
         ProviderProfiles.opencodeTextOnlyKey,
@@ -136,22 +150,14 @@ enum ProfileProvisioning {
         KeychainHelper.textOnlyModelEnabledKey, KeychainHelper.visionPreprocessorModelKey,
         KeychainHelper.visionPreprocessorProviderKey, KeychainHelper.visionPreprocessorBackendKey,
         KeychainHelper.visionPreprocessorReasoningEffortKey,
-        KeychainHelper.serperApiKeyKey, KeychainHelper.jinaApiKeyKey, KeychainHelper.keylessSearchKey,
         KeychainHelper.phoneAppEnabledKey,
         KeychainHelper.keepAwakeEnabledKey,
-        KeychainHelper.webSearchOpenAIApiKeyKey, KeychainHelper.webSearchOpenCodeApiKeyKey,
-        KeychainHelper.geminiApiKeyKey, KeychainHelper.imageGenerationProviderKey, KeychainHelper.geminiImageModelKey,
-        KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey, KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey,
-        KeychainHelper.geminiImageOutputImageCostPerMillionTokensUSDKey,
-        KeychainHelper.openAIImageApiKeyKey, KeychainHelper.openAIImageModelKey, KeychainHelper.openAIImagePreciseModelKey,
-        KeychainHelper.openAIImageQualityKey, KeychainHelper.openAIImageOutputFormatKey, KeychainHelper.openAIImageModerationKey,
-        KeychainHelper.voiceTranscriptionProviderKey, KeychainHelper.openAITranscriptionApiKeyKey,
-    ]
+    ] + ProviderAccounts.serviceKeys.sorted()
 
     /// Keys the init child accepts: the allow-list plus the two identity
     /// values `profiles add` sets itself.
     static var initAcceptedKeys: Set<String> {
-        Set(copyableSecretKeys + [KeychainHelper.assistantNameKey, KeychainHelper.telegramBotTokenKey,
+        Set(copyableSecretKeys + [ProviderAccounts.bindingKey, KeychainHelper.assistantNameKey, KeychainHelper.telegramBotTokenKey,
                                   ProviderProfiles.subscriptionGenerationKey, SubscriptionSharing.accountFingerprintKey,
                                   // Sign in with ChatGPT selection (never a token).
                                   ChatGPTRoute.routeKey, ChatGPTRoute.siwcRegistrationKey, ChatGPTRoute.siwcIdentityKey,
@@ -167,29 +173,40 @@ enum ProfileProvisioning {
     /// is ChatGPT, the new extra is bound to the current machine login
     /// (generation + account fingerprint, from ONE validated snapshot); no
     /// token is ever copied. An unusable login binds nothing.
-    static func copyableSecrets() -> [String: String] {
+    static func copyableSecrets(from snapshot: [String: String], bootstrap: Bool = false) -> [String: String] {
         var out: [String: String] = [:]
         for key in copyableSecretKeys {
-            if let value = KeychainHelper.load(key: key), !value.isEmpty { out[key] = value }
+            // Normal provisioning needs only the bindings. Keep the phone
+            // switch local and the old explicit CLI bootstrap compatible.
+            if !bootstrap && (ProviderAccounts.serviceKeys.contains(key) || key == KeychainHelper.phoneAppEnabledKey) {
+                continue
+            }
+            if let value = snapshot[key], !value.isEmpty { out[key] = value }
+        }
+        // A partially configured endpoint has no server binding for compact
+        // to consume. Its unfinished credential must stay on the computer.
+        if !bootstrap && out[ProviderServers.customBindingKey] == nil {
+            out[ProviderProfiles.customApiKeyKey] = nil
         }
         // Sign in with ChatGPT (SIWC plan §3.8 "Adding an assistant"): the
         // route and the SIWC selection keys from one validated read of the
         // shared store; never a token. Unusable → bound to nothing.
-        if ProviderProfiles.activeProfile() == .chatgpt, KeychainHelper.load(key: ChatGPTRoute.routeKey) == "siwc" {
+        let chatGPT = snapshot[ProviderProfiles.activeProfileKey] == ProviderProfiles.Profile.chatgpt.rawValue
+        if chatGPT, snapshot[ChatGPTRoute.routeKey] == "siwc" {
             for key in SIWCSelection.selectionKeys { out.removeValue(forKey: key) }
             out.removeValue(forKey: KeychainHelper.openAICompatibleApiKeyKey)
-            let copied = SIWCSelection.copyForNewExtra(defaultStored: KeychainHelper.loadSnapshot(),
+            let copied = SIWCSelection.copyForNewExtra(defaultStored: snapshot,
                                                        machineStore: SIWCStore(directory: MachinePaths.defaultConfigRoot()))
             for (key, value) in copied { out[key] = value }
             return out
         }
-        if ProviderProfiles.activeProfile() == .chatgpt,
+        if chatGPT,
            let state = try? SubscriptionAuthStore(directory: MachinePaths.defaultConfigRoot()).read(),
            let credential = state.credential, state.requiresLogin != true, state.pendingLogin == nil {
             out[ProviderProfiles.subscriptionGenerationKey] = state.generation
             out[SubscriptionSharing.accountFingerprintKey] = SubscriptionSharing.fingerprint(credential.account)
             if out[KeychainHelper.openAICompatibleApiKeyKey] != nil { out[KeychainHelper.openAICompatibleApiKeyKey] = state.generation }
-        } else if ProviderProfiles.activeProfile() == .chatgpt {
+        } else if chatGPT {
             // No usable login to bind: the runtime slot must not carry a stale generation.
             out.removeValue(forKey: KeychainHelper.openAICompatibleApiKeyKey)
         }
@@ -197,25 +214,35 @@ enum ProfileProvisioning {
     }
 
     static func validateDisplayName(_ name: String) throws {
-        guard name.utf8.count <= AssistantName.maxUTF8Bytes else {
-            throw ProvisioningError(AssistantName.invalidMessage(.tooManyBytes))
+        let result = AssistantName.validate(name)
+        guard case .valid(let trimmed) = result else {
+            throw ProvisioningError(AssistantName.invalidMessage(result))
         }
-        guard !name.isEmpty, name.count <= AssistantName.maxLength,
-              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw ProvisioningError("the assistant's name must be 1–40 characters without control characters")
+        guard trimmed.utf8.elementsEqual(name.utf8) else {
+            throw ProvisioningError("the assistant's name must not start or end with whitespace")
         }
     }
 
     /// Create the profile (plan §5.7 `add`) and activate it at once (the
     /// original one-step behaviour; `profiles add` without stage-4 setup).
     static func add(name: String, displayName: String, homeFolder: URL, botToken: String? = nil,
-                    template: String? = nil, registryPaths: AssistantRegistry.Paths = .live) throws {
+                    template: String? = nil, registryPaths: AssistantRegistry.Paths = .live,
+                    character: AssistantCharacter? = nil) throws {
         let pending = try beginAdd(name: name, displayName: displayName, homeFolder: homeFolder, botToken: botToken,
-                                   template: template, registryPaths: registryPaths)
+                                   template: template, registryPaths: registryPaths, character: character)
         do { try pending.activate(autostart: true) } catch {
             pending.rollback()
             throw error
         }
+    }
+
+    private static func releaseAdder(_ lock: ProfileFileLock) {
+        defer { lock.release() }
+        var held = stat(), named = stat()
+        guard fstat(lock.fd, &held) == 0, lstat(lock.path, &named) == 0,
+              named.st_mode & S_IFMT == S_IFREG, named.st_nlink == 1, named.st_size == 0,
+              HostDir.FileIdentity(held) == HostDir.FileIdentity(named) else { return }
+        unlink(lock.path)
     }
 
     /// A profile published PROVISIONAL (`adding`) by its operation, which
@@ -233,59 +260,109 @@ enum ProfileProvisioning {
         private var adder: ProfileFileLock?
         private var identity: ProfileFileLock?
         private var share: ProfileFileLock?
+        private var admission: FirstAddAdmission?
+        private let firstGeneration: String
+        private let migratedLegacy: Bool
+        private var files: ProvisionalFiles
         private(set) var finished = false
 
         fileprivate init(name: String, op: String, generation: String, registryPaths: AssistantRegistry.Paths,
-                         registryExisted: Bool, adder: ProfileFileLock, identity: ProfileFileLock, share: ProfileFileLock?) {
+                         registryExisted: Bool, adder: ProfileFileLock, identity: ProfileFileLock, share: ProfileFileLock?,
+                         admission: FirstAddAdmission?, firstGeneration: String,
+                         migratedLegacy: Bool, files: ProvisionalFiles) {
             self.name = name; self.op = op; self.generation = generation; self.registryPaths = registryPaths
             self.registryExisted = registryExisted; self.adder = adder; self.identity = identity; self.share = share
+            self.admission = admission
+            self.firstGeneration = firstGeneration
+            self.migratedLegacy = migratedLegacy
+            self.files = files
         }
 
         /// The environment entry that admits this operation's init child.
         var admissionEnvironment: [String: String] { [MemberEntry.provisioningOpKey: op] }
 
+        private func verify(_ doc: AssistantRegistry.Document) throws {
+            guard !finished, let first = doc.record(AssistantProfile.defaultName), first.state == "active",
+                  first.generation == firstGeneration,
+                  let row = doc.record(name), row.state == "adding", row.addingOp == op, row.generation == generation,
+                  ProfileFileLock.probe(registryPaths.txLease(op)) == .live else { throw EnrollmentWait.membership }
+            if let admission {
+                try admission.verify()
+                let solo = try MachineDirectory.solo(registryPaths, name: first.displayName, initialize: false)
+                guard solo.records[0].generation == firstGeneration, solo.records[0].character == first.character,
+                      solo.directory == doc.directory else { throw EnrollmentWait.membership }
+            }
+            try files.verify()
+        }
+
+        func verify() throws {
+            guard let doc = try AssistantRegistry.read(registryPaths) else { throw EnrollmentWait.membership }
+            try verify(doc)
+        }
+
+        func initialize(_ payload: [String: Any], executable: String) throws {
+            try AssistantChanges.wait { try verify() }
+            try ProfileProvisioning.runInit(profile: name, payload: payload, executable: executable,
+                                            extraEnvironment: admissionEnvironment)
+            try files.initialized(main: firstGeneration, generation: generation)
+        }
+
         /// Activate only our own provisional record (same op and generation).
         /// On failure the operation keeps its leases and its rollback (Codex
         /// stage-4 S4-R1-7), unless the record is visibly active already (the
         /// write landed but reported an error): then it counts as activated.
-        func activate(autostart: Bool) throws {
+        func activate(autostart: Bool, creation: AssistantLifecycle.Creation? = nil, basis: String? = nil) throws {
             precondition(!finished, "provisional add already finished")
             do {
                 if let hook = ProfileProvisioning.activateFaultForTesting { try hook() }
-                try AssistantRegistry.withLock(registryPaths) { doc in
+                try AssistantRegistry.withLock(registryPaths, publication: creation?.activation(basis)) { doc in
                     guard var d = doc, let i = d.index(name), d.records[i].state == "adding",
                           d.records[i].addingOp == op, d.records[i].generation == generation else {
                         throw ProvisioningError("‘\(name)’ changed while it was being added; nothing was activated")
                     }
+                    try AssistantChanges.wait { try verify(d) }
+                    try creation?.verifyPending(d)
+                    if admission != nil {
+                        let blocking = UnleasedInstances.findings(registryPaths: registryPaths)
+                        if !blocking.isEmpty { throw EnrollmentWait.instances(blocking) }
+                    }
                     d.records[i].state = "active"
                     d.records[i].addingOp = nil
                     d.records[i].autostart = autostart
+                    try MachineDirectory.assign(&d)
+                    _ = try MachineDirectory.roster(d)
+                    try d.directory?.advance()
+                    if let creation { d.lifecycle = creation.receipt.witness(.applied) }
                     doc = d
                 }
             } catch {
-                if let r = (try? AssistantRegistry.read(registryPaths))??.record(name), r.state == "active", r.generation == generation {
-                    release()
-                    return
-                }
-                throw error
+                guard let landed = try? AssistantRegistry.read(registryPaths),
+                      creation == nil || landed.lifecycle == creation?.receipt.witness(.applied),
+                      landed.record(AssistantProfile.defaultName)?.generation == firstGeneration,
+                      let r = landed.record(name), r.state == "active", r.generation == generation else { throw error }
             }
+            // The registry is committed. A failed marker is retried on open.
+            if !registryExisted { try? MachineDirectory.retireSolo(registryPaths) }
             release()
         }
 
         /// Undo our own provisional record and its roots (never an active one).
-        func rollback() {
-            guard !finished else { return }
+        @discardableResult
+        func rollback() -> Bool {
+            guard !finished else { return false }
             defer { release() }
-            ProfileProvisioning.rollbackAdd(name: name, op: op, generation: generation, registryPaths: registryPaths,
-                                            removeRegistry: !registryExisted)
+            return ProfileProvisioning.rollbackAdd(name: name, op: op, generation: generation, registryPaths: registryPaths,
+                removeRegistry: !registryExisted, migratedLegacy: migratedLegacy, firstGeneration: firstGeneration,
+                files: files)
         }
 
         private func release() {
             finished = true
-            adder?.release(); adder = nil
-            try? FileManager.default.removeItem(at: registryPaths.txLease(op))
+            if let adder { ProfileProvisioning.releaseAdder(adder) }
+            adder = nil
             share?.release(); share = nil
             identity?.release(); identity = nil
+            admission = nil
         }
 
         deinit { if !finished { rollback() } }
@@ -298,26 +375,35 @@ enum ProfileProvisioning {
     /// identity change started before the registry existed can commit after
     /// it.
     static func beginAdd(name: String, displayName: String, homeFolder: URL, botToken: String? = nil,
-                         template: String? = nil, registryPaths: AssistantRegistry.Paths = .live) throws -> PendingAdd {
+                         template: String? = nil, registryPaths: AssistantRegistry.Paths = .live,
+                         admission live: FirstAddAdmission? = nil, character: AssistantCharacter? = nil,
+                         creation: AssistantLifecycle.Creation? = nil) throws -> PendingAdd {
         guard AssistantProfile.isUsableExtraName(name) else {
             throw ProvisioningError("‘\(name)’ is not a valid assistant id (lower-case letters, digits and -, up to 24; not default/all/shared/profiles)")
         }
         try validateDisplayName(displayName)
-        try MachinePaths.ensureMachineDir()
+        guard AssistantProfile.isDefault else { throw ProvisioningError("Add assistants from the first assistant.") }
+        try registryPaths.ensureMachineDirectory()
         let identity: ProfileFileLock
-        switch ProfileFileLock.take(MachinePaths.identityTxLock) {
+        switch ProfileFileLock.take(registryPaths.identityLock, waitSeconds: AssistantChanges.lockSeconds) {
         case .acquired(let l): identity = l
-        case .busy: throw ProvisioningError("finish the bot or email change in your first assistant, then try again")
+        case .busy:
+            if live != nil || creation != nil { throw EnrollmentWait.runtime }
+            throw ProvisioningError("finish the bot or email change in your first assistant, then try again")
         case .failed(let why): throw ProvisioningError(why)
         }
         // The new extra becomes a sharer of the ChatGPT login (§25.11).
         let share: ProfileFileLock?
-        do { share = try ChatGPTShare.takeLock() } catch { identity.release(); throw ProvisioningError("\(error)") }
+        do { share = try ChatGPTShare.takeLock() } catch {
+            identity.release()
+            if creation != nil { throw error }
+            throw ProvisioningError("\(error)")
+        }
         // Codex stage-2 F4: the record is published PROVISIONAL (`adding`,
         // which the entry protocol never admits) under this operation's tx
         // lease, flipped to `active` only by `activate`; a failed add removes
         // only its own still-provisional record.
-        let op = UUID().uuidString.lowercased()
+        let op = creation?.receipt.transaction ?? UUID().uuidString.lowercased()
         let adder: ProfileFileLock
         do {
             try PrivateStorage.ensureDirectory(registryPaths.root, mode: 0o700)
@@ -331,8 +417,7 @@ enum ProfileProvisioning {
             throw error
         }
         func releaseAll() {
-            adder.release()
-            try? FileManager.default.removeItem(at: registryPaths.txLease(op))
+            releaseAdder(adder)
             share?.release()
             identity.release()
         }
@@ -340,29 +425,48 @@ enum ProfileProvisioning {
         // A Briglia running without a member lease (started before any
         // registry, switch off) would sit outside every barrier (R1).
         let blocking = UnleasedInstances.findings(registryPaths: registryPaths)
-        if !blocking.isEmpty { releaseAll(); throw ProvisioningError(UnleasedInstances.describe(blocking)) }
+        if !blocking.isEmpty { releaseAll(); throw EnrollmentWait.instances(blocking) }
         var registryExisted = false
-        let defaultBot = KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey)
-        let defaultInbox = KeychainHelper.load(key: KeychainHelper.agentMailInboxAddressKey)
-        let defaultName = (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var admission = live
+        defer { withExtendedLifetime(admission) {} }
+        var firstGeneration = ""
+        var migratedLegacy = false
+        var files = ProvisionalFiles(name)
         do {
-            // Wait for registry.lock first. withLock writes the provisional
-            // document after the closure returns, so release only after that write.
-            var enrollment: ProfileFileLock?
-            defer { enrollment?.release() }
-            try AssistantRegistry.withLock(registryPaths) { doc in
+            try AssistantRegistry.withLock(registryPaths, publication: creation?.provisional) { doc in
                 registryExisted = doc != nil
-                if !registryExisted { enrollment = try SoloPublication.enrollment() }
-                var d = doc ?? AssistantRegistry.Document(version: 1, records: [])
-                if d.record(AssistantProfile.defaultName) == nil {
-                    var seed = AssistantRegistry.newRecord(name: AssistantProfile.defaultName,
-                                                           displayName: defaultName.isEmpty ? "Bree" : defaultName)
-                    if let b = defaultBot, let h = AssistantRegistry.digest(.bot, b) { seed.bot.current = h }
-                    if let i = defaultInbox, let h = AssistantRegistry.digest(.inbox, i) { seed.inbox.current = h }
-                    d.records.insert(seed, at: 0)
+                if registryExisted && live != nil { throw EnrollmentWait.membership }
+                if !registryExisted {
+                    if admission == nil {
+                        admission = try creation?.admission ?? AssistantChanges.wait { try FirstAddAdmission() }
+                    }
+                    try AssistantChanges.wait { try admission?.verify() }
+                    // An unconfigured first assistant can legitimately have
+                    // no file yet. Establish it before publishing the first
+                    // registry. Thereafter absence is a storage error.
+                    switch HostFiles.read(HostStoredState.settingsFile) {
+                    case .absent: try KeychainHelper.transaction { _ in }
+                    case .notKnown: throw ProviderAccounts.Failure()
+                    case .value: break
+                    }
                 }
-                AssistantRegistry.cleanAll(&d, registryPaths)
+                // Before publication the solo reader still accepts an absent
+                // store. Require the same strict account view as the child.
+                var d: AssistantRegistry.Document
+                if let doc {
+                    _ = try KeychainHelper.strictSnapshot()
+                    migratedLegacy = doc.directory == nil
+                    d = doc
+                } else {
+                    let stored = try ProviderAccounts.view().store
+                    let mainName = AssistantName.current { stored[$0] }
+                    d = try MachineDirectory.solo(registryPaths, name: mainName, initialize: true)
+                    if let b = stored[KeychainHelper.telegramBotTokenKey] { d.records[0].bot.current = AssistantRegistry.digest(.bot, b) }
+                    if let i = stored[KeychainHelper.agentMailInboxAddressKey] { d.records[0].inbox.current = AssistantRegistry.digest(.inbox, i) }
+                }
+                try MachineDirectory.assign(&d)
+                firstGeneration = try MachineDirectory.roster(d).members[0].generation
+                try creation?.validate(d)
                 // Refused while an upgrade barrier exists (§5.7, §6.3 step 3).
                 if let barrier = UpgradeBarrier.current(), barrier.isActive {
                     throw ProvisioningError("Briglia is updating; try again in a minute")
@@ -377,32 +481,44 @@ enum ProfileProvisioning {
                 guard !AssistantRegistry.displayNameTaken(displayName, in: d) else {
                     throw ProvisioningError("another assistant is already called ‘\(displayName)’ — choose a different name")
                 }
+                let selected = try MachineDirectory.available(character, in: d)
+                AssistantRegistry.cleanAll(&d, registryPaths)
                 // Early refusal of a bot another assistant holds, before anything
                 // is created (the reservation itself is a transaction later).
                 if let botToken, let h = AssistantRegistry.digest(.bot, botToken),
                    let owner = AssistantRegistry.holder(of: h, kind: .bot, excluding: name, in: d) {
                     throw ProvisioningError(AssistantRegistry.conflictMessage(.bot, owner: owner))
                 }
-                let configRoot = AssistantProfile.extraConfigRoot(name)
-                let dataRoot = AssistantProfile.extraDataRoot(name)
-                try PrivateStorage.ensureDirectory(configRoot, mode: 0o700)
-                try PrivateStorage.ensureDirectory(dataRoot, mode: 0o700)
+                if !registryExisted,
+                   try AssistantRegistry.readFile(registryPaths.firstAssistant, limit: 4096) == nil {
+                    try PrivateStorage.writeAtomically(try MachineDirectory.encodedSolo(d),
+                                                       to: registryPaths.firstAssistant, mode: 0o600)
+                }
                 let meta = AssistantProfile.Metadata(version: 1, name: name, displayName: displayName,
                                                      createdAt: Date(), homeFolder: homeFolder.path, template: template)
-                try PrivateStorage.writeAtomically(try AssistantProfile.encodeMetadata(meta),
-                                                   to: AssistantProfile.metadataURL(name), mode: 0o600)
+                try files.prepare(AssistantProfile.encodeMetadata(meta), home: homeFolder)
                 try FileManager.default.createDirectory(at: homeFolder, withIntermediateDirectories: true)
-                var record = AssistantRegistry.newRecord(name: name, displayName: displayName)
-                record.state = "adding"
-                record.addingOp = op
+                try admission?.verify()
+                let record = provisionalRecord(name, displayName, selected, op,
+                    generation: creation?.receipt.generation ?? UUID().uuidString.lowercased())
                 generation = record.generation
                 d.records.append(record)
+                if let creation { d.lifecycle = creation.receipt.witness(.adding) }
                 doc = d
             }
         } catch {
+            if files.started {
+                rollbackAdd(name: name, op: op, generation: generation, registryPaths: registryPaths,
+                            removeRegistry: !registryExisted, migratedLegacy: migratedLegacy,
+                            firstGeneration: firstGeneration, files: files, publicationFailed: true)
+            }
             releaseAll()
             throw error
         }
+        let pending = PendingAdd(name: name, op: op, generation: generation, registryPaths: registryPaths,
+                                 registryExisted: registryExisted, adder: adder, identity: identity, share: share,
+                                 admission: admission, firstGeneration: firstGeneration,
+                                 migratedLegacy: migratedLegacy, files: files)
         afterProvisionalPublish()
         // Publish, then look: an inactive Briglia that took its instance lock
         // before the registry existed either sees the registry and enrolls
@@ -410,14 +526,21 @@ enum ProfileProvisioning {
         let deadline = Date().addingTimeInterval(unleasedGraceSeconds)
         while case let late = UnleasedInstances.findings(registryPaths: registryPaths), !late.isEmpty {
             if Date() >= deadline {
-                rollbackAdd(name: name, op: op, generation: generation, registryPaths: registryPaths, removeRegistry: !registryExisted)
-                releaseAll()
-                throw ProvisioningError(UnleasedInstances.describe(late))
+                pending.rollback()
+                throw EnrollmentWait.instances(late)
             }
             Thread.sleep(forTimeInterval: 0.2)
         }
-        return PendingAdd(name: name, op: op, generation: generation, registryPaths: registryPaths,
-                          registryExisted: registryExisted, adder: adder, identity: identity, share: share)
+        return pending
+    }
+
+    static func provisionalRecord(_ name: String, _ displayName: String, _ character: AssistantCharacter,
+                                  _ op: String, generation: String) -> AssistantRegistry.Record {
+        var record = AssistantRegistry.newRecord(name: name, displayName: displayName, generation: generation)
+        record.character = character.rawValue
+        record.state = "adding"
+        record.addingOp = op
+        return record
     }
 
     static var unleasedGraceSeconds: TimeInterval = 5
@@ -428,25 +551,54 @@ enum ProfileProvisioning {
     /// Test seam: runs right after the provisional record was published.
     static var afterProvisionalPublish: () -> Void = {}
 
-    /// Undo our own just-created profile while it is still provisional
-    /// (`adding`, same op and generation): nothing could have entered it. An
-    /// active (or otherwise changed) record is never deleted here.
+    /// A failed publication can mean either side of the atomic rename.
+    /// Decide under registry.lock and keep it through cleanup. Once a child
+    /// could have run, absence alone is never permission to unlink anything.
+    @discardableResult
     static func rollbackAdd(name: String, op: String, generation: String, registryPaths: AssistantRegistry.Paths, removeRegistry: Bool,
-                            configRoot: URL? = nil, dataRoot: URL? = nil) {
-        var removed = false
-        _ = try? AssistantRegistry.withLock(registryPaths) { doc in
-            guard var d = doc, let i = d.index(name), d.records[i].state == "adding",
-                  d.records[i].addingOp == op, d.records[i].generation == generation else { return }
-            try? FileManager.default.removeItem(at: configRoot ?? AssistantProfile.extraConfigRoot(name))
-            try? FileManager.default.removeItem(at: dataRoot ?? AssistantProfile.extraDataRoot(name))
+                            migratedLegacy: Bool = false, firstGeneration: String? = nil, files: ProvisionalFiles? = nil,
+                            publicationFailed: Bool = false, configRoot: URL? = nil, dataRoot: URL? = nil) -> Bool {
+        guard AssistantProfile.isUsableExtraName(name) else { return false }
+        return (try? AssistantRegistry.withExclusiveAccess(registryPaths) {
+            guard var d = try AssistantRegistry.read(registryPaths) else {
+                guard publicationFailed, removeRegistry, let files else { return false }
+                return files.cleanup()
+            }
+            var preview = d
+            try MachineDirectory.assign(&preview)
+            guard let main = d.record(AssistantProfile.defaultName), main.state == "active",
+                  firstGeneration == nil || main.generation == firstGeneration else { return false }
+            guard let i = d.index(name) else {
+                guard publicationFailed, !removeRegistry, let files else { return false }
+                return files.cleanup()
+            }
+            guard d.records[i].state == "adding", d.records[i].addingOp == op,
+                  d.records[i].generation == generation else { return false }
+            if d.lifecycle?.phase == .adding && d.lifecycle?.transaction == op { d.lifecycle = nil }
             d.records.remove(at: i)
-            doc = d
-            removed = true
-        }
-        if removed, removeRegistry, let doc = (try? AssistantRegistry.read(registryPaths)) ?? nil,
-           doc.records.allSatisfy({ $0.name == AssistantProfile.defaultName }) {
-            try? FileManager.default.removeItem(at: registryPaths.registry)
-        }
+            if removeRegistry, d.records.count == 1 {
+                if let firstGeneration {
+                    let solo = try MachineDirectory.solo(registryPaths, name: main.displayName, initialize: false)
+                    guard solo.records[0].generation == firstGeneration, solo.records[0].character == main.character,
+                          solo.directory == d.directory else { return false }
+                }
+                guard unlink(registryPaths.registry.path) == 0 else { return false }
+                try PrivateStorage.fsyncDirectory(registryPaths.root.path)
+            } else {
+                // Undo the provisional backfill only if no concurrent edit
+                // advanced the revision. Preserve all reservation changes.
+                if migratedLegacy, d.directory == MachineDirectory.Revision() {
+                    d.directory = nil
+                    for j in d.records.indices { d.records[j].character = nil }
+                }
+                try AssistantRegistry.write(d, registryPaths)
+            }
+            if let files { return files.cleanup() }
+            // Explicit scratch roots supplied by the isolated rollback probe.
+            if let configRoot { rmdir(configRoot.path) }
+            if let dataRoot { rmdir(dataRoot.path) }
+            return true
+        }) ?? false
     }
 
     /// Run `briglia --profile <name> __profile-init` with `payload` (JSON) on
@@ -496,23 +648,57 @@ struct ProfileInitCommand: ParsableCommand {
         // (MemberEntry admitted it to its provisional record): never against
         // an active assistant (Codex stage-4 round-1 note).
         guard let record = (try? AssistantRegistry.read(.live))??.record(AssistantProfile.selectedName),
+              record.generation == MemberEntry.generation,
               record.state == "adding", MemberEntry.provisioningAdmits(record, role: .session(kind: "__profile-init")) else {
             print("✖ __profile-init runs only while its assistant is being added")
             throw ExitCode(2)
         }
         try StoragePaths.ensureRootsChecked()
         let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let secrets = object["secrets"] as? [String: String] else {
+        guard let json = try? LinkJSON.parse(bytes: Array(data), maximumBytes: data.count),
+              let fields = json.member("secrets")?.members else {
             print("✖ __profile-init: malformed payload")
             throw ExitCode(2)
         }
+        func strings(_ fields: [LinkJSON.Member]) throws -> [String: String] {
+            var values: [String: String] = [:]
+            for field in fields {
+                guard let value = field.value.stringValue, values[field.name] == nil else { throw ExitCode(2) }
+                values[field.name] = value
+            }
+            return values
+        }
+        var secrets = try strings(fields)
         let accepted = ProfileProvisioning.initAcceptedKeys
         let refused = secrets.keys.filter { !accepted.contains($0) }
         guard refused.isEmpty else {
             print("✖ __profile-init: refusing keys outside the allow-list: \(refused.sorted().joined(separator: ", "))")
             throw ExitCode(2)
         }
+        let botKeys = [KeychainHelper.telegramBotTokenKey, KeychainHelper.telegramChatIdKey, KeychainHelper.telegramBotUsernameKey]
+        func requireReservation(_ bot: [String: String]) throws {
+            guard bot.keys.allSatisfy(botKeys.contains), let token = bot[KeychainHelper.telegramBotTokenKey],
+                  let pending = record.bot.pending, pending.value == AssistantRegistry.digest(.bot, token),
+                  record.activeTx[AssistantRegistry.Kind.bot.rawValue]?.txId == pending.txId else { throw ExitCode(2) }
+        }
+        if let value = json.member("account_basis") {
+            guard let basis = value.stringValue, basis.utf8.count == 32, LinkHex.decode(basis) != nil,
+                  let binding = secrets[ProviderAccounts.bindingKey], botKeys.allSatisfy({ secrets[$0] == nil }),
+                  secrets[KeychainHelper.assistantNameKey]?.utf8.elementsEqual(record.displayName.utf8) == true
+            else { throw ExitCode(2) }
+            if let reserved = json.member("reserved_bot") {
+                guard let fields = reserved.members, try ProviderAccounts.decodeBindings(binding).bootstrap else { throw ExitCode(2) }
+                let bot = try strings(fields)
+                try requireReservation(bot)
+                for (key, value) in bot { secrets[key] = value }
+            }
+            try KeychainHelper.initializeExtra(secrets, basis: basis)
+            return
+        }
+        // Only the second child, inside the bot reservation, has no account
+        // basis. It cannot change any account or persona setting.
+        guard json.member("reserved_bot") == nil else { throw ExitCode(2) }
+        try requireReservation(secrets)
         var changes: [String: String?] = [:]
         for (k, v) in secrets { changes[k] = v }
         try KeychainHelper.saveBatch(changes)

@@ -2,6 +2,11 @@ import BrigliaLink
 import Foundation
 import NIOCore
 import NIOPosix
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 // The laboratory of `__phone-channel-selftest` (phone channel stage S5a):
 // the production host `PhoneLinkService` over real files in a scratch
@@ -56,9 +61,64 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
     func handPhoneFallback(_ text: String) { fallbacks.append(text) }
     func phoneAudienceChanged() { audienceChanges += 1 }
 
+    var holdInquiry = false
+    var enrollment: (@MainActor (ControlMessage, PhoneRequestContext) async -> Void)?
+    var operationHandler: (@MainActor (PhoneOperationRequest) async throws -> PhoneOperationReceipt)?
+    private(set) var operations = 0
+    private(set) var legacyRequests = 0
+    private(set) var providerRequests = 0
+    var earlyResult: PhoneRequestResult?
+
+    func runPhoneOperation(_ request: PhoneOperationRequest) async throws -> PhoneOperationReceipt {
+        operations += 1
+        if let operationHandler { return try await operationHandler(request) }
+        if case .enroll = request.operation.action, let enrollment {
+            let context = request.context
+            let control = try request.operation.request(id: context.requestID, pairing: context.pairingGeneration)
+            await enrollment(control, context)
+            // This probe observes the coordinator directly and returns no
+            // public proof to the carrier.
+            throw PhoneEnrollmentCoordinator.Failure.uncertain
+        }
+        return try request.unavailable()
+    }
+
+    func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult {
+        providerRequests += 1
+        return .refused(PhoneLinkService.unsupportedCode)
+    }
+
+    func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
+                         deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
+        legacyRequests += 1
+        if let earlyResult { deliver(earlyResult) }
+        if request.has("operation") { await enrollment?(request, context) }
+        return PhoneRequestResult(ok: false, code: PhoneLinkService.unsupportedCode, lines: [])
+    }
+
+    private(set) var inquiry: PhoneRequestContext?
+    var stateReply: ((ControlMessage) -> ControlMessage?)?
+    func phoneState(_ request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage? {
+        if holdInquiry {
+            inquiry = context
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        if let stateReply { return stateReply(request) }
+        return nil
+    }
+
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// Copies an uncertain save left in a file only (id → text).
     private var copies: [String: String] = [:]
+
+    // Observe the authenticated dispatch before forwarding exactly as the
+    // default PhoneLinkCarriers implementation does.
+    var observeText: ((_ itemID: String, _ device: String) -> Void)?
+    func savePhoneCarrierReportingFirst(id: String, text: String, itemID: String,
+                                        device: String) async -> (outcome: CarrierOutcome, first: Bool) {
+        observeText?(itemID, device)
+        return await savePhoneCarrierReportingFirst(id: id, text: text)
+    }
 
     /// Stage S6: a save is a first acceptance when the store did not hold
     /// the carrier before it.
@@ -114,6 +174,10 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
         let resumed = waiters
         waiters = []
         for waiter in resumed { waiter.resume() }
+    }
+
+    func holdOperation() async {
+        await withCheckedContinuation { waiters.append($0) }
     }
 
     /// What became of the copies an uncertain save left: a write from
@@ -246,7 +310,7 @@ final class ChannelWorld {
     /// `tick`: the host's own tick. A check that composes something with
     /// "before the next tick" gives a long one and asks for ticks itself
     /// (`tickForTesting`).
-    init(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, tick: Int64 = 40) {
+    init(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, tick: Int64 = 40, ownerRoot: URL? = nil) {
         self.log = log
         self.group = group
         self.tick = tick
@@ -255,7 +319,7 @@ final class ChannelWorld {
         // nothing behind. (`FileManager.temporaryDirectory` is not $TMPDIR
         // on macOS.)
         let scratch = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
-        directory = scratch.appendingPathComponent("briglia-phone-channel-\(UUID().uuidString)")
+        directory = ownerRoot ?? scratch.appendingPathComponent("briglia-phone-channel-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         disk = PhoneLinkDisk(directory: directory)
         service = PhoneLinkService(
@@ -385,6 +449,23 @@ final class ChannelWorld {
         return try? LinkPublicKey(hex: hex)
     }
 
+    /// The wrong-epoch enrollment probe also exercises the coordinator.
+    /// First require an actual transport refusal without dispatch, then
+    /// give that probe an unregistered, revoked context in the test only.
+    func observeRejectedEnrollment(_ message: ControlMessage, device: LinkDevice, before: Int) async throws {
+        guard let id = message.requestID, message.number("pairing") != device.pairingGeneration,
+              let probe = store.enrollment, await transportEventually(10, {
+                  self.phones[0].reports.reports.contains {
+                      guard case .outcome(let item, let state, _, let code, _) = $0 else { return false }
+                      return item == id && state == "refused" && code == "invalid"
+                  }
+              }), store.operations == before else { throw PhonePrivateFile.Unknown() }
+        let validity = PhoneRequestValidity()
+        validity.revoke()
+        await probe(message, PhoneRequestContext(device: device.key, requestID: id, pairingGeneration: device.pairingGeneration,
+                                                 wipeGeneration: service.snapshot().wipeGeneration, validity: validity))
+    }
+
     /// What the phone showed, as texts.
     func shown(_ index: Int = 0) -> [String] { phones[index].reports.shown.map(\.text) }
 
@@ -474,5 +555,18 @@ final class ChannelWorld {
         await service.stop()
         for server in servers { await server.stop() }
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+extension ProfileFileLock {
+    /// For checks about readers. `probe` shares the lock, so it sees only an
+    /// owner who holds it alone. This one asks for it alone: a reader counts
+    /// as `live` too, and `dead` means that nobody holds it.
+    static func probeAnyHolder(_ url: URL) -> Probe {
+        let fd = open(url.path, O_RDWR | O_CLOEXEC)
+        if fd < 0 { return errno == ENOENT ? .dead : .unknown }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return .dead }
+        return errno == EWOULDBLOCK ? .live : .unknown
     }
 }

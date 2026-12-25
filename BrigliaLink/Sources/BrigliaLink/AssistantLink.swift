@@ -38,6 +38,8 @@ public struct LinkDevice: Sendable {
     public let wipeAcknowledged: Int64
     var advertisedUpdatesUI = false
     public var updatesUI: Bool { advertisedUpdatesUI }
+    /// Present only on an extra link established through main.
+    public internal(set) var association: LinkAssociation? = nil
 }
 
 /// `InboundItem` under a name a host can always write: the CLI has a type
@@ -257,6 +259,7 @@ public struct AssistantLink {
     static let farewellSpacingSeconds: Int64 = 30
 
     public let assistant: LinkPublicKey
+    private let authority: (() -> DelegationAuthority?)?
     var storage: any LinkStorage
     var phase: Phase = .idle
 
@@ -309,40 +312,112 @@ public struct AssistantLink {
     public init(assistant: LinkPublicKey, storage: any LinkStorage) {
         self.assistant = assistant
         self.storage = storage
+        self.authority = nil
     }
+
+    /// Opt in to delegated links. Supply current, independently verified
+    /// membership and profile identity on every call, nil on any uncertainty.
+    /// Hold the host's coordination lock across each operation. Recheck
+    /// before executing deferred work or publishing retained transmissions.
+    /// The two-argument initializer denies all delegated traffic.
+    public init(assistant: LinkPublicKey, storage: any LinkStorage, authority: @escaping () -> DelegationAuthority?) {
+        self.assistant = assistant
+        self.storage = storage
+        self.authority = authority
+    }
+
+    func permits(_ association: LinkAssociation?) -> Bool {
+        guard let association else { return true }
+        guard phase == .ready || phase == .recovering, association.target.key == assistant,
+              let current = authority?() else { return false }
+        return current.allows(association)
+    }
+
+    func authorizedIndex(of device: String) -> Int? {
+        guard let index = pairings.index(of: device), permits(pairings.devices[index].association) else { return nil }
+        return index
+    }
+
+    /// Recheck a captured local pairing before using an effect outside
+    /// the operation that produced it. Removal farewells use unpair instead.
+    public func isAuthorized(_ device: LinkPublicKey, pairing: Int64) -> Bool {
+        guard phase == .ready, let index = authorizedIndex(of: device.hex) else { return false }
+        return pairings.devices[index].pairing == pairing
+    }
+
+    /// Includes blocked links so the host can apply confirmed removals
+    /// through unpair(_:erase:now:). These records grant no authority.
+    public var delegatedAssociations: [LinkAssociation] { pairings.devices.compactMap(\.association) }
+    /// The same links as phones, for a host that keeps back what is theirs
+    /// while nobody can say whether they are still allowed.
+    public var delegatedDevices: [LinkDevice] { Self.devices(in: pairings.devices.filter { $0.association != nil }) }
 
     public var currentPhase: Phase { phase }
     /// (Stage S11) When a paired phone was last heard in this run from a
     /// live delivery (nil: not since the start, or only its relays' backlog
     /// was served). Read by checks and diagnostics.
-    public func lastHeard(_ device: LinkPublicKey) -> LinkTime? { sessions[device.hex]?.lastHeard }
+    public func lastHeard(_ device: LinkPublicKey) -> LinkTime? {
+        authorizedIndex(of: device.hex) == nil ? nil : sessions[device.hex]?.lastHeard
+    }
     public var wipeGeneration: Int64 { pairings.wipe }
     /// The storage, for a host that keeps it by value.
     public var currentStorage: any LinkStorage { storage }
 
     /// A read-only identity check must not recover or settle in-flight
     /// requests. Validate just the document that owns pairing and wipe.
+    /// Without a live authority only standalone devices are eligible.
     public static func storedPairings(_ bytes: [UInt8]) throws -> (wipe: Int64, devices: [LinkDevice]) {
         let document = try PairingsDocument(bytes: bytes)
-        return (document.wipe, devices(in: document))
+        return (document.wipe, devices(in: document.devices.filter { $0.association == nil }))
     }
 
-    public var devices: [LinkDevice] { Self.devices(in: pairings) }
+    #if SWIFT_PACKAGE
+    /// The phones in the same document that came through the first
+    /// assistant. The document alone gives them no right.
+    package static func storedDelegations(_ bytes: [UInt8]) throws -> [LinkDevice] {
+        devices(in: try PairingsDocument(bytes: bytes).devices.filter { $0.association != nil })
+    }
 
-    private static func devices(in pairings: PairingsDocument) -> [LinkDevice] {
-        pairings.devices.compactMap { record in
+    /// Recheck one retained extra pairing without opening or recovering a link.
+    /// The host must verify its owner binding and hold the current authority's
+    /// locks through the handoff. The local document alone grants no access.
+    package static func matchesDelegatedPairing(
+        _ bytes: [UInt8], authority: DelegationAuthority, assistant: LinkPublicKey,
+        association: LinkAssociation, device: LinkPublicKey, pairing: Int64, wipe: Int64
+    ) -> Bool {
+        guard association.target.key == assistant, association.device == device, authority.allows(association),
+              let document = try? PairingsDocument(bytes: bytes), document.wipe == wipe,
+              let index = document.index(of: device.hex) else { return false }
+        let record = document.devices[index]
+        return record.pairing == pairing && record.association == association
+    }
+    #endif
+
+    public var devices: [LinkDevice] { Self.devices(in: pairings.devices.filter { permits($0.association) }) }
+
+    private static func devices(in records: [DeviceRecord]) -> [LinkDevice] {
+        records.compactMap { record in
             guard let key = try? LinkPublicKey(hex: record.key) else { return nil }
             return LinkDevice(
                 key: key, name: record.name, pairedAt: record.pairedAt, pairingGeneration: record.pairing,
                 counter: record.counter, acknowledged: record.acknowledged, floor: record.floor, cutoff: record.cutoff,
-                wipeAcknowledged: record.wipeAcknowledged, advertisedUpdatesUI: record.updatesUI)
+                wipeAcknowledged: record.wipeAcknowledged, advertisedUpdatesUI: record.updatesUI, association: record.association)
         }
     }
 
-    /// The gate for `GiftWrap.unwrap`: a paired key, or any key while a
-    /// pairing secret is open (the one bounded exception, plan §11.2; such
-    /// a sender is then read for a `pair_request` and nothing else).
+    /// The gate for `GiftWrap.unwrap`. Only a standalone offer may admit
+    /// arbitrary signers. A paired signer always needs its own authority,
+    /// even while a standalone offer is open.
     public func admitsSigner(_ key: LinkPublicKey, now: LinkTime) -> Bool {
+        guard isCandidate(key, now: now) else { return false }
+        if let index = pairings.index(of: key.hex) { return permits(pairings.devices[index].association) }
+        if let association = pairings.pending?.association, removal(of: key.hex, now: now) == nil {
+            return association.device == key && permits(association)
+        }
+        return true
+    }
+
+    private func isCandidate(_ key: LinkPublicKey, now: LinkTime) -> Bool {
         pairings.index(of: key.hex) != nil || removal(of: key.hex, now: now) != nil
             || (phase == .ready && (pairings.pending?.isOpen(now: now) ?? false))
     }
@@ -363,6 +438,12 @@ public struct AssistantLink {
     /// pairing is open, for a `pair_request`: a host that is not taking
     /// pairings right now asks this before it opens a wrap.)
     public func knows(_ key: LinkPublicKey, now: LinkTime) -> Bool {
+        guard hasRecord(key, now: now) else { return false }
+        guard let index = pairings.index(of: key.hex) else { return true } // removal
+        return permits(pairings.devices[index].association)
+    }
+
+    private func hasRecord(_ key: LinkPublicKey, now: LinkTime) -> Bool {
         pairings.index(of: key.hex) != nil || removal(of: key.hex, now: now) != nil
     }
 
@@ -483,8 +564,14 @@ public struct AssistantLink {
         lastTransmitted = [:]
         farewells = [:]
         do {
-            pairings = try AssistantLink.loaded(storage.load(.pairings), PairingsDocument()) { try PairingsDocument(bytes: $0) }
+            let loaded = try AssistantLink.loaded(storage.load(.pairings), PairingsDocument()) { try PairingsDocument(bytes: $0) }
+            guard loaded.devices.allSatisfy({ $0.association == nil || $0.association?.target.key == assistant }),
+                  loaded.pending?.association == nil || loaded.pending?.association?.target.key == assistant else {
+                throw LinkRecord.Failure()
+            }
+            pairings = loaded
         } catch {
+            pairings = PairingsDocument()
             phase = .paused(.pairings)
             return []
         }
@@ -535,7 +622,8 @@ public struct AssistantLink {
         receipts = next
         phase = .recovering
         return receipts.devices.flatMap { ledger in
-            ledger.receipts.filter { $0.state == .admitted && $0.hasCarrier }.map { receipt in
+            guard authorizedIndex(of: ledger.key) != nil else { return [CarrierLookup]() }
+            return ledger.receipts.filter { $0.state == .admitted && $0.hasCarrier }.map { receipt in
                 CarrierLookup(
                     receipt: ReceiptKey(device: ledger.key, generation: ledger.generation, number: receipt.number),
                     itemID: receipt.itemID,
@@ -575,6 +663,7 @@ public struct AssistantLink {
         guard phase == .recovering else { return [.counted(.notReady)] }
         var next = receipts
         for (key, result) in results {
+            guard authorizedIndex(of: key.device) != nil else { continue }
             guard case .found(let outcome) = result, let ledger = next.index(of: key.device),
                   next.devices[ledger].generation == key.generation, let index = next.devices[ledger].index(of: key.number),
                   next.devices[ledger].receipts[index].state == .admitted else { continue }
@@ -588,6 +677,7 @@ public struct AssistantLink {
         receipts = next
         phase = .ready
         return pairings.devices.compactMap { device in
+            guard permits(device.association) else { return nil }
             sessions[device.key, default: Session()].nudgedAt = now
             sessions[device.key]?.nudges = 1
             return nudge(device.key, now: now, entropy: &entropy)
@@ -628,7 +718,8 @@ public struct AssistantLink {
     // MARK: Building what is transmitted
 
     func transmission(_ message: ControlMessage, to device: String, now: LinkTime) -> AssistantEffect? {
-        guard let transport = message.transport(sentBy: .assistant), transport != .numbered,
+        guard message.type == .unpaired || authorizedIndex(of: device) != nil,
+              let transport = message.transport(sentBy: .assistant), transport != .numbered,
               let recipient = try? LinkPublicKey(hex: device),
               let rumor = try? LinkEnvelope(body: .control(message), sentAt: now).rumor(from: assistant, to: recipient)
         else { return nil }
@@ -639,7 +730,13 @@ public struct AssistantLink {
     /// `status`, `state_changed`. Nothing is stored; a lost one is lost.
     public func unnumbered(_ message: ControlMessage, to device: LinkPublicKey, now: LinkTime) throws -> [AssistantEffect] {
         guard phase == .ready else { throw LinkFailure.notReady }
-        guard pairings.index(of: device.hex) != nil else { throw LinkFailure.unknownDevice }
+        guard let index = authorizedIndex(of: device.hex) else { throw LinkFailure.unknownDevice }
+        if message.has("grant") {
+            let (result, epoch, _, offer) = try AssistantEnrollment.parse(message)
+            guard result.computer == assistant, pairings.devices[index].association == nil,
+                  pairings.devices[index].pairing == epoch, offer.expiresAt > now.seconds,
+                  offer.expiresAt <= now.seconds + PairingOffer.lifetimeSeconds else { throw LinkFailure.transport }
+        }
         guard let effect = transmission(message, to: device.hex, now: now) else { throw LinkFailure.transport }
         return [effect]
     }

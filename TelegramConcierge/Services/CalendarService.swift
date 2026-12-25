@@ -39,7 +39,7 @@ actor CalendarService {
             events = before
             throw error
         }
-        print("[CalendarService] Added event '\(title)' for \(datetime)")
+        print("[CalendarService] Added an event for \(datetime)")
         return event
     }
     
@@ -98,14 +98,14 @@ actor CalendarService {
         }
 
         let before = events
-        let event = events.remove(at: index)
+        events.remove(at: index)
         do {
             try saveEvents()
         } catch {
             events = before
             throw error
         }
-        print("[CalendarService] Deleted event '\(event.title)'")
+        print("[CalendarService] Deleted event \(id)")
         return true
     }
     

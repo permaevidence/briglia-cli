@@ -1,6 +1,11 @@
 import Foundation
 
 extension UpgradeIntent {
+    /// An update waits for every assistant on the computer.
+    private var whenFree: String {
+        "Will finish when \(CoordinationMode.multi ? "every assistant" : AssistantName.current()) is free."
+    }
+
     var line: String {
         if app != nil {
             if pending {
@@ -13,7 +18,7 @@ extension UpgradeIntent {
                 return "\(name) — \(step.publicOutcome ?? step.state.rawValue)"
             }
             var guidance: [String] = []
-            if waitingFor == "free" { guidance.append("Will finish when \(AssistantName.current()) is free.") }
+            if waitingFor == "free" { guidance.append(whenFree) }
             if waitingFor == "host" { guidance.append("Waiting for Briglia for Mac on the computer.") }
             if cancellable { guidance.append("/upgrade cancel \(id)") }
             if steps.contains(where: { $0.state == .superseded }) { guidance.append("Briglia’s update changed. Look again.") }
@@ -31,7 +36,7 @@ extension UpgradeIntent {
         if active, let state = steps.first?.state, state != .waiting {
             return "Updating Briglia… \(state.rawValue) (\(id))"
         }
-        if active { return "Engine update \(id) is waiting. Will finish when \(AssistantName.current()) is free. /upgrade cancel \(id)" }
+        if active { return "Engine update \(id) is waiting. \(whenFree) /upgrade cancel \(id)" }
         let result = steps.first?.outcome ?? outcome ?? "unknown"
         if result == "unknown_outcome" || result == "stuck_recovery" {
             return "Engine update \(id) — \(result). Run briglia upgrade --recover or reinstall with the installer."

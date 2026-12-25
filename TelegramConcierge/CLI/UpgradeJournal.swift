@@ -222,10 +222,12 @@ enum UpgradeJournal {
 
     /// After an interrupted rollback a hash alone is ambiguous (two
     /// releases can ship the same binary). Require the original rename.
+    /// The file number shows it: every rename stays in one folder. The
+    /// number of the disk can be another one after a restart, so it is only
+    /// written, for older versions, and never compared.
     static func originalInPlace(_ j: UpgradeBarrier.Journal) -> Bool {
         var info = stat()
         return lstat(j.executable, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
-            && j.originalDevice == UInt64(truncatingIfNeeded: info.st_dev)
             && j.originalInode == UInt64(info.st_ino)
             && UpgradeBarrier.sha256(file: URL(fileURLWithPath: j.executable)) == j.old.binarySHA256
     }
@@ -252,7 +254,6 @@ enum UpgradeJournal {
             if fm.fileExists(atPath: backupBin.path) {
                 var info = stat()
                 guard !fm.fileExists(atPath: j.stagedBinary), lstat(exe.path, &info) == 0,
-                      j.stagedDevice == UInt64(truncatingIfNeeded: info.st_dev),
                       j.stagedInode == UInt64(info.st_ino) else { return false }
             }
         }
@@ -266,12 +267,9 @@ enum UpgradeJournal {
                   UpgradeBarrier.sha256(file: backupBin) == j.old.binarySHA256 else { return false }
             // Older journals can still prove a rename made in this call.
             // Never fill missing identity from the installed path itself.
-            let device = UInt64(truncatingIfNeeded: original.st_dev), inode = UInt64(original.st_ino)
-            if proof.originalDevice == nil && proof.originalInode == nil {
-                proof.originalDevice = device
-                proof.originalInode = inode
-            }
-            guard proof.originalDevice == device, proof.originalInode == inode else { return false }
+            let inode = UInt64(original.st_ino)
+            if proof.originalInode == nil { proof.originalInode = inode }
+            guard proof.originalInode == inode else { return false }
             try? fm.removeItem(at: exe)
             guard (try? fm.moveItem(at: backupBin, to: exe)) != nil else { return false }
         }

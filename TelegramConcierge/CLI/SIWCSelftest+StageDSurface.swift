@@ -47,8 +47,8 @@ extension SIWCSelftest {
         // legacy model key an older binary would act on).
         try resetLive()
         _ = try await liveSelection(clientId: "oaiappSurfB", sub: "sub-surf-B")
-        ProviderProfiles.recordModelChange("gpt-6-luna", textOnly: true)
-        ProviderProfiles.recordEffortChange("medium")
+        try KeychainHelper.saveBatch(ProviderProfiles.modelChange("gpt-6-luna", textOnly: true))
+        try KeychainHelper.saveBatch(ProviderProfiles.effortChange("medium"))
         let after = KeychainHelper.loadSnapshot()
         c.check("model: /model and /effort on the SIWC route write the SIWC keys only; the route stays resolvable",
                 after[ChatGPTRoute.siwcModelKey] == "gpt-6-luna" && after[ChatGPTRoute.siwcEffortKey] == "medium"

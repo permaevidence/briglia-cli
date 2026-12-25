@@ -96,8 +96,8 @@ const ON = { on: true, source: 'default' };
 const PHONES = [{ id: '0a0b0c0d', pairing: '5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e', name: 'iPhone di Matteo', paired_at: 1800000000 },
   { id: '11223344', pairing: 'a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7', name: 'iPad', paired_at: 1800000100 }];
 const words = {
-  en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will be told to erase its chat', never: 'will erase its chat', kept: '30 days', after: 'will not be told after the reset' },
-  it: { stopped: 'non è in funzione', pair: 'Abbina un telefono', another: 'Abbina un altro telefono', fresh: 'inizia una chat nuova', erase: 'Rimuovi e cancella', lost: 'smarrito', stays: 'resta leggibile', reset: 'Tutti i telefoni vengono rimossi', paired: 'Abbinato: iPhone di Matteo', owed: 'verrà detto di cancellare la chat', never: 'cancellerà la sua chat', kept: '30 giorni', after: 'non verrà più detto di farlo' },
+  en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will be told to erase its chat', never: 'will erase its chat', kept: '30 days', everywhere: 'for all assistants on this computer', after: 'will not be told after the reset' },
+  it: { stopped: 'non è in funzione', pair: 'Abbina un telefono', another: 'Abbina un altro telefono', fresh: 'inizia una chat nuova', erase: 'Rimuovi e cancella', lost: 'smarrito', stays: 'resta leggibile', reset: 'Tutti i telefoni vengono rimossi', paired: 'Abbinato: iPhone di Matteo', owed: 'verrà detto di cancellare la chat', never: 'cancellerà la sua chat', kept: '30 giorni', everywhere: 'per tutti gli assistenti su questo computer', after: 'non verrà più detto di farlo' },
 };
 
 (async () => {
@@ -111,9 +111,8 @@ const words = {
       const state = { posts: [], status: () => Object.assign(baseStatus(lang, true, null), { assistants: { cards: [], max: 8 } }), act: () => ({}) };
       const s = await session(state);
       await s.click('assistant-add');
-      check(`${lang}: Add an assistant describes the shared room and who can read messages`,
-            !!s.el('assistant-create') && s.text().includes(lang === 'it' ? 'stanza condivisa' : 'shared room')
-              && s.text().includes(lang === 'it' ? 'indirizzati ad altri assistenti' : 'addressed to other assistants'));
+      check(`${lang}: Add an assistant says who can read the messages between assistants`,
+            !!s.el('assistant-create') && s.text().includes(lang === 'it' ? 'Ognuno può leggere tutti questi messaggi' : 'Each can read all of these messages'));
     }
     for (const phones of [[], PHONES]) {
       const warning = lang === 'it' ? 'Avviso di abbinamento' : 'Pairing warning';
@@ -143,6 +142,8 @@ const words = {
       await s.click('phone-pair');
       check(label + ' asks again on re-pair', state.posts.length === 2 && state.posts[1].action === 'phone_pair_cancel'
             && s.text().includes(warning) && !s.el('phone-pairing'));
+      await s.click('phone-reset');
+      check(label + ' resets only its own phones', s.text().includes(w.reset) && !s.text().includes(w.everywhere));
     }
     {
       const s = await session({ posts: [], status: () => baseStatus(lang, false, { running: false }), act: () => ({}) });
@@ -171,7 +172,7 @@ const words = {
     {
       const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, erase_owed: 1 }), act: () => ({}) };
       const s = await session(state);
-      const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed)
+      const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('2027') && !s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed)
         && !s.text().includes(w.never) && s.text().includes(w.kept);
       await s.click('phone-erase-5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e');
       const asked = s.text().includes(w.lost) && s.text().includes(w.kept) && !state.posts.length;
@@ -181,12 +182,18 @@ const words = {
       const askedPlain = s.text().includes(w.stays);
       await s.click('phone-confirm-a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7');
       const removed = state.posts.some(p => p.action === 'phone_remove' && p.pairing === 'a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7' && p.erase === false);
-      check(`${lang}: two phones — each is listed with its id; “${w.erase}” and Remove each ask first, in their own words, and then send the right form`,
+      check(`${lang}: two phones — each is listed by its name and date; “${w.erase}” and Remove each ask first, in their own words, and then send the right form`,
             listed && asked && erased && askedPlain && removed, JSON.stringify({ listed, asked, erased, askedPlain, removed }));
       await s.click('phone-reset');
-      const warned = s.text().includes(w.reset) && s.text().includes(w.after) && !state.posts.some(p => p.action === 'phone_reset');
+      const warned = s.text().includes(w.reset) && s.text().includes(w.everywhere) && s.text().includes(w.after) && !state.posts.some(p => p.action === 'phone_reset');
       await s.click('phone-reset-confirm-yes');
-      check(`${lang}: Reset phone link asks first and then sends the reset`, warned && state.posts.some(p => p.action === 'phone_reset'), s.text().slice(0, 200));
+      check(`${lang}: Reset phone link asks first, for all assistants, and then sends the reset`, warned && state.posts.some(p => p.action === 'phone_reset'), s.text().slice(0, 200));
+    }
+    {
+      const same = PHONES.concat([{ id: '55667788', pairing: '6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b', name: 'iPad', paired_at: 1800000100 }]);
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: same, known: true, pairing_open: false }), act: () => ({}) });
+      check(`${lang}: two phones with the same name are told apart by their id, the others show none`,
+            s.text().includes('11223344') && s.text().includes('55667788') && !s.text().includes('0a0b0c0d'), s.text().slice(0, 300));
     }
     {
       const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, just_paired: '0a0b0c0d' }), act: () => ({}) });
@@ -303,6 +310,15 @@ const words = {
       const s = await session({ posts: [], status: () => baseStatus(lang, true, { child: true, profile: 'tom' }), act: () => ({}) });
       check(`${lang}: another assistant's settings page — a pointer to its own menu, no switch, no pairing`,
             !!s.el('phone-child') && s.text().includes(w.child) && !s.el('phone-switch-row') && !s.el('phone-pair'), s.text().slice(0, 300));
+    }
+    {
+      const top = lang === 'it' ? 'in alto a destra' : 'top right', first = lang === 'it' ? 'primo assistente' : 'first assistant';
+      const page = extra => session({ posts: [], status: () => Object.assign(baseStatus(lang, true, null), { run_mode: 'service', platform: 'linux' }, extra), act: () => ({}) });
+      const own = await page({});
+      check(`${lang}: the first assistant's live page has Stop and says where it is`, !!own.el('power') && statics.power.textContent.includes('■') && own.text().includes(top));
+      const other = await page({ menu_child: true, assistant_name: 'Tom' });
+      check(`${lang}: another assistant's live page has no Stop and says where to turn it off`,
+            !statics.power.textContent && !other.text().includes(top) && other.text().includes('Tom') && other.text().includes(first), other.text().slice(0, 300));
     }
   }
   console.log(`Phone menu render test: ${total - failures}/${total}`);

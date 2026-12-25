@@ -276,6 +276,10 @@ class RoomPersistenceTests(DiscoveryWordingTests):
     """Run the same migration mutations on real room bytes. Only the raw
     digest and the outcome of restoring the old sentence differ from v0.2.85."""
 
+    # The room contract describes v0.2.86; the current tree is in
+    # WatchersPersistenceTests.
+    revision = '411626ae7d71f364a07e76ec2d7f50566c86192f'
+
     delivery = 'TelegramConcierge/Services/RoomDelivery.swift'
     rows = 'TelegramConcierge/Services/AssistantRoom.swift'
 
@@ -286,7 +290,7 @@ class RoomPersistenceTests(DiscoveryWordingTests):
         self.addCleanup(folder.cleanup)
         self.tree = Path(folder.name)
         names = FILES + list(REGIONS) + [self.delivery, self.rows]
-        self.sources = {name: (ROOT / name).read_bytes() for name in names}
+        self.sources = {name: subprocess.check_output(['git', 'show', self.revision + ':' + name], cwd=ROOT) for name in names}
         for name, data in self.sources.items():
             dest = self.tree / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -425,6 +429,95 @@ class RoomPersistenceTests(DiscoveryWordingTests):
                 with self.assertRaisesRegex(RuntimeError, 'nil fields count'):
                     verify(self.tree)
                 path.write_bytes(data)
+
+
+class WatchersPersistenceTests(unittest.TestCase):
+    """The current tree: the reviewed ToolModels.swift change on top of the room contract."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tree = Path(folder.name)
+        self.sources = {name: (ROOT / name).read_bytes() for name in FILES + list(REGIONS) + contract.ROOM_FILES}
+        for name, data in self.sources.items():
+            dest = self.tree / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        self.path = self.tree / FILES[1]
+        self.candidate = self.sources[FILES[1]]
+
+    def refused(self, message='nil fields count'):
+        with self.assertRaisesRegex(RuntimeError, message):
+            verify(self.tree)
+
+    def test_exact_chain_without_git(self):
+        import hashlib
+        from manage_reminders_migration import reverse_swift
+        from bash_waits_migration import reverse_swift as reverse_waits
+        from log_text_migration import reverse_swift as reverse_log
+        watchers = json.loads(contract.WATCHERS_MANIFEST.read_text())
+        self.assertEqual(watchers['sha256'], {FILES[1]: hashlib.sha256(self.candidate).hexdigest()})
+        with patch('subprocess.Popen', side_effect=AssertionError('verify must work without Git')):
+            verify(self.tree)
+        self.assertEqual(self.path.read_bytes(), self.candidate)
+        room = reverse_swift(reverse_waits(reverse_log(self.candidate)))
+        self.assertEqual(hashlib.sha256(room).hexdigest(), contract._TOOL_MODELS_ROOM)
+        self.path.write_bytes(room)
+        with patch.object(contract, 'WATCHERS_MANIFEST', self.tree / 'absent.json'):
+            verify(self.tree)   # the previous version still passes on its own
+
+    def test_every_file_and_declaration_rejects_one_byte_or_field(self):
+        for name, data in self.sources.items():
+            with self.subTest(name=name):
+                offset = len(data)
+                if name in REGIONS:
+                    anchor = (START_I if name == cmp.MAIN else REGIONS[name][0]).encode()
+                    self.assertEqual(data.count(anchor), 1)
+                    offset = data.index(anchor) + len(anchor)
+                path = self.tree / name
+                path.write_bytes(data[:offset] + b' ' + data[offset:])
+                self.refused()
+                path.write_bytes(data)
+        anchor = b'struct ToolResultMessage: Codable {'
+        self.path.write_bytes(self.candidate.replace(anchor, anchor + b'\n    var silentOptional: String? = nil', 1))
+        self.refused()
+
+    def test_every_manifest_is_required(self):
+        for slot in ('WATCHERS_MANIFEST', 'ROOM_MANIFEST', 'GPT_PATCH_MANIFEST'):
+            reference = json.loads(getattr(contract, slot).read_text())
+            alternate = self.tree / 'alternate.json'
+            alternate.unlink(missing_ok=True)
+            with patch.object(contract, slot, alternate):
+                self.refused()
+                for text in ('{', 'null', '[]', '{}', json.dumps({**reference, 'source': 'wrong'}),
+                             json.dumps({**reference, 'sha256': {**reference['sha256'], 'unexpected': '0' * 64}}),
+                             json.dumps({**reference, 'sha256': {**reference['sha256'], FILES[1]: '0' * 64}})):
+                    with self.subTest(slot=slot, text=text[:20]):
+                        if slot == 'GPT_PATCH_MANIFEST' and text in ('{', 'null', '[]'):
+                            continue   # that reader's own error, covered above by RoomPersistenceTests
+                        alternate.write_text(text)
+                        self.refused()
+
+    def test_the_reviewed_hunks_restore_exactly_the_room_file(self):
+        import manage_reminders_migration as migration
+        before, after = migration.SWIFT[0]
+        with patch.object(migration, 'SWIFT', [(before + b' ', after)] + migration.SWIFT[1:]):
+            self.refused('did not restore')
+        with patch.object(migration, 'SWIFT', migration.SWIFT[1:]):
+            self.refused('did not restore')
+        for wrong in ((before, b''), (before, after + b'?')):
+            with patch.object(migration, 'SWIFT', [wrong]):
+                self.refused('Invalid manage_reminders migration')
+
+    def test_the_log_line_is_undone_exactly_once(self):
+        import log_text_migration as migration
+        old = migration.reverse_swift(self.candidate)
+        self.assertEqual(old.replace(migration.BEFORE, migration.AFTER), self.candidate)
+        for source in (old, self.candidate + migration.AFTER, self.candidate + migration.BEFORE):
+            with self.assertRaisesRegex(RuntimeError, 'Invalid log text migration'):
+                migration.reverse_swift(source)
+        with patch.object(migration, 'BEFORE', migration.BEFORE + b' '):
+            self.refused('did not restore')
 
 
 if __name__ == '__main__': unittest.main()

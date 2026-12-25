@@ -263,7 +263,7 @@ class Fake:
         elif a in ("provider_use", "lane_select"):
             k = "local" if body.get("lane") == "server" else (body.get("profile") or body.get("lane"))
             if not self.may_run(k):
-                ok, msg = False, "This lane needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it."
+                ok, msg = False, "This AI provider needs an OpenAI API key (Briglia reads web pages with it). Add the key first, then choose it."
             elif k == "local":
                 x = [x for x in self.servers if x["id"] == body["id"]][0]
                 self.use("local", x["id"]); msg = "Briglia now thinks with %s on %s." % (x["model"], x["name"])
@@ -552,7 +552,7 @@ def main():
         ctx, page, errors = session(g)
         page.wait_for_selector("text=Everything’s ready")
         check("a finished setup opens on the lanes home: the AI lanes first, other settings below",
-              page.is_visible("text=Your AI lanes") and page.is_visible(".lanerow[data-lane-card=chatgpt] >> text=In use")
+              page.is_visible("text=Your AI providers") and page.is_visible(".lanerow[data-lane-card=chatgpt] >> text=In use")
               and page.is_visible("#add-lane") and page.is_visible("text=Other settings") and page.is_visible(".grid") and not page.is_visible(".tile:has-text('ChatGPT')"))
         check("the lane in use offers Edit but neither Use nor Remove",
               page.is_visible("[data-edit=chatgpt]") and not page.is_visible("[data-use=chatgpt]") and not page.is_visible("[data-remove=chatgpt]"))
@@ -572,7 +572,7 @@ def main():
         page.click(".seg button[data-effort=xhigh]")
         page.wait_for_selector(".seg button.on[data-effort=xhigh]")
         check("the thinking level is one click", g.chatgpt["effort"] == "xhigh")
-        page.click("text=← Your AI lanes")
+        page.click("text=← Your AI providers")
         page.wait_for_selector(".grid")
         check("the dashboard says Briglia is stopped and has one Start (in the corner), no bottom Start/Stop",
               page.is_visible("text=Briglia is stopped") and page.locator("button:has-text('Start')").count() == 1 and page.locator("button:has-text('Stop')").count() == 0)
@@ -856,7 +856,7 @@ def main():
         page.fill("#f-ai", GOOD["opencode"])
         page.wait_for_selector("text=Add the OpenAI key below", timeout=6000)
         check("R4: the OpenCode key is saved but the lane waits for the OpenAI key, asked right on this screen",
-              o.active() is None and o.providers["opencode"]["configured"] and page.is_visible("text=OpenAI key (needed for this lane)") and page.is_visible("#f-ai-openai"))
+              o.active() is None and o.providers["opencode"]["configured"] and page.is_visible("text=OpenAI key (needed for this provider)") and page.is_visible("#f-ai-openai"))
         shot(page, "61b-opencode-inline-openai")
         page.fill("#f-ai-openai", GOOD["openai"])
         page.wait_for_selector("text=Connect Telegram", timeout=6000)
@@ -869,12 +869,12 @@ def main():
         page.wait_for_selector(".seg button.on[data-effort=medium]")
         check("model and thinking level change with one click each", o.providers["opencode"]["model"] == "kimi-k3" and o.providers["opencode"]["effort"] == "medium")
         shot(page, "62-opencode-settings")
-        page.click("text=← Your AI lanes")
+        page.click("text=← Your AI providers")
         page.wait_for_selector("#add-lane")
         check("the lanes home lists OpenCode Go in use, with its model",
               page.is_visible(".lanerow[data-lane-card=opencode] >> text=In use") and page.is_visible(".lanerow[data-lane-card=opencode] >> text=Kimi K3"))
         page.click("#add-lane")
-        page.wait_for_selector("h1:has-text('Add a lane')")
+        page.wait_for_selector("h1:has-text('Add a provider')")
         check("Add a lane offers the four kinds; a built-in already added can't be added twice",
               page.locator(".lanecard").count() == 4 and page.is_disabled(".lanecard[data-lane=opencode]") and page.is_visible(".lanecard[data-lane=opencode] >> text=Added")
               and page.is_enabled(".lanecard[data-lane=local]"))
@@ -886,7 +886,7 @@ def main():
         page.fill("#f-ai", GOOD["openrouter"])
         page.wait_for_selector("text=choose it in “Briglia is using” at the top", timeout=6000)
         check("R4: adding OpenRouter saves it without switching", o.active() == "opencode" and o.providers["openrouter"]["configured"])
-        page.click("text=← Your AI lanes")
+        page.click("text=← Your AI providers")
         page.click("#lane-select")
         page.click("[data-select=openrouter]")
         page.wait_for_selector("#lane-select >> text=OpenRouter")
@@ -955,7 +955,7 @@ def main():
         check("picker: a custom model returns to Other", cards.count() == 2 and page.is_visible("#f-or-model"))
         shot(page, "64-openrouter")
         # A server on this computer, named.
-        page.click("text=← Your AI lanes")
+        page.click("text=← Your AI providers")
         page.click("#add-lane")
         page.click(".lanecard[data-lane=local]")
         page.wait_for_selector("h1:has-text('Add a server')")
@@ -1011,7 +1011,7 @@ def main():
         sv = [c for c in o.calls if c.get("action") == "server_save"][-1]
         check("a rename is saved on that server, keeping its address and model",
               sv.get("id") == home["id"] and sv.get("name") == "Home box" and sv.get("model") == "gemma-4-12b" and home["name"] == "Home box")
-        page.click("text=← Your AI lanes")
+        page.click("text=← Your AI providers")
         # Remove: refused for the one in use (no button), asks once for another.
         check("the server in use has no Remove button", not page.is_visible("[data-remove='srv:%s']" % acme["id"]))
         page.click("[data-remove='srv:%s']" % home["id"])
@@ -1057,9 +1057,9 @@ def main():
             shot(page, name)
             if lang == "en":
                 page.click("#add-lane")
-                page.wait_for_selector("h1:has-text('Add a lane')")
+                page.wait_for_selector("h1:has-text('Add a provider')")
                 shot(page, "83-phone-add-lane")
-                page.click("text=← Your AI lanes")
+                page.click("text=← Your AI providers")
                 page.click("[data-edit='srv:srv-0002']")
                 page.wait_for_selector("h1:has-text('Acme cloud')")
                 check("phone: the server edit form fits", not page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 1"))
@@ -1081,12 +1081,12 @@ def main():
         page.keyboard.press("Escape")
         page.click("[data-edit=opencode]")
         page.wait_for_selector("#openai-inline")
-        check("R4: editing that lane asks for the OpenAI key inline", page.is_visible("text=OpenAI key (needed for this lane)"))
+        check("R4: editing that lane asks for the OpenAI key inline", page.is_visible("text=OpenAI key (needed for this provider)"))
         page.fill("#f-ai-openai", GOOD["openai"])
         page.wait_for_selector("#openai-inline-saved", timeout=6000)
         check("R4: once saved, the lane says it uses the saved key and the selector enables it; nothing switched",
               bool(nk.keys["openai"]) and nk.active() == "chatgpt")
-        page.click("text=← Your AI lanes")
+        page.click("text=← Your AI providers")
         page.click("#lane-select")
         check("R4: …OpenCode is now choosable", page.is_enabled("[data-select=opencode]"))
         page.click("[data-select=opencode]")

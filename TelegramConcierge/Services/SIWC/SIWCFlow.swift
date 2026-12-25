@@ -11,7 +11,7 @@ import Foundation
 // OS-chosen port) → the user signs in (browser callback, or a pasted
 // address) → exchange + ID-token check → `commitSIWCSave` (route-neutral) →
 // a FRESHLY prepared activation through the one settings writer (D: now when
-// idle, staged when busy). No hints are ever put in the authorize link.
+// idle, staged when busy). The session always carries the plain link.
 
 /// Where the settings writer of this process is (daemon or a short offline
 /// lease). Save, cancel and sign-out are writer entry points that are never
@@ -101,6 +101,11 @@ final class SIWCFlow {
     static let unrecognizedRefusal = "ChatGPT refused this sign-in (unrecognized reason). Briglia hasn't changed anything."
     static let pasteHint = "Paste the address within about 5 minutes."
     static let cancelledMessage = "ChatGPT sign-in cancelled."
+    static let saveUnconfirmedMessage = "Briglia couldn't confirm that the sign-in was saved. Your assistants still use the previous ChatGPT account."
+    static let switchUnconfirmedMessage = "You're signed in, but it isn't confirmed that all assistants use the new account. Check ChatGPT in briglia menu."
+    /// The reason stands between the two.
+    static let notUsedYet = (lead: "You're signed in, but this assistant doesn't use ChatGPT yet: ",
+                             end: " Choose “Use ChatGPT for Briglia” in briglia menu, or send /subscription use.")
     static let savedNotSwitchedMessage = "Sign-in cancelled. ChatGPT had already returned the login, so it is saved, but Briglia did not switch to it. Use /subscription use or “Use ChatGPT” in briglia menu if you want it."
     static let cancelWhileFinishingMessage = "Cancelling. This ChatGPT sign-in was already finishing, so Briglia won't switch to it; its own result message follows."
     static let cancelledElsewhere = "This ChatGPT sign-in was cancelled (a memory operation or a reset stopped it). Start it again."
@@ -152,6 +157,7 @@ final class SIWCFlow {
         let listener: SIWCCallbackListener?
         let mode: Mode
         let epoch: Int
+        let confirmedSharedSwitch: String?
         var task: Task<Void, Never>?
         /// (0.2.80) The attempt's one final answer, fixed (with its
         /// `pending`) the moment it ends, before cleanup runs. Every waiter,
@@ -172,8 +178,13 @@ final class SIWCFlow {
         /// decision and at the activation's decision point (Codex S9b round
         /// 1, C1). nil for every other paste.
         var authority: (@Sendable () throws -> Void)?
-        init(attempt: SIWCAttempt, signIn: SIWCSignIn, listener: SIWCCallbackListener?, mode: Mode, epoch: Int) {
+        /// The same question, asked where nothing is locked: it waits for a
+        /// file that is only in use, which `authority` can't tell from a no.
+        var settled: (@MainActor @Sendable () async -> Bool)?
+        init(attempt: SIWCAttempt, signIn: SIWCSignIn, listener: SIWCCallbackListener?, mode: Mode, epoch: Int,
+             confirmedSharedSwitch: String?) {
             self.attempt = attempt; self.signIn = signIn; self.listener = listener; self.mode = mode; self.epoch = epoch
+            self.confirmedSharedSwitch = confirmedSharedSwitch
         }
     }
 
@@ -196,7 +207,10 @@ final class SIWCFlow {
 
     /// Start a sign-in. `consent` = "enable plan usage" (prompt=consent);
     /// `newRegistration` = "register Briglia again" / another account.
+    /// Only pass the proposal's confirmation after showing all its names
+    /// and getting explicit approval. It requests a fresh registration.
     func start(mode: Mode, consent: Bool = false, newRegistration: Bool = false,
+               confirmedSharedSwitch: String? = nil, opensLink: Bool = false,
                onFinish: ((Status) -> Void)? = nil) async -> Status {
         if starting || (session != nil && ["waiting", "finishing", "cancelling"].contains(status.state)) {
             return fail(Self.alreadyWaitingMessage, outcome: "refused", keepSession: true)
@@ -210,13 +224,23 @@ final class SIWCFlow {
         defer { starting = false }
         if let hook = Self.suspendForTesting { await hook("start") }
         let signIn = makeSignIn()
-        // A returning sign-in reuses the store's active registration (unless
-        // it is broken, or the user asked for a new one).
-        var expected: String? = nil
-        if !newRegistration, let target = SIWCSurface.savedTarget(signIn.store),
-           (try? signIn.store.readTokens())?.record(target)?.invalidClient != true {
-            expected = target
-        }
+        let expected: SIWCRegistration?
+        do {
+            let scope = try SIWCSurface.checkedScope(signIn.store)
+            let regs = try signIn.store.readRegistrations()
+            let file = try signIn.store.readTokens()
+            expected = newRegistration || confirmedSharedSwitch != nil ? nil : SIWCSurface.reusableRegistration(regs, tokens: file)
+            if expected == nil, scope == .own {
+                return fail("New ChatGPT sign-ins use the shared account on this computer.", outcome: "refused")
+            }
+            if let confirmedSharedSwitch {
+                guard let regs, let file, try SIWCSharedSwitch.requiresConfirmation(),
+                      try SIWCSharedSwitch.proposal(store: signIn.store, registrations: regs, file: file).confirmation == confirmedSharedSwitch
+                else { throw SIWCSharedSwitch.refusal }
+            } else if expected == nil, regs?.active != nil, try SIWCSharedSwitch.requiresConfirmation() {
+                throw SIWCSharedSwitch.refusal
+            }
+        } catch { return fail(SIWCSharedSwitch.refusal.message, outcome: "refused") }
         var listener: SIWCCallbackListener? = nil
         var port = 0
         if startListener {
@@ -227,18 +251,33 @@ final class SIWCFlow {
             port = Int.random(in: 49152...65000)
         }
         let attempt: SIWCAttempt
-        do { attempt = try await signIn.start(port: port, expectedClientId: expected, consent: consent) } catch {
+        do { attempt = try await signIn.start(port: port, expectedClientId: expected?.clientId, consent: consent) } catch {
             await listener?.stop()
             return fail((error as? SIWCError)?.message ?? "\(error)", outcome: "refused")
         }
         await listener?.arm(attempt.expectation)
-        let s = Session(attempt: attempt, signIn: signIn, listener: listener, mode: mode, epoch: epoch)
+        guard (try? SIWCSurface.checkedScope(signIn.store)) != nil else {
+            await listener?.stop()
+            // Release this exact marker even if the starter was cancelled.
+            await Task { await signIn.cancel(attempt) }.value
+            return fail(SIWCSharedSwitch.refusal.message, outcome: "refused")
+        }
+        let s = Session(attempt: attempt, signIn: signIn, listener: listener, mode: mode, epoch: epoch,
+                        confirmedSharedSwitch: confirmedSharedSwitch)
         s.onFinish = onFinish
         session = s
         status = Status(state: "waiting", mode: mode, url: SIWCSignIn.authorizeURL(attempt), expiresAt: attempt.expiresAt,
                         message: mode == .paste ? Self.pasteHint : nil)
         status.pending = attempt.pending
         s.task = Task { @MainActor [weak self] in await self?.watch(s) }
+        // Only the immediate local opener gets this copy. Polls, paste
+        // replies, callbacks and every other surface use the plain status.
+        if opensLink, mode == .browser, let expected,
+           let link = signIn.localAuthorizeURL(attempt, registration: expected) {
+            var response = status
+            response.url = link
+            return response
+        }
         return status
     }
 
@@ -298,7 +337,8 @@ final class SIWCFlow {
         var reportedByFinish = false
     }
 
-    func pasteResult(_ text: String, authority: (@Sendable () throws -> Void)? = nil) async -> PasteResult {
+    func pasteResult(_ text: String, authority: (@Sendable () throws -> Void)? = nil,
+                     settled: (@MainActor @Sendable () async -> Bool)? = nil) async -> PasteResult {
         guard let s = session, !s.finished else {
             // Caught with no attempt live (never started, ended, after a
             // restart): today's answer.
@@ -325,6 +365,7 @@ final class SIWCFlow {
         if case .rejected(let reason) = outcome { return PasteResult(reply: reason.rawValue, status: status) }
         s.task?.cancel()
         s.authority = authority
+        s.settled = settled
         await handle(outcome, s)
         return ended((s.final ?? status).message ?? "Done.")
     }
@@ -356,7 +397,7 @@ final class SIWCFlow {
             // Cancelled while exchanging (or the pasting request lost its
             // authority): nothing is saved; the issued refresh token is
             // revoked best effort.
-            if s.validity.isRevoked || !Self.authorized(s) {
+            guard await Self.goesOn(s) else {
                 if let refresh = result.tokens?.refresh { await s.signIn.revokeBestEffort(refresh, clientId: result.clientId) }
                 await end(s, state: "cancelled", message: Self.cancelledMessage, outcome: "cancelled")
                 return
@@ -368,19 +409,31 @@ final class SIWCFlow {
     /// Save, then a freshly prepared activation (two commits, §3.9).
     private func publish(_ result: SIWCSignInResult, _ s: Session) async {
         var commit: SIWCSaveCommit = .refused(Self.ownerChangedMessage)
-        let request = SIWCSaveRequest(result: result, attempt: s.attempt, signIn: s.signIn, epoch: s.epoch, stillValid: s.authority)
+        var settled: (@MainActor @Sendable () async -> Bool)?
+        if let wait = s.settled {
+            // Nothing is saved yet: a cancellation during that wait ends it.
+            let own = s.validity
+            settled = {
+                guard !own.isRevoked, await wait() else { return false }
+                return !own.isRevoked
+            }
+        }
+        let request = SIWCSaveRequest(result: result, attempt: s.attempt, signIn: s.signIn, epoch: s.epoch,
+                                      stillValid: s.authority, settled: settled)
         if let refusal = await writer.run({ commit = await $0.commitSIWCSave(request) }) {
             await s.signIn.cancel(s.attempt)
             if let refresh = result.tokens?.refresh { await s.signIn.revokeBestEffort(refresh, clientId: result.clientId) }
             await end(s, state: "failed", message: refusal, outcome: "refused")
             return
         }
+        if case .refused = commit, s.authority != nil, !(await Self.goesOn(s)) {
+            // The pasting request's authority ended before the save's
+            // decision, or the sign-in was cancelled: nothing was saved (C1).
+            await end(s, state: "cancelled", message: Self.cancelledMessage, outcome: "cancelled")
+            return
+        }
         switch commit {
         case .saved, .savedUnconfirmed: break
-        case .refused where !Self.authorized(s):
-            // The pasting request's authority ended before the save's
-            // decision: nothing was saved (C1).
-            await end(s, state: "cancelled", message: Self.cancelledMessage, outcome: "cancelled"); return
         case .refused(let why), .failed(let why):
             await end(s, state: "failed", message: "ChatGPT sign-in not saved: " + why, outcome: "refused"); return
         case .uncertain(let why):
@@ -390,7 +443,7 @@ final class SIWCFlow {
         // Cancelled while the save ran (or the pasting request lost its
         // authority after the save's decision): the published login stays
         // (a save is route-neutral) but nothing is activated.
-        if s.validity.isRevoked || !Self.authorized(s) {
+        guard await Self.goesOn(s) else {
             await end(s, final: Status(state: "cancelled", mode: s.mode, message: Self.savedNotSwitchedMessage, outcome: "saved"))
             return
         }
@@ -401,17 +454,38 @@ final class SIWCFlow {
         SIWCPlanState.signedIn(store, clientId: result.clientId)
         var message: String
         var outcome = "signed_in"
-        switch await activate(store: store, clientId: result.clientId, origin: "siwc", validity: s.validity, decide: s.authority) {
+        var savedGeneration: String?
+        if s.confirmedSharedSwitch != nil {
+            guard case .saved(.saved(let id, let generation)) = commit, id == result.clientId else {
+                await end(s, state: "done", message: Self.saveUnconfirmedMessage, outcome: "saved")
+                return
+            }
+            savedGeneration = generation
+        }
+        let look = LastLook()
+        var switched = await activate(store: store, clientId: result.clientId, origin: "siwc", validity: s.validity, decide: look.kept(s.authority),
+                                      confirmedSharedSwitch: s.confirmedSharedSwitch, savedGeneration: savedGeneration)
+        // The writer decides while it holds locks, so it can't wait for a
+        // file in use. A switch that only met one was not made: once more.
+        // (The login is saved once, above.)
+        for _ in 0..<3 {
+            guard case .failure = switched, look.saidNo, await Self.goesOn(s) else { break }
+            switched = await activate(store: store, clientId: result.clientId, origin: "siwc", validity: s.validity,
+                                      decide: look.kept(s.authority), confirmedSharedSwitch: s.confirmedSharedSwitch,
+                                      savedGeneration: savedGeneration)
+        }
+        switch switched {
         case .success(let applied):
             message = applied ? "Signed in. Briglia now uses ChatGPT (Sign in with ChatGPT)."
                               : "Signed in. Briglia is busy with a task, so it switches to Sign in with ChatGPT when the task finishes."
             if !applied { outcome = "pending" }
         case .failure(let why):
-            if s.validity.isRevoked || !Self.authorized(s) {
+            guard await Self.goesOn(s) else {
                 await end(s, final: Status(state: "cancelled", mode: s.mode, message: Self.savedNotSwitchedMessage, outcome: "saved"))
                 return
             }
-            message = "Your ChatGPT sign-in is saved, but switching to it was not applied: \(why) Use /subscription use, or Use ChatGPT in briglia menu."
+            message = s.confirmedSharedSwitch == nil
+                ? Self.notUsedYet.lead + why + Self.notUsedYet.end : Self.switchUnconfirmedMessage
             outcome = "saved"
         }
         if case .savedUnconfirmed = commit { message += " (The disk did not confirm the save; if ChatGPT asks you to sign in again, do so.)" }
@@ -422,9 +496,34 @@ final class SIWCFlow {
     }
 
     /// The pasting request still has its authority (true with none given).
-    private static func authorized(_ s: Session) -> Bool {
+    private static func authorized(_ s: Session) async -> Bool {
+        if let settled = s.settled { return await settled() }
         guard let authority = s.authority else { return true }
         return (try? authority()) != nil
+    }
+
+    /// The same, and nobody cancelled the sign-in, not even meanwhile.
+    private static func goesOn(_ s: Session) async -> Bool {
+        guard !s.validity.isRevoked, await authorized(s) else { return false }
+        return !s.validity.isRevoked
+    }
+
+    /// Whether the pasting request's own look is what refused the switch.
+    private final class LastLook: @unchecked Sendable {
+        private let lock = NSLock()
+        private var refused = false
+        var saidNo: Bool { lock.lock(); defer { lock.unlock() }; return refused }
+        private func set(_ no: Bool) { lock.lock(); refused = no; lock.unlock() }
+
+        func kept(_ authority: (@Sendable () throws -> Void)?) -> (@Sendable () throws -> Void)? {
+            set(false)
+            guard let authority else { return nil }
+            return {
+                self.set(true)
+                try authority()
+                self.set(false)
+            }
+        }
     }
 
     enum ActivationResult: Equatable { case success(applied: Bool), failure(String) }
@@ -439,6 +538,7 @@ final class SIWCFlow {
     func activate(store: SIWCStore = SIWCStore.resolved(), clientId: String? = nil, origin: String,
                   model newModel: String? = nil, effort newEffort: String? = nil, validity: Validity? = nil,
                   decide: (@Sendable () throws -> Void)? = nil,
+                  confirmedSharedSwitch: String? = nil, savedGeneration: String? = nil,
                   basis: (([String: String]) throws -> Void)? = nil) async -> ActivationResult {
         let stored = KeychainHelper.loadSnapshot()
         let model = newModel ?? stored[ChatGPTRoute.siwcModelKey] ?? ResponsesAdapter.subscriptionDefaultModel
@@ -448,7 +548,10 @@ final class SIWCFlow {
         do {
             change = try SIWCSettings.prepareActivation(store: store, clientId: clientId ?? SIWCSurface.savedTarget(store), model: model, effort: effort,
                                                         textOnly: stored[ChatGPTRoute.siwcTextOnlyKey] == "true",
-                                                        origin: origin, acceptPending: true)
+                                                        origin: origin, acceptPending: true, confirmedSharedSwitch: confirmedSharedSwitch)
+            if confirmedSharedSwitch != nil, change.siwc?.expectGeneration != savedGeneration {
+                return .failure(SIWCSharedSwitch.refusal.message)
+            }
         } catch { return .failure((error as? SIWCError)?.message ?? "\(error)") }
         // (Stage S8, R4; Codex round 2, C4) A phone request's basis, checked
         // against `stored`, the snapshot this activation was prepared from;

@@ -46,13 +46,13 @@ extension ProfileHarness {
               !FileManager.default.fileExists(atPath: data + "/briglia/machine/members") || MemberLeases.list(URL(fileURLWithPath: data + "/briglia/machine/members")).isEmpty)
         let add = run(["profiles", "add", "work", "--name", "Work", "--home", root.appendingPathComponent("r1-home").path], extraEnv: env1)
         check("R1: first `profiles add` refuses while an unleased Briglia runs, creating nothing",
-              add.status != 0 && add.out.contains("without coordination") && !FileManager.default.fileExists(atPath: data + "/" + AssistantProfile.sharedDirName + "/registry.json"),
+              add.status != 0 && add.out.contains("can't be done from here") && !FileManager.default.fileExists(atPath: data + "/" + AssistantProfile.sharedDirName + "/registry.json"),
               add.out)
         // The upgrader refuses too, even if a registry appears another way.
         let reg = AssistantRegistry.Paths(root: URL(fileURLWithPath: data + "/" + AssistantProfile.sharedDirName, isDirectory: true))
         _ = try? AssistantRegistry.withLock(reg) { doc in doc = AssistantRegistry.Document(version: 1, records: [AssistantRegistry.newRecord(name: "default", displayName: "Bree")]) }
         let up = run(["upgrade", "--yes"], extraEnv: env1.merging(["BRIGLIA_TEST_UPGRADE_STAGED": root.appendingPathComponent("nonexistent").path]) { $1 })
-        check("R1: the upgrader refuses while an unleased Briglia runs", up.status != 0 && up.out.contains("without coordination"), up.out)
+        check("R1: the upgrader refuses while an unleased Briglia runs", up.status != 0 && up.out.contains("can't be done from here"), up.out)
         d.kill(SIGTERM)
         try? FileManager.default.removeItem(at: reg.registry)
         // Race: the daemon took its instance lock before the registry existed

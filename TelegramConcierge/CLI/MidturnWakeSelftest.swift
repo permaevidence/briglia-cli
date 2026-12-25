@@ -175,6 +175,7 @@ final class MidturnHarness {
         if section("gptpatch") { try await gptPatchOwnerSection() }
         // Phone polish Part A (Codex round 1, finding 1): "Last model error" provenance.
         if section("polish") { try await polishModelErrorSection() }
+        if section("watcher") { try await watcherSection() }
     }
 
     // MARK: Provider and scripting

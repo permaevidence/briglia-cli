@@ -196,7 +196,13 @@ struct Reminder: Codable, Identifiable {
     /// Verified before every run — a mismatch means the file was modified
     /// outside `manage_reminders` (bypassing the creation gate and notice),
     /// so the watcher stops instead of executing tampered code.
-    let scriptSHA256: String?
+    var scriptSHA256: String?
+    // Absent on legacy/custom rows. Native cursors contain no raw observations.
+    var detector: WatcherDetector?
+    var lastWatchCheck: Date?
+    var lastWatchSuccess: Date?
+    var lastObservedCount: Int?
+    var manuallyPaused: Bool?
     /// Scripted only: set when the failure cap is reached. A paused watcher
     /// keeps its row, script and seen-state but is skipped by the due check;
     /// it can be re-armed via `manage_reminders` action='resume' (safe in any

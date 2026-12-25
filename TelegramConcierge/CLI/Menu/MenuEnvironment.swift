@@ -41,6 +41,10 @@ struct MenuSnapshot: Equatable {
     }
 
     var userName = ""
+    var assistantName = AssistantName.defaultName
+    /// Setup may still ask for the first assistant's name and character.
+    var assistantIsNew = false
+    var assistantCharacter: String?
     var chatgpt: ChatGPT = .signedOut
     /// Display name of the active main provider when it is NOT ChatGPT.
     var otherProvider: String?
@@ -100,7 +104,6 @@ struct MenuSnapshot: Equatable {
     var keepAwakeGnomeFixable = false
     var keepAwakeMaskable = false
     var ubuntuTouch = false
-    var serviceActive = false       // Linux only
     var setupComplete = false
 
     var chatgptReady: Bool {
@@ -208,6 +211,8 @@ struct MenuEnvironment {
     /// Whether a browser on THIS machine can complete the ChatGPT callback
     /// (a desktop session, not SSH). Decides which sign-in option is first.
     var browserLikely: Bool = MenuEnvironment.defaultBrowserLikely()
+    /// The page has no Start and Stop, and says where they are.
+    var otherAssistant = MenuChild.ofAnother
     /// First guess for the page language ("it" or "en"); the page's flag
     /// switch changes it.
     var language: String = MenuEnvironment.defaultLanguage()
@@ -345,6 +350,15 @@ struct MenuEnvironment {
         return candidates.contains { $0.lowercased().hasPrefix("it") } ? "it" : "en"
     }
 
+    /// Texts that also go to a chat carry both languages: "English. / Italiano."
+    /// Where the reader's language is known, only that half. A text that
+    /// can't be split for certain stays whole.
+    static func oneLanguage(_ text: String, _ language: String) -> String {
+        let halves = text.components(separatedBy: ". / ")
+        guard halves.count == 2 else { return text }
+        return language == "it" ? halves[1] : halves[0] + "."
+    }
+
     static func defaultBrowserLikely() -> Bool {
         #if os(macOS)
         return ProcessInfo.processInfo.environment["SSH_CONNECTION"] == nil
@@ -359,6 +373,10 @@ struct MenuEnvironment {
         ProviderProfiles.ensureMigrated()
         var s = MenuSnapshot()
         s.userName = KeychainHelper.load(key: KeychainHelper.userNameKey) ?? ""
+        s.assistantName = AssistantName.current()
+        let first = MachineDirectory().firstAssistant()
+        s.assistantIsNew = first?.isNew == true
+        s.assistantCharacter = first?.character.rawValue
         let active = ProviderProfiles.activeProfile()
         let siwcStored = KeychainHelper.loadSnapshot()
         if SIWCSurface.route(siwcStored) == "siwc" {
@@ -447,8 +465,6 @@ struct MenuEnvironment {
                 s.keepAwakeMaskable = PlatformBinary.find("sudo") != nil && PlatformBinary.find("systemctl") != nil
             }
         }
-        s.serviceActive = AgentServiceSupport.run("systemctl", ["--user", "is-active", AgentServiceSupport.userUnitName])
-            .output.trimmingCharacters(in: .whitespacesAndNewlines) == "active"
         #endif
         return s
     }

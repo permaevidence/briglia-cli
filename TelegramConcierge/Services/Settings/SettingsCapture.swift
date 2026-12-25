@@ -28,6 +28,8 @@ final class SettingsCaptureBox: @unchecked Sendable {
     /// Evaluation mode (pure resolvers over a dictionary): writes throw.
     let readOnly: Bool
     private var identityOp: SettingsIdentityOp?
+    private var nameGeneration: String?
+    private var character: String?
     private var subscriptionOp: SettingsSubscriptionOp?
     private var siwcReactivation: SIWCSettingsOp?
     private var routePickerProvider: String?
@@ -92,6 +94,16 @@ final class SettingsCaptureBox: @unchecked Sendable {
     }
 
     // MARK: Recorded operations
+
+    func recordNameGeneration(_ generation: String) {
+        lock.lock(); defer { lock.unlock() }
+        nameGeneration = generation
+    }
+
+    func recordCharacter(_ value: String) {
+        lock.lock(); defer { lock.unlock() }
+        character = value
+    }
 
     func recordIdentity(_ op: SettingsIdentityOp) {
         lock.lock(); defer { lock.unlock() }
@@ -180,20 +192,32 @@ final class SettingsCaptureBox: @unchecked Sendable {
         var change = PreparedChange(origin: origin, label: label, epoch: epoch)
         for (k, v) in overlay where base[k] != v { change.writes[k] = v }
         change.deletes = base.keys.filter { overlay[$0] == nil }.sorted()
+        if let character {
+            // Written even when the name stays the same: the writer saves both together.
+            change.character = character
+            change.writes[KeychainHelper.assistantNameKey] = overlay[KeychainHelper.assistantNameKey]
+        }
         // Preconditions: every key written (even back to its own value) or
         // read, digested as it was when preparation started.
-        for key in touched.union(reads).union(change.touchedKeys) {
+        var basis = touched.union(reads).union(change.touchedKeys)
+        if ProviderAccounts.enabled {
+            basis.formUnion(CredentialCatalog.Service.dependencies(of: touched.union(change.touchedKeys)))
+        }
+        for key in basis {
             change.expected[key] = SettingsDigest.of(base[key])
         }
-        if wholeStoreRead { change.routeDigest = SettingsKeyRoles.routeDigest(base) }
-        if transactionRead { change.storeDigest = SettingsDigest.ofStore(base) }
+        change.routePickerProvider = routePickerProvider
+        if wholeStoreRead { change.routeDigest = change.routeState(base) }
+        if transactionRead { change.storeDigest = change.storeState(base) }
         // Written keys whose net value did not change: nothing to write, but
         // the commit still validates them (and any transaction basis).
         if change.writes.isEmpty, change.deletes.isEmpty, !touched.isEmpty || transactionRead { change.validateOnly = true }
         change.identity = identityOp
+        if change.touchedKeys.contains(KeychainHelper.assistantNameKey) {
+            change.nameGeneration = nameGeneration ?? MemberEntry.generation
+        }
         change.subscription = subscriptionOp
         change.siwc = siwcReactivation
-        change.routePickerProvider = routePickerProvider
         change.subscriptionExpectations = expectations
         change.wipeAgentMailInstall = wipeInstall
         change.telegramRemoveGuard = telegramGuard

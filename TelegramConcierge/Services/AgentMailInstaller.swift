@@ -33,15 +33,15 @@ extension AgentMailService {
     // and the archive is authenticated against Briglia's own record instead
     // of a sidecar served from the same origin. Bumping = new version +
     // hashes here (the release gate, plan §3.5, refuses a stale pin).
-    static let pinnedVersion = "1.3.0"
+    static let pinnedVersion = "1.10.3"
     /// Target triple → SHA-256 of `agentmail-cli-<triple>.tar.gz` for
     /// `pinnedVersion`. Linux uses the musl builds: statically linked, no
     /// libssl.so.3 requirement (the gnu builds need OpenSSL 3 on the host).
     static let pinnedArchiveSHA256: [String: String] = [
-        "aarch64-apple-darwin":       "01177d7b2d020da2d00d1eeede4fcfec427c0eefaf15997a7c3aad2f6361a365",
-        "x86_64-apple-darwin":        "6c143440548c1b0f61ca8976f68c0a4ff945af5c4531c3b87470abae82ba435c",
-        "aarch64-unknown-linux-musl": "2bf5310c9ca534da7674f744001bbd5d65145f24ce79fdb19d0bfe495237364b",
-        "x86_64-unknown-linux-musl":  "993d8ef53b1e46b229d58cb04bc37526f3055ba3907679b9004379d36ee31165",
+        "aarch64-apple-darwin":       "ca391c2510172d02f44971238f27426989818113366cfa6919574fa81213969e",
+        "x86_64-apple-darwin":        "5fa9df42f722895c47f4812094be00ee4f6ce5026f0ddca90f7bc8c2672f9030",
+        "aarch64-unknown-linux-musl": "5765bde8147f0b9a6e20a194da3d93b6f3e8f5a14e05d71509e7f307587daa72",
+        "x86_64-unknown-linux-musl":  "bc88aaa78a955bf9ce7d506b7447dbcbd7c7525e6e491478efc55286634eaf94",
     ]
     static var currentTargetTriple: String {
         #if os(Linux)

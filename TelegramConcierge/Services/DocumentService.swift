@@ -39,7 +39,7 @@ actor DocumentService {
     /// Extract text from a PDF file using PDFKit
     private func extractTextFromPDF(_ url: URL) -> String? {
         guard let document = AdaPDF(url: url) else {
-            print("[DocumentService] Failed to open PDF: \(url.lastPathComponent)")
+            print("[DocumentService] Failed to open a PDF")
             return nil
         }
         
@@ -78,7 +78,7 @@ actor DocumentService {
             
             return text.isEmpty ? nil : text
         } catch {
-            print("[DocumentService] Failed to read text file: \(error.localizedDescription)")
+            print("[DocumentService] Failed to read a text file: \(LogText.reason(error))")
             return nil
         }
     }

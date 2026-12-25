@@ -104,11 +104,23 @@ enum SettingsRecovery {
             if exclusive { SettingsCallerRequests.recoverAdmissions(&doc) }
             let secrets = secrets ?? [:]
             for (id, record) in doc.attempts.sorted(by: { $0.value.startedAt < $1.value.startedAt }) {
-                let evidence = authEvidence(record, read: read)
+                let phone = record.phonePicker != nil ||
+                    doc.callerRequests?.contains(where: {
+                        $0.id == record.clientRequestId && ($0.phonePicker != nil || $0.pickerAttempt != nil)
+                    }) == true ||
+                    (doc.slots[record.category]?.active?.attempt == id &&
+                     doc.slots[record.category]?.active?.change.pickerIntent?.phone != nil)
+                let evidence = phone ? AuthEvidence.none : authEvidence(record, read: read)
                 let outcome: (state: String, message: String)
                 let siwcEffects = record.siwcEffects ?? []
                 let siwcEvidence: (SIWCJournalEffect) -> AuthEvidence = { SIWCRecovery.overall(SIWCRecovery.evaluate($0, attempt: id)) }
-                if record.operation == "scope", !siwcEffects.isEmpty {
+                if phone {
+                    // Keep mismatched evidence quarantined. Other categories
+                    // can still recover without losing their markers.
+                    guard exclusive, doc.matchesPhoneAttempt(id, record) else { continue }
+                    outcome = classify(record, evidence: .none,
+                                       marker: secrets[SettingsWriter.attemptMarkerKey(record.category)] == id)
+                } else if record.operation == "scope", !siwcEffects.isEmpty {
                     let combined = siwcEffects.map(siwcEvidence)
                     let siwc: AuthEvidence = combined.contains(.unknown) ? .unknown
                         : combined.contains(.applied) ? (combined.allSatisfy { $0 == .applied } ? .applied : .unknown) : .notApplied
@@ -133,13 +145,19 @@ enum SettingsRecovery {
                 let result = SettingsPendingStore.Result(ticket: record.ticket, clientRequestId: record.clientRequestId,
                     category: record.category, label: record.label, state: outcome.state,
                     message: outcome.message, at: Date())
-                doc.appendResult(result)
+                doc.appendResult(result, confirmedAttempt: phone ? id : nil)
                 report.results.append(result)
             }
             // A pending apply interrupted BEFORE intent (claimed, nothing
             // written) returns to staged.
             for (category, var slot) in doc.slots {
                 guard let active = slot.active, doc.attempts[active.attempt] == nil else { continue }
+                if let intent = active.change.pickerIntent, intent.phone != nil {
+                    guard exclusive, slot.staged == nil, active.state == "claimed",
+                          let reservation = try? PhonePickerReservation(intent),
+                          (try? reservation.requireWaiting(in: doc, ticket: active.ticket, attempt: active.attempt)) != nil
+                    else { continue }
+                }
                 if slot.staged == nil {
                     slot.staged = .init(ticket: active.ticket, change: active.change, stagedAt: active.claimedAt)
                     report.restaged.append(active.ticket)

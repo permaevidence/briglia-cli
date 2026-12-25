@@ -85,6 +85,7 @@ extension LiveMenuHarness {
                      "Services/OpenRouterPinMap.swift", "Services/SubscriptionSharing.swift", "Services/SIWC/SIWCRoute.swift"]
         var unmatched: [String] = []
         var doubled: [String] = []
+        var unlisted: [String] = []
         var scanned = 0
         let pattern = try? NSRegularExpression(pattern: #"static let (\w+Key)\s*=\s*"([^"]+)""#)
         for file in files {
@@ -93,6 +94,8 @@ extension LiveMenuHarness {
                 guard let r = Range(m.range(at: 2), in: text) else { continue }
                 let key = String(text[r])
                 scanned += 1
+                // All but the first file define nothing but choices of the AI.
+                if file != files[0], !SettingsKeyRoles.choiceKeys.contains(key) { unlisted.append(key) }
                 switch SettingsKeyRoles.matchCount(key) {
                 case 0: unmatched.append(key)
                 case 1: break
@@ -106,6 +109,26 @@ extension LiveMenuHarness {
         }
         check("roles: every key constant matches a role (\(scanned) scanned)", unmatched.isEmpty, unmatched.joined(separator: ", "))
         check("roles: no key matches two roles", doubled.isEmpty, doubled.joined(separator: ", "))
+        // A waiting choice of the AI is compared by its own list. All that
+        // choosing a provider writes has to be in it.
+        for profile in ProviderProfiles.Profile.allCases where profile != .chatgpt {
+            let box = SettingsCaptureBox(base: [
+                KeychainHelper.openRouterApiKeyKey: "choice-1", KeychainHelper.openRouterModelKey: "a/one",
+                ProviderProfiles.opencodeApiKeyKey: "choice-2", ProviderProfiles.opencodeModelKey: "two",
+                ProviderProfiles.openaiApiKeyKey: "choice-3", ProviderProfiles.openaiModelKey: "three",
+                ProviderProfiles.customApiKeyKey: "choice-4", ProviderProfiles.customModelKey: "four",
+                ProviderProfiles.customBaseURLKey: "https://choice.invalid/v1", ProviderProfiles.customTextOnlyKey: "false",
+                KeychainHelper.lmStudioModelKey: "five", KeychainHelper.lmStudioBaseURLKey: "http://127.0.0.1:1/v1"])
+            do {
+                try SettingsCapture.$current.withValue(box) { try ProviderProfiles.activate(profile) }
+                let change = try box.makeChange(origin: "selftest", label: "AI", epoch: 0, acceptPending: false, reply: nil)
+                if change.touchedKeys.isEmpty { unlisted.append("\(profile.rawValue) wrote nothing") }
+                unlisted += change.touchedKeys.subtracting(SettingsKeyRoles.choiceKeys)
+            } catch { unlisted.append("\(profile.rawValue): \(error)") }
+        }
+        let twice = SettingsKeyRoles.choiceRouteKeys.intersection(SettingsKeyRoles.toolRouteKeys)
+        check("roles: what an AI is chosen by is in its list, and nothing of the tools", unlisted.isEmpty && twice.isEmpty,
+              (unlisted + twice).joined(separator: ", "))
         // Generated families and settings bookkeeping.
         let generated = [SubagentModelLanes.storageKey(.cheapText, provider: .openRouter),
                          SubagentModelLanes.storageKey(.cheapVision, provider: .openAICompatible),

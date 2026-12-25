@@ -63,6 +63,13 @@ protocol PhoneLinkCarriers: AnyObject {
     /// two is the one taken.
     func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
                          deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult
+    /// Handle a numbered assistant operation only. Check the original
+    /// validity at commit and keep blocking work off the actor. For a live
+    /// enrollment use request.service and request.context, and await
+    /// outcome.publishOnce() here before returning request.receipt(outcome.result).
+    /// A lost grant does not change a committed public outcome. Throw if
+    /// the outcome is unknown. Never turn a write error into a refusal.
+    func runPhoneOperation(_ request: PhoneOperationRequest) async throws -> PhoneOperationReceipt
     /// Stage S9a: runs a phone's `key_add`, `key_replace`, `server_save`
     /// or `server_check` and says what its `provider_result` is. Nothing of
     /// the request (its key) is kept: only the result's code and masked
@@ -85,9 +92,15 @@ protocol PhoneLinkCarriers: AnyObject {
     /// retries and parking). Called after the attempt was recorded; the
     /// text already carries its mark.
     func handPhoneFallback(_ text: String)
+    /// "Reset phone link" on the first assistant is for the whole computer:
+    /// the same reset here, now. Also finishes one that was cut off. False: not done, and it is asked again.
+    func resetWithComputer(_ link: PhoneLinkService) -> Bool
 }
 
 extension PhoneLinkCarriers {
+    func resetWithComputer(_ link: PhoneLinkService) -> Bool {
+        PhoneLinkEpoch.writeFresh(directory: link.dataDirectory) == .written && link.reset() == .taken
+    }
     func savePhoneCarrierReportingFirst(id: String, text: String, itemID: String, device: String) async -> (outcome: CarrierOutcome, first: Bool) {
         await savePhoneCarrierReportingFirst(id: id, text: text)
     }
@@ -114,6 +127,9 @@ extension PhoneLinkCarriers {
     func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult {
         .refused(PhoneLinkService.unsupportedCode)
     }
+    func runPhoneOperation(_ request: PhoneOperationRequest) async throws -> PhoneOperationReceipt {
+        try request.unavailable()
+    }
 }
 
 /// Stage S8 (Codex round 1, R2): whether a phone's request still has the
@@ -127,10 +143,41 @@ extension PhoneLinkCarriers {
 final class PhoneRequestValidity: @unchecked Sendable {
     private let lock = NSLock()
     private var revoked = false
-    func revoke() { lock.lock(); revoked = true; lock.unlock() }
-    var isValid: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !revoked
+    private let permission: PhonePermission?
+    init(permission: PhonePermission? = nil) { self.permission = permission }
+
+    /// Ends with either of the two, and like them only on a real no.
+    convenience init(_ lifetime: PhoneRequestValidity, with transport: PhoneRequestValidity) {
+        self.init(permission: PhonePermission(handoff: { commit in
+            guard lifetime.isValid, transport.isValid, lifetime.isValid else { return false }
+            commit()
+            return true
+        }, look: { try lifetime.look() && transport.look() && lifetime.look() }))
+    }
+
+    func revoke() { lock.withLock { revoked = true } }
+    var isRevoked: Bool { lock.withLock { revoked } }
+    /// False while a lock is busy, but only a real no is permanent.
+    var isValid: Bool { (try? look()) ?? false }
+    /// True on a real no only, not while a lock is busy.
+    var isDenied: Bool { (try? look()) == false }
+
+    /// One look. Throws while a lock is only busy, which is no answer.
+    fileprivate func look() throws -> Bool {
+        if isRevoked { return false }
+        if let permission, try !permission.look() { revoke() }
+        return !isRevoked
+    }
+
+    /// Waits out a lock that is only busy. Never while holding one.
+    @MainActor func settled() async -> Bool {
+        if let now = try? look() { return now }
+        return await Task.detached { self.waited() }.value
+    }
+
+    /// The same, on a worker only.
+    fileprivate func waited() -> Bool {
+        (try? AssistantChanges.wait(seconds: 2) { try look() }) ?? false
     }
 
     struct Revoked: Error, CustomStringConvertible {
@@ -154,12 +201,313 @@ struct PhoneRequestContext: Sendable, Equatable {
     let wipeGeneration: Int64
     /// Revoked when that authority ends (Codex round 1, R2).
     let validity: PhoneRequestValidity
+    // Only the dispatcher can attach this identity. Reconstructing the
+    // value, even with a borrowed validity, does not copy the registration.
+    fileprivate weak var inquiry: PhoneInquiry?
+    fileprivate weak var enrollment: PhoneRequestValidity?
+    fileprivate weak var picker: PhonePickerRegistration?
+
+    init(device: LinkPublicKey, requestID: String, pairingGeneration: Int64,
+         wipeGeneration: Int64, validity: PhoneRequestValidity) {
+        self.device = device
+        self.requestID = requestID
+        self.pairingGeneration = pairingGeneration
+        self.wipeGeneration = wipeGeneration
+        self.validity = validity
+    }
+
     /// Where its follow-up notices go: the app chat.
     var address: ChannelAddress { PhoneLinkService.address }
 
     static func == (one: PhoneRequestContext, other: PhoneRequestContext) -> Bool {
         one.device.hex == other.device.hex && one.requestID == other.requestID
             && one.pairingGeneration == other.pairingGeneration && one.wipeGeneration == other.wipeGeneration
+    }
+}
+
+/// One live discovery callback. Capture once, pass lifetime to workers,
+/// and check this same registration again on the actor after each wait.
+/// The token alone proves neither membership nor manager admission.
+final class PhoneInquiry: Sendable {
+    let assistant: LinkPublicKey
+    let device: LinkDevice
+    var association: LinkAssociation? { device.association }
+    let extra: PhoneExtraPicker.Pin?
+    @MainActor final class Delivery {
+        nonisolated init() {}
+        var permission: PhonePermission?
+    }
+    let delivery = Delivery()
+    let pickerLaunch: PhoneOperationActivation.Launch
+    let lifetime: PhoneRequestValidity
+    let transport: PhonePermission
+    fileprivate let message: ControlMessage
+    fileprivate let epoch: Int
+    fileprivate let wipe: Int64
+
+    fileprivate init(service: PhoneLinkService, message: ControlMessage, epoch: Int, assistant: LinkPublicKey,
+                     device: LinkDevice, extra: PhoneExtraPicker.Pin?, context: PhoneRequestContext,
+                     connection: PhoneRequestValidity, route: PhoneRequestValidity,
+                     admission: LiveRename.Admission.Ticket?, pickerLaunch: PhoneOperationActivation.Launch) {
+        self.assistant = assistant
+        self.device = device
+        self.extra = extra
+        self.pickerLaunch = pickerLaunch
+        self.message = message
+        self.epoch = epoch
+        wipe = context.wipeGeneration
+        // Never call validity.isValid here. It can take membership locks.
+        // All three revocations are monotonic and read one lock at a time.
+        transport = PhonePermission(check: {
+            [weak service, weak validity = context.validity, weak connection, weak route] in
+            service != nil && validity?.isRevoked == false && connection?.isRevoked == false &&
+                route?.isRevoked == false && admission?.current != false
+        })
+        lifetime = PhoneRequestValidity(permission: transport)
+    }
+
+    @MainActor
+    func isCurrent(in service: PhoneLinkService, for message: ControlMessage,
+                   context: PhoneRequestContext, carriers: PhoneLinkCarriers) -> Bool {
+        context.inquiry === self && service.registeredInquiry(message, context: context, carriers: carriers) === self &&
+            pickerLaunch.current
+    }
+}
+
+/// Additional vetoes for an ordinary main callback. The dispatcher alone
+/// owns the submission, transport and task. A session is never a grant.
+struct PhoneEnrollmentSession: Sendable {
+    let device: LinkDevice
+    let epoch: Int
+    let connection: PhoneRequestValidity
+    let route: PhoneRequestValidity
+    let expires: LinkTime
+    let launch: PhoneOperationActivation.Launch
+
+    func connected(at now: LinkTime) -> Bool {
+        now <= expires && connection.isValid && route.isValid && launch.current
+    }
+
+    static func sameSubmission(_ operation: AssistantOperation, original: AssistantOperation,
+                               context: PhoneRequestContext, validity: PhoneRequestValidity,
+                               id: String, device: String, pairing: Int64, wipe: Int64) -> Bool {
+        context.validity === validity && context.device.hex == device && context.pairingGeneration == pairing &&
+            context.wipeGeneration == wipe && LinkText.same(id, context.requestID) &&
+            operation.json.encoded().utf8.elementsEqual(original.json.encoded().utf8)
+    }
+
+    func matches(_ phone: LinkDevice, context: PhoneRequestContext, epoch: Int,
+                 connection: PhoneRequestValidity?, route: PhoneRequestValidity?) -> Bool {
+        self.epoch == epoch && self.connection === connection && self.route === route &&
+            device.association == nil && phone.association == nil &&
+            phone.key == device.key && phone.key == context.device && phone.pairedAt == device.pairedAt &&
+            phone.pairingGeneration == device.pairingGeneration && phone.pairingGeneration == context.pairingGeneration &&
+            phone.wipeAcknowledged == device.wipeAcknowledged && phone.wipeAcknowledged == context.wipeGeneration
+    }
+}
+
+/// Only the Link that accepted the numbered item can issue this identity.
+/// Workers can lose permission independently of the transport's obligation
+/// to finish the receipt. No membership or settings readers in lifetime.
+@MainActor
+final class PhonePickerRegistration {
+    let pickerLaunch: PhoneOperationActivation.Launch
+    let extra: PhoneExtraPicker.Pin?
+    fileprivate weak var carrier: PhoneLinkCarriers?
+    fileprivate weak var writer: SettingsWriter?
+    fileprivate let epoch: Int
+    fileprivate let assistant: LinkPublicKey
+    fileprivate let device: LinkDevice
+    fileprivate let receipt: ReceiptKey
+    fileprivate let body: Data
+    fileprivate weak var transport: PhoneRequestValidity?
+    fileprivate weak var connection: PhoneRequestValidity?
+    fileprivate weak var route: PhoneRequestValidity?
+    fileprivate let validity: PhoneRequestValidity
+    nonisolated let lifetime: PhoneRequestValidity
+    private let barrier: Barrier
+    private let routingGeneration: Int?
+    private let settingsStamp: String?
+    private var token: SettingsCommitGate.Token?
+    private weak var invocation: PhonePickerWrite?
+    private var needsBarrier = false
+    private var barrierTask: Int?
+    fileprivate var running = false
+
+    // The writer uses child tasks for preparation, the barrier and the
+    // locked decision. Only descendants of this callback can cross it.
+    @TaskLocal fileprivate static var callback: PhonePickerRegistration?
+
+    /// beginBrowserSettingsMutation synchronously raises isRestoringMind,
+    /// then browserSettingsMutation. Each observer calls the service just
+    /// BEFORE advancing renameAdmission. Account for exactly those two
+    /// advances. A close/reopen or writer replacement cannot be absorbed.
+    private final class Barrier: @unchecked Sendable {
+        private let lock = NSLock()
+        private let ticket: LiveRename.Admission.Ticket?
+        private var advances: UInt64 = 0
+        private weak var caller: PhoneRequestValidity?
+
+        init(_ writer: SettingsWriter?) { ticket = writer?.renameAdmission.ticket() }
+
+        func attach(_ validity: PhoneRequestValidity) {
+            lock.withLock { caller = validity }
+        }
+
+        var current: Bool {
+            let (validity, offset) = lock.withLock { (caller, advances) }
+            guard validity?.isRevoked == false else { return false }
+            guard let ticket else { return true }
+            return ticket.admission.ticket().generation == ticket.generation &+ offset
+        }
+
+        var raised: Bool { lock.withLock { advances == 2 } }
+
+        func advance(second: Bool) -> Bool {
+            guard ticket != nil, current else { return false }
+            return lock.withLock {
+                guard advances == (second ? 1 : 0) else { return false }
+                advances += 1
+                return true
+            }
+        }
+    }
+
+    fileprivate init(carrier: PhoneLinkCarriers, writer: SettingsWriter?, epoch: Int,
+                     assistant: LinkPublicKey, device: LinkDevice, receipt: ReceiptKey,
+                     operation: AssistantOperation, transport: PhoneRequestValidity,
+                     connection: PhoneRequestValidity, route: PhoneRequestValidity,
+                     pickerLaunch: PhoneOperationActivation.Launch, extra: PhoneExtraPicker.Pin?) {
+        self.extra = extra
+        self.pickerLaunch = pickerLaunch
+        self.carrier = carrier
+        self.writer = writer
+        let manager = carrier as? ConversationManager
+        routingGeneration = manager?.modelRoutingGeneration
+        settingsStamp = manager?.serviceConfigStamp
+        self.epoch = epoch
+        self.assistant = assistant
+        self.device = device
+        self.receipt = receipt
+        self.transport = transport
+        self.connection = connection
+        self.route = route
+        body = Data(operation.json.encoded().utf8)
+        let barrier = Barrier(writer)
+        self.barrier = barrier
+        let lifetime = PhoneRequestValidity(permission: PhonePermission(check: {
+            [weak transport, weak connection, weak route] in
+            transport?.isRevoked == false && connection?.isRevoked == false &&
+                route?.isRevoked == false && barrier.current && !HostExitPlan.closing
+        }))
+        self.lifetime = lifetime
+        // The operation guard also checks this at each reservation rename.
+        validity = PhoneRequestValidity(lifetime, with: transport)
+        barrier.attach(validity)
+    }
+
+    fileprivate func invalidate() {
+        if Self.callback === self, running, token != nil, let writer, needsBarrier, let invocation,
+           !invocation.cancelled.isRevoked, !lifetime.isRevoked,
+           let manager = carrier as? ConversationManager, manager.isRestoringMind,
+           manager.pickerAdmissionOpen, manager.settingsWriterStorage === writer, writer.host === manager,
+           writer.gate.isHeld, !writer.gate.holderInDurablePhase,
+           writer.gate.tokenHeldByCurrentTask == nil,
+           writer.gate.queued == 0, writer.gate.admissionClosedReason == nil,
+           let task = SettingsCommitGate.currentTaskKey(), !Task.isCancelled,
+           barrierTask == nil || barrierTask == task,
+           barrier.advance(second: manager.browserSettingsMutation) {
+            barrierTask = task
+            return
+        }
+        lifetime.revoke()
+    }
+
+    fileprivate func admits(_ manager: ConversationManager, underBarrier: Bool) -> Bool {
+        guard let writer, manager.settingsWriterStorage === writer, writer.host === manager,
+              SettingsClient.inProcessWriter === writer, writer.gate.admissionClosedReason == nil,
+              writer.gate.queued == 0, manager.pickerAdmissionOpen,
+              manager.browserSettingsMutation == underBarrier, manager.isRestoringMind == underBarrier,
+              barrierTask == nil || barrier.raised,
+              !underBarrier || (barrier.raised && invocation != nil && writer.gate.isHeld) else { return false }
+        // The acquiring task binds the token on the first writer check.
+        // Until then a different settings holder or intervening reload
+        // ends this callback. The writer's own reconciliation comes later.
+        if token == nil {
+            return (!writer.gate.isHeld || (Self.callback === self && writer.gate.tokenHeldByCurrentTask != nil))
+                && manager.modelRoutingGeneration == routingGeneration && manager.serviceConfigStamp == settingsStamp
+        }
+        return writer.gate.isHeld
+    }
+
+    func bind(_ writer: SettingsWriter) -> Bool {
+        guard Self.callback === self, self.writer === writer, let manager = carrier as? ConversationManager,
+              writer.host === manager, running, lifetime.isValid,
+              let held = writer.gate.tokenHeldByCurrentTask, token == nil || token == held else { return false }
+        token = held
+        return true
+    }
+
+    func owns(_ writer: SettingsWriter) -> Bool {
+        guard Self.callback === self, self.writer === writer, let token, writer.gate.isHeld else { return false }
+        if let held = writer.gate.tokenHeldByCurrentTask { return held == token }
+        return invocation != nil
+    }
+
+    // The first journal handoff runs on the acquiring task. The gate
+    // does not expose its token to children. Pin the private invocation
+    // here before any child can stage or make the locked decision.
+    func permits(_ write: PhonePickerWrite, underBarrier: Bool) -> Bool {
+        guard let writer, owns(writer), write.owner.access.phoneContext?.picker === self else { return false }
+        if let invocation {
+            return invocation === write && (!underBarrier || (needsBarrier && barrier.raised))
+        }
+        guard !underBarrier, !needsBarrier, writer.gate.tokenHeldByCurrentTask == token else { return false }
+        invocation = write
+        return true
+    }
+
+    // Only the writer's locked, write-free decision can request this
+    // transition. The second pass must be the same invocation.
+    func expectBarrier(for write: PhonePickerWrite) {
+        guard invocation === write, !barrier.raised else { return }
+        needsBarrier = true
+    }
+}
+
+extension ConversationManager {
+    // Shared by Link intake and the standalone picker read. The reader
+    // checks its own writer token separately after admission.
+    var pickerAdmissionOpen: Bool {
+        !enrollmentPending && assistantsMenuOperations == 0 && mainWorkObstacle == nil
+    }
+
+    // The active discovery slot itself counts as enrollmentPending. Only
+    // the initial admission can require an empty slot and an idle writer.
+    var mainEnrollmentReady: Bool {
+        MemberEntry.current != nil && upgradeMonitorTask?.isCancelled == false &&
+            mainWorkObstacle == nil && phonePickerRuntimeReady && directoryActivity.admitted
+    }
+
+    /// Why the first assistant can't answer a question about the assistants
+    /// just now, nil when it can. Reading the list needs no more than this:
+    /// an update check, a delivery or an archive at work don't touch it. The
+    /// name goes into the log when a phone gets no list.
+    var mainWorkObstacle: String? {
+        if !isPolling { return "not started" }
+        if !startupRecoveryDone { return "still starting" }
+        if runMode != .full { return "no AI provider" }
+        if !phoneIntakeIsOpen { return "phone intake closed" }
+        if admissionPaused || upgradeParkedFor != nil { return "paused for an update" }
+        if ordinaryUpgradeRunning || upgradeExecution != nil || upgradeRepairTask != nil ||
+            publicationCancellation != nil { return "update running" }
+        if archiveExitPending || upgradeWorkerClosing || upgradeShutdown.exiting || upgradeMonitorTask?.isCancelled == true ||
+            HostQuit.shared.accepted || HostQuit.shared.sealed || HostExitPlan.closing { return "stopping" }
+        if botSwitchCutoverInProgress { return "bot switch" }
+        if mainIdentityRequest != nil { return "phone key being made" }
+        if settingsApplyTask != nil { return "settings being applied" }
+        if mindHistorySwapInProgress || memoryReplacementLock != nil { return "memory being replaced" }
+        return nil
     }
 }
 
@@ -291,6 +639,8 @@ final class PhoneLinkService: ChatChannel {
         var blobTiming = BlossomClient.Timing()
         /// Set by `phoneLinkProductionConfiguration` only.
         var production = false
+        var mainMembership: PhoneMainMembership?
+        var extraMembership: PhoneExtraMembership?
         /// Stage S11: where pings go. By default nowhere (a test or a lab
         /// can never reach a push service on the network); production
         /// takes `PhoneDelivery.pushChoice` (the release's Worker, or the
@@ -385,10 +735,93 @@ final class PhoneLinkService: ChatChannel {
     private let loop: EventLoop
     private let clock: PhoneLinkClock
     private let configuration: Configuration
+    private let publisher: PhoneMainMembership?
+    private let membership: PhoneExtraMembership?
+    private var authority: PhoneAuthorityScope?
+    private var interrupted: Set<String> = []
+
+    private func deciding<T>(_ body: () -> T) -> T {
+        let scope = authority
+        scope?.begin()
+        defer { scope?.end() }
+        return body()
+    }
+
+    /// The phones of the link, from one look at the first assistant's list.
+    /// `unchecked`: the inherited ones while that list is being written or
+    /// cannot be read. That is no "no": they get nothing now, and nothing
+    /// of theirs is given up. Empty as soon as the list can be read; a
+    /// phone it does not name is then in neither.
+    private func phones(_ link: AssistantLink) -> (allowed: [LinkDevice], unchecked: [LinkDevice]) {
+        deciding {
+            let inherited = link.delegatedDevices
+            return (link.devices, inherited.isEmpty || authority?.view() != nil ? [] : inherited)
+        }
+    }
+
+    /// One phone, by its key and pairing. Not known while it cannot be
+    /// checked.
+    func phone(_ key: String, pairing: Int64) -> HostStored<LinkDevice> {
+        guard started, usable(), let link = machine else { return .notKnown }
+        let now = phones(link)
+        func same(_ device: LinkDevice) -> Bool { device.key.hex == key && device.pairingGeneration == pairing }
+        if let device = now.allowed.first(where: same) { return .value(device) }
+        return now.unchecked.contains(where: same) ? .notKnown : .absent
+    }
+
+    /// For work that can wait a moment: until the phones can be checked, 2 s
+    /// at most.
+    private func waitUntilChecked() async {
+        for _ in 0..<40 {
+            guard started, let link = machine, !phones(link).unchecked.isEmpty else { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// While the first assistant's list is being written, a message of a
+    /// phone it let in would be refused like a stranger's. That takes an
+    /// instant, so the message waits, 2 s at most. It is opened with the
+    /// very look that found the list free: right after it the next one may
+    /// be writing.
+    private func take(_ event: RelaySetEvent, from source: RelaySet, route: PhoneRequestValidity?) async {
+        guard case .wrap = event else { return handle(event, from: source, route: route) }
+        for look in 0...40 {
+            let done: Bool = deciding {
+                if look < 40, !Task.isCancelled, started, let link = machine, !phones(link).unchecked.isEmpty,
+                   authority?.busy == true { return false }
+                handle(event, from: source, route: route)
+                return true
+            }
+            if done { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    private func admitted(_ item: LinkInboundItem, epoch mine: Int, claim: Bool = false) -> Bool {
+        deciding {
+            guard started, mine == epoch, usable(), let link = machine,
+                  let device = link.devices.first(where: { $0.key == item.device }),
+                  link.isAuthorized(item.device, pairing: device.pairingGeneration) else {
+                if mine == epoch { interrupted.insert(item.device.hex) }
+                return false
+            }
+            if claim { handing = true }
+            return true
+        }
+    }
     private weak var carriers: PhoneLinkCarriers?
 
     private var secret: LinkSecretKey?
-    private var machine: AssistantLink?
+    private var machine: AssistantLink? {
+        didSet { grantTransition?.revoke() }
+    }
+    private var grantTransition: PhoneRequestValidity? {
+        didSet { if grantTransition != nil { invalidatePhoneAdmissions() } }
+    }
+    /// Where a test can step into a grant: this link was looked at, both
+    /// sides agreed on it, it is about to be made, it is saved, it is made.
+    enum GrantMoment { case looked, agreed, prepared, saved, made }
+    var grantStepForTesting: (@MainActor (GrantMoment) async -> Void)?
     private var intake = LinkIntake()
     private var entropy = SystemEntropy()
     private var set: RelaySet?
@@ -407,13 +840,17 @@ final class PhoneLinkService: ChatChannel {
     private var restartCandidates: [UpgradeAuthority] = []
     private var started = false
     private var epoch = 0
-    private var pause: Pause? = .stopped
+    private var pause: Pause? = .stopped {
+        didSet { if pause != nil { invalidatePhoneAdmissions() } }
+    }
     /// The saves that had reported a failure when the link was last
     /// recovered from its files.
     private var failuresSeen = 0
     /// Something happened that only a recovery from the files can account
     /// for (an outcome that could not be given to the link).
-    private var recoverSoon = false
+    private var recoverSoon = false {
+        didSet { if recoverSoon { invalidatePhoneAdmissions() } }
+    }
     /// Texts handed on by the link and not yet given to the inbound core.
     private var waiting: [LinkInboundItem] = []
     private var draining = false
@@ -424,12 +861,16 @@ final class PhoneLinkService: ChatChannel {
     private struct Scope: Equatable {
         var wipe: Int64
         var audience: [String: Int64]
+        let delegated: Set<String>
 
-        init(_ link: AssistantLink) {
+        init(_ link: AssistantLink, _ phones: (allowed: [LinkDevice], unchecked: [LinkDevice])) {
             wipe = link.wipeGeneration
+            delegated = Set(link.delegatedAssociations.map { $0.device.hex })
             audience = [:]
-            for device in link.devices { audience[device.key.hex] = device.pairingGeneration }
+            for device in phones.allowed + phones.unchecked { audience[device.key.hex] = device.pairingGeneration }
         }
+
+        func names(_ device: LinkDevice) -> Bool { audience[device.key.hex] == device.pairingGeneration }
 
         /// The phones of `link` this scope still names (Codex S10 round 1,
         /// R1): see `PhoneLinkService.stillScoped`.
@@ -479,7 +920,14 @@ final class PhoneLinkService: ChatChannel {
         /// written as ONE entry (one id, one supervision record).
         var devices: [LinkPublicKey]? = nil
         var update: UpdateText? = nil
+
+        func isFor(_ key: LinkPublicKey) -> Bool {
+            if let only { return LinkText.same(only.hex, key.hex) }
+            return devices?.contains { LinkText.same($0.hex, key.hex) } ?? true
+        }
     }
+
+    private func scope(_ link: AssistantLink) -> Scope { Scope(link, phones(link)) }
 
     /// A send whose own save reported a failure while the files could not
     /// be read back: decided by the next recovery that ends usable, from
@@ -538,19 +986,57 @@ final class PhoneLinkService: ChatChannel {
     private var boundNoticesRefused = 0
     /// Durable notices not written now and left to their caller (C3).
     private var boundNoticesDeferred = 0
+    @MainActor private final class MainEnrollment {
+        let session: PhoneEnrollmentSession
+        let delivery: PhonePermission
+        let pin: PhoneOperationActivation.Enrollment
+        var task: Int?
+
+        init(_ session: PhoneEnrollmentSession, delivery: PhonePermission, pin: PhoneOperationActivation.Enrollment) {
+            self.session = session
+            self.delivery = delivery
+            self.pin = pin
+        }
+    }
+
     /// The requests in flight and the authority each was admitted under:
     /// device key → (pairing generation, its validity). Revoked when the
     /// device leaves or is paired again, and all of them at a stop, a
     /// recovery or a wipe (Codex round 1, R2).
-    private var liveRequests: [(device: String, pairing: Int64, validity: PhoneRequestValidity)] = []
+    private var liveRequests: [(device: String, pairing: Int64, validity: PhoneRequestValidity,
+                                enrollment: AssistantOperation?, id: String, connection: PhoneRequestValidity?,
+                                route: PhoneRequestValidity?, inquiry: PhoneInquiry?,
+                                submission: (ReceiptKey, PhoneRequestValidity)?, picker: PhonePickerRegistration?,
+                                mainEnrollment: MainEnrollment?)] = []
+    private var enrollmentConnections: [String: PhoneRequestValidity] = [:]
     private var requestsRevoked = 0
 
+    /// Also call synchronously when detaching or closing manager admission,
+    /// even if the same owner can be reattached before a callback resumes.
+    /// The original state response and command handlers retain their rules.
+    func invalidateInquiries() {
+        for entry in liveRequests { entry.inquiry?.lifetime.revoke() }
+    }
+
+    // These tokens are separate from Link receipt validity. A refused operation
+    // must still settle, and a state inquiry can still return legacy lines.
+    func invalidatePhoneAdmissions() {
+        invalidateInquiries()
+        for entry in liveRequests {
+            entry.submission?.1.revoke()
+            entry.picker?.invalidate()
+        }
+    }
+
     private func revokeRequests(_ which: (String, Int64) -> Bool) {
-        for entry in liveRequests where which(entry.device, entry.pairing) && entry.validity.isValid {
+        for entry in liveRequests where which(entry.device, entry.pairing) {
+            entry.inquiry?.lifetime.revoke()
+            entry.submission?.1.revoke()
+            entry.picker?.lifetime.revoke()
             entry.validity.revoke()
             requestsRevoked += 1
         }
-        liveRequests.removeAll { !$0.validity.isValid }
+        liveRequests.removeAll { which($0.device, $0.pairing) }
     }
     /// (Stage S7.) When each paired phone was last heard in this run.
     /// Memory only: what `/status` calls "connected". A recovery from the
@@ -594,15 +1080,22 @@ final class PhoneLinkService: ChatChannel {
 
     init(
         disk: PhoneLinkDisk, keys: PhoneLinkKeyStore, loop: EventLoop, clock: PhoneLinkClock,
-        configuration: Configuration = Configuration(), carriers: PhoneLinkCarriers
+        configuration: Configuration = Configuration(), carriers: PhoneLinkCarriers, confirmedEmpty: Bool = false
     ) {
         self.disk = disk
         self.keys = keys
         self.loop = loop
         self.clock = clock
         self.configuration = configuration
+        if configuration.production {
+            publisher = AssistantProfile.isDefault && disk.directory.path == StoragePaths.dataRoot.path ? .live : nil
+            membership = PhoneExtraMembership.live(directory: disk.directory)
+        } else {
+            publisher = configuration.mainMembership
+            membership = configuration.extraMembership
+        }
         self.carriers = carriers
-        blobs = PhoneBlobs(directory: disk.directory)
+        blobs = PhoneBlobs(directory: disk.directory, confirmedEmpty: confirmedEmpty)
         delivery = PhoneDeliverySupervisor(files: PhoneSideFiles(directory: disk.directory), rules: configuration.delivery)
         if configuration.production { Self.productionLock.withLock { Self.productionLinks += 1 } }
     }
@@ -649,6 +1142,26 @@ final class PhoneLinkService: ChatChannel {
         return client
     }
 
+    private func permission(for key: LinkPublicKey) -> PhonePermission? {
+        deciding {
+            guard started, usable(), let link = machine, let scope = authority,
+                  let device = link.devices.first(where: { $0.key == key }) else { return PhonePermission(check: { false }) }
+            return scope.permission(device, wipe: link.wipeGeneration)
+        }
+    }
+
+    private func uploadPermission(_ recipients: [LinkPublicKey], sender: LinkPublicKey? = nil) -> PhonePermission? {
+        guard membership != nil else { return nil }
+        return deciding {
+            let origin = sender.flatMap { permission(for: $0) }
+            let checks = recipients.compactMap { permission(for: $0) }
+            let independent = checks.count < recipients.count
+            return PhonePermission(check: {
+                origin?.allows() != false && (independent || checks.contains(where: { $0.allows() }))
+            })
+        }
+    }
+
     /// The hosts a file goes to: the configured ones in a test, else the
     /// user's own first, then the default list. Nil when the user's list
     /// cannot be read.
@@ -663,9 +1176,13 @@ final class PhoneLinkService: ChatChannel {
     /// first) and only then are relays dialled. Nothing is awaited.
     func start() {
         started = true
+        revive()
+        startTicker()
+    }
+
+    private func startTicker() {
         ticker?.cancel()
         ticker = nil
-        revive()
         let nanoseconds = UInt64(max(configuration.tickMilliseconds, 10)) * 1_000_000
         ticker = Task { [weak self] in
             while true {
@@ -685,6 +1202,7 @@ final class PhoneLinkService: ChatChannel {
     /// memory of a link that ends here: it is dropped and counted, so a
     /// later start of this instance sends only what the files hold.
     func stop() async {
+        grantTransition?.revoke()
         started = false
         epoch += 1
         endMirrors()
@@ -692,6 +1210,7 @@ final class PhoneLinkService: ChatChannel {
         pause = .stopped
         ticker?.cancel()
         ticker = nil
+        workSaid = nil
         lostSends += held.count
         held = []
         // (Whether this one was written is what the file says.)
@@ -708,6 +1227,8 @@ final class PhoneLinkService: ChatChannel {
 
     /// The relay set this host has, if any, ends now and is let go.
     private func retire() {
+        for token in enrollmentConnections.values { token.revoke() }
+        enrollmentConnections.removeAll()
         guard let set else { return }
         self.set = nil
         pump = nil
@@ -737,9 +1258,11 @@ final class PhoneLinkService: ChatChannel {
         revokeRequests { _, _ in true }
         recoverSoon = false
         waiting = []
+        interrupted = []
         intake = LinkIntake()
         known = [:]
         machine = nil
+        authority = nil
         secret = nil
         // The number of the open offer is memory of the link that ends
         // here. The code the files hold now may be the one that number
@@ -749,29 +1272,49 @@ final class PhoneLinkService: ChatChannel {
         // the open one; a code that is still good stays good until it is
         // used, runs out or is replaced.
         openOffer = 0
+        // This assistant's own reset was cut off (a crash, a power cut): it
+        // is finished first. Asked whenever the key is read, so a key that
+        // could not be read at the start does not let the old phones in.
+        let stored = keys.load()
+        var cutOff = false
+        if case .value(let key) = stored { cutOff = publisher?.resetWasCutOff(key.publicKey) == true }
+        // Until it is done this assistant connects to no phone.
+        if computerWasReset || cutOff {
+            if carriers?.resetWithComputer(self) != true { pause = .failedSave }
+            return nil
+        }
         let failures = disk.failedSaves
         let key: LinkSecretKey
-        switch keys.load() {
+        switch stored {
         case .absent:
             pause = .noKey
             return nil
         case .unreadable:
             pause = .keyUnreadable
             return nil
-        case .value(let stored):
-            key = stored
+        case .value(let value):
+            key = value
         }
         secret = key
         guard relayAddresses() != nil else {
             pause = .relaysUnreadable
             return nil
         }
-        var link = AssistantLink(assistant: key.publicKey, storage: PhoneLinkStorage(disk: disk))
+        refreshMembership(key: key.publicKey)
+        let scope = PhoneAuthorityScope(source: membership, key: key.publicKey)
+        authority = scope
+        scope.begin()
+        defer { scope.end() }
+        let storage = PhoneLinkStorage(disk: disk, publisher: publisher, publicKey: key.publicKey,
+                                       observer: membership == nil ? nil : scope)
+        var link = AssistantLink(assistant: key.publicKey, storage: storage, authority: { scope.resolve() })
         var receiptsAbsent = false
         if case .absent = disk.read(LinkFile.receipts.rawValue) { receiptsAbsent = true }
         // Receipt recovery before anything else (plan §4.7 item 11): every
         // unsettled item's carrier is looked up in the assistant's stores.
         let lookups = link.beginRecovery()
+        let recoveredKeys = Set(link.devices.map { $0.key.hex })
+        interrupted = Set(link.delegatedAssociations.map { $0.device.hex }).subtracting(recoveredKeys)
         // (0.2.80, C.0) Phones without their receipts document lose the
         // continuity of their numbering: recorded before the empty document
         // `finishRecovery` writes replaces that evidence. A record that
@@ -797,10 +1340,12 @@ final class PhoneLinkService: ChatChannel {
         recoveries += 1
         // (Stage S11) The supervisor's files, read again with the link's.
         delivery.load()
-        bindKept(to: link)
+        guard retireRemoved() else { return nil }
+        guard let ready = machine else { return nil }
+        bindKept(to: ready)
         plug()
         run(effects)
-        return link
+        return ready
     }
 
     /// In the step of a recovery that ended usable, from the link as
@@ -809,7 +1354,7 @@ final class PhoneLinkService: ChatChannel {
     /// every text kept while the files were not known learns what it is
     /// for. Memory only; nothing is written here.
     private func bindKept(to link: AssistantLink) {
-        let scope = Scope(link)
+        let scope = self.scope(link)
         for index in held.indices where held[index].scope == nil { held[index].scope = scope }
         guard let pending = undetermined else { return }
         undetermined = nil
@@ -844,13 +1389,16 @@ final class PhoneLinkService: ChatChannel {
     /// Makes the relay set when there is something to hear and none yet.
     /// Lazy start: with nothing paired, no pairing open and no removed
     /// phone left to tell, no relay is dialled.
-    private func plug() {
+    private func plug(enrollmentRelays: [String]? = nil) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard set == nil, pause == nil, let secret, let link = machine else { return }
-        guard hasSomethingToHear(link) else { return }
+        guard enrollmentRelays != nil || hasSomethingToHear(link) else { return }
         // (Stage S11) The list, then the addresses it keeps for phones that
         // were told them (an announced change not acknowledged yet, a
         // removed phone still to be told).
-        let addresses = dialledAddresses()
+        let addresses = enrollmentRelays ?? dialledAddresses()
         let endpoints = addresses.compactMap(configuration.endpoint)
         guard !endpoints.isEmpty else { return }
         dialled = addresses
@@ -861,7 +1409,9 @@ final class PhoneLinkService: ChatChannel {
         relayCount = endpoints.count
         setsMade += 1
         pump = Task { [weak self] in
-            while let event = await made.next() { self?.handle(event, from: made) }
+            while let received = await made.nextReceived() {
+                await self?.take(received.event, from: made, route: received.route)
+            }
         }
         made.start()
     }
@@ -879,6 +1429,7 @@ final class PhoneLinkService: ChatChannel {
         pause = .failedSave
         if case .paused(let file)? = machine?.currentPhase { pause = .file(file) }
         epoch += 1
+        revokeRequests { _, _ in true }
         intake = LinkIntake()
         retire()
     }
@@ -915,7 +1466,8 @@ final class PhoneLinkService: ChatChannel {
     /// Posts a text, or keeps it. Taken: done. Not known: `post` kept it
     /// to be decided. Refused because the files are not known, or because
     /// a save failed and nothing was written: kept here, in order, with
-    /// what it is for (`Scope`), and written by a later `flush`. A text
+    /// what it is for (`Scope`), and written by a later `flush`. So is a
+    /// text for a phone that cannot be checked now (`phones`). A text
     /// never overtakes one that is kept: what is kept is tried first, and
     /// while any of it stays the new text joins it. What is kept is memory:
     /// at most 64 texts enter through `keep` (the oldest gives way and is
@@ -927,12 +1479,18 @@ final class PhoneLinkService: ChatChannel {
     /// caller's matter (a reply and a mid-turn answer are appended there
     /// before they are sent; a notice is not).
     private func deliver(_ text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, supervised: Bool = false) throws {
-        if hasKept { flush() }
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
+        let clear = !hasKept || flush()
         // What the text is for, looked at before the try (a failed try
         // that wrote nothing leaves it as it is).
-        let scope = usable() ? machine.map { Scope($0) } : nil
-        if hasKept {
+        let scope = usable() ? machine.map { self.scope($0) } : nil
+        let waits = scope != nil && machine.map { !phones($0).unchecked.isEmpty } == true
+        if hasKept || waits {
             keep(Kept(text: text, role: role, only: only, scope: scope, supervised: supervised))
+            // The phones that can be checked get it now.
+            if clear, waits { flush() }
             return
         }
         switch post(text, role: role, only: only, supervised: supervised) {
@@ -949,6 +1507,10 @@ final class PhoneLinkService: ChatChannel {
     /// ordinary channel send, only recovery can bind an unknown audience.
     func announceUpdate(_ text: String) {
         guard started else { return }
+        if usable(), let link = machine, !self.phones(link).unchecked.isEmpty {
+            keep(Kept(text: text, role: .assistant, only: nil, scope: self.scope(link), update: .ambient))
+            return
+        }
         guard let phones = pairedPhones(), let link = assistantPublicKeyHex else {
             keep(Kept(text: text, role: .assistant, only: nil, scope: nil, update: .ambient))
             return
@@ -964,13 +1526,18 @@ final class PhoneLinkService: ChatChannel {
     /// or the bounded FIFO. An ambiguous save never enters either retry.
     func postUpdate(_ text: String, to authority: UpgradeAuthority, availability: Bool = false,
                     durableResult: Bool = false) -> PhoneLinkOutcome {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return .refused(.stopped) }
         if hasKept { flush() }
-        let scope = usable() ? machine.map { Scope($0) } : nil
+        let scope = usable() ? machine.map { self.scope($0) } : nil
         if scope != nil {
             switch updateRecipientState(authority) {
             case .absent: return .refused(.noPhone)
-            case .notKnown: return .refused(durableResult ? .filesNotKnown : .noPhone)
+            case .notKnown:
+                if durableResult { return .refused(.filesNotKnown) }
+                guard let link = machine, !phones(link).unchecked.isEmpty else { return .refused(.noPhone) }
             case .value(let phone):
                 guard !hasKept else { break }
                 let result = post(text, only: phone.key, keepUndetermined: false, supervised: false)
@@ -997,7 +1564,9 @@ final class PhoneLinkService: ChatChannel {
             lostSends += 1
         }
         held.append(item)
-        recoverSoon = true
+        // (A phone that only cannot be checked needs no recovery: the next
+        // tick asks again.)
+        if !usable() || machine.map({ phones($0).unchecked.isEmpty }) != false { recoverSoon = true }
     }
 
     func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {
@@ -1041,17 +1610,22 @@ final class PhoneLinkService: ChatChannel {
             throw why
         }
         guard data.count <= BlossomClient.maximumFileBytes else { try refuse(.tooLarge) }
+        await waitUntilChecked()
         guard usable(), let link = machine, !link.devices.isEmpty, let hosts = blobHosts else { try refuse(.notNow) }
         // (Codex S10 round 1, R1.) Who the file is for is fixed now, before
         // the upload: the phones paired now, in this wipe generation. After
         // the upload the entry, its caption and a notice that names it go
         // only to those of them still paired under the same pairing, and
         // to none after a wipe.
-        let scope = Scope(link)
+        let scope = self.scope(link)
         func tell(_ text: String, role: LinkEnvelope.Role) {
+            let decision = authority
+            decision?.begin()
+            defer { decision?.end() }
             guard usable(), let now = machine else { return }
-            let still = scope.still(in: now)
-            if !still.isEmpty, still.count == now.devices.count {
+            let (allowed, unchecked) = phones(now)
+            let still = scope.still(in: now) + unchecked.filter(scope.names).map(\.key)
+            if !still.isEmpty, still.count == allowed.count + unchecked.count {
                 try? deliver(text, role: role, only: nil)
             } else {
                 for key in still { try? deliver(text, role: role, only: key) }
@@ -1070,7 +1644,13 @@ final class PhoneLinkService: ChatChannel {
         }
         let mid = LinkHex.encode(entropy.nextBytes(8))
         let mine = epoch
-        let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: blobClient, now: { self.clock.now().milliseconds })
+        var client = blobClient
+        client.permission = uploadPermission(scope.still(in: link))
+        let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: client, now: { self.clock.now().milliseconds })
+        await waitUntilChecked()
+        let decision = authority
+        decision?.begin()
+        defer { decision?.end() }
         let body: LinkEnvelope.Body
         switch sent {
         case .failure(.noHost): try refuseAfterUpload(.noHost)
@@ -1084,8 +1664,7 @@ final class PhoneLinkService: ChatChannel {
         // is not posted leaves its record: the tick deletes what reached a
         // host, since no entry holds it.)
         guard started, mine == epoch else { try refuseAfterUpload(.notNow) }
-        if hasKept { flush() }
-        guard !hasKept, usable(), var current = machine else { try refuseAfterUpload(.notNow) }
+        guard !hasKept || flush(), usable(), var current = machine else { try refuseAfterUpload(.notNow) }
         let recipients = scope.still(in: current)
         guard !recipients.isEmpty else {
             outdatedSends += 1
@@ -1121,10 +1700,11 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// Each paired phone's outgoing counter: a new entry moves the counter
-    /// of every phone it is for, in the entry's own commit.
+    /// of every phone it is for, in the entry's own commit. (Read from the
+    /// records: an inherited phone's too while it cannot be checked.)
     private func counters(_ link: AssistantLink) -> [String: Int64] {
         var out: [String: Int64] = [:]
-        for device in link.devices { out[device.key.hex] = device.counter }
+        for device in link.devices + link.delegatedDevices { out[device.key.hex] = device.counter }
         return out
     }
 
@@ -1149,10 +1729,20 @@ final class PhoneLinkService: ChatChannel {
         _ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil, typedOn: LinkPublicKey? = nil,
         keepUndetermined: Bool = true, supervised: Bool = false, devices: [LinkPublicKey]? = nil
     ) -> PhoneLinkOutcome {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
         let before = counters(link)
-        let scope = Scope(link)
+        let unchecked = phones(link).unchecked
+        let scope = self.scope(link)
+        // One of its phones cannot be checked now. Not "no phone": the
+        // caller keeps the text.
+        if !unchecked.isEmpty {
+            let named = only.map { [$0] } ?? devices
+            guard let named, !unchecked.contains(where: { named.contains($0.key) }) else { return .refused(.filesNotKnown) }
+        }
         // A text for every phone with no phone paired (a reply to a phone
         // that was removed while its turn ran): refused for good and said,
         // not taken. The link writes no entry for nobody; nothing is kept
@@ -1211,49 +1801,85 @@ final class PhoneLinkService: ChatChannel {
     /// text kept before a wipe is not written after it, and a text for
     /// every phone is written only for the phones that were paired when
     /// it was kept (a phone paired since gets nothing from before its
-    /// pairing). The first that cannot be written ends the pass and stays.
+    /// pairing). The first that cannot be written ends the pass and stays
+    /// (false). What is for a phone that cannot be checked now stays in its
+    /// place, and what is for the others passes it.
     /// Called by the tick and by the channel's send; never by a recovery.
-    private func flush() {
+    @discardableResult
+    private func flush() -> Bool {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
+        var index = 0
         // (Not re-entered: `post` recovers without writing what is kept.)
-        while usable(), !held.isEmpty, let link = machine {
-            let next = held.removeFirst()
+        while usable(), index < held.count, let link = machine {
+            let next = held.remove(at: index)
             guard let scope = next.scope else {
                 // (Not reached: a recovery that ended usable said what
                 // every kept text is for. It waits for one.)
-                held.insert(next, at: 0)
+                held.insert(next, at: index)
                 recoverSoon = true
-                return
+                return false
             }
             guard scope.wipe == link.wipeGeneration else {
                 outdatedSends += 1
                 continue
             }
-            let paired = link.devices
-            let meant = paired.filter { scope.audience[$0.key.hex] == $0.pairingGeneration }
+            let (paired, unchecked) = phones(link)
+            if let sender = next.typedOn, scope.delegated.contains(sender.hex), !(paired + unchecked).contains(where: {
+                $0.key == sender && scope.names($0)
+            }) {
+                outdatedSends += 1
+                continue
+            }
+            let meant = paired.filter(scope.names)
+            let waiting = unchecked.filter(scope.names)
             if let update = next.update {
                 switch update {
                 case .ambient:
                     guard let identity = assistantPublicKeyHex else { continue }
                     let epoch = PhoneLinkEpoch.read()
-                    let entries = meant.filter { !$0.updatesUI }.map { phone -> Kept in
+                    let entries = (meant + waiting).filter { !$0.updatesUI }.map { phone -> Kept in
                         var entry = next
                         entry.update = .recipient(.phone(phone, link: identity, epoch: epoch, wipe: scope.wipe), availability: false)
                         return entry
                     }
-                    held.insert(contentsOf: entries, at: 0)
+                    held.insert(contentsOf: entries, at: index)
                 case .recipient(let authority, let availability):
-                    guard !(availability && HostUpdates.shared.current.managed),
-                          let device = updateRecipient(authority),
-                          meant.contains(where: { $0.key.hex == device.key.hex }) else { continue }
+                    guard !(availability && HostUpdates.shared.current.managed) else { continue }
+                    let recipient = updateRecipientState(authority)
+                    if case .notKnown = recipient, !waiting.isEmpty {
+                        held.insert(next, at: index)
+                        index += 1
+                        continue
+                    }
+                    guard let device = recipient.value, meant.contains(where: { $0.key.hex == device.key.hex }) else { continue }
                     switch post(next.text, only: device.key, keepUndetermined: false, supervised: false) {
                     case .refused(.filesNotKnown), .refused(.storage):
-                        held.insert(next, at: 0)
+                        held.insert(next, at: index)
                         recoverSoon = true
-                        return
+                        return false
                     case .refused: lostSends += 1
                     case .taken, .unknown: break
                     }
                 }
+                continue
+            }
+            let later = waiting.filter { next.isFor($0.key) }
+            if !later.isEmpty {
+                let now = meant.filter { next.isFor($0.key) }
+                guard !now.isEmpty else {
+                    held.insert(next, at: index)
+                    index += 1
+                    continue
+                }
+                // One entry for these now, the rest later. Supervised once,
+                // with the entry that is written first.
+                var first = next, rest = next
+                first.devices = now.map(\.key)
+                rest.devices = later.map(\.key)
+                rest.supervised = false
+                held.insert(contentsOf: [first, rest], at: index)
                 continue
             }
             if let only = next.only {
@@ -1271,10 +1897,10 @@ final class PhoneLinkService: ChatChannel {
                 if still.count != devices.count {
                     var narrowed = next
                     narrowed.devices = still
-                    held.insert(narrowed, at: 0)
+                    held.insert(narrowed, at: index)
                     continue
                 }
-            } else if meant.count != paired.count {
+            } else if meant.count != paired.count + unchecked.count {
                 // (Codex S11 round 1, R3) The phones it was for, not the
                 // phones paired since: ONE text for those phones (one
                 // entry, one id; supervised as one message).
@@ -1284,24 +1910,114 @@ final class PhoneLinkService: ChatChannel {
                 }
                 var narrowed = next
                 narrowed.devices = meant.map(\.key)
-                held.insert(narrowed, at: 0)
+                held.insert(narrowed, at: index)
                 continue
             }
             switch post(next.text, role: next.role, only: next.only, typedOn: next.typedOn, supervised: next.supervised, devices: next.devices) {
             case .taken, .unknown:
                 continue
             case .refused(.filesNotKnown), .refused(.storage):
-                held.insert(next, at: 0)
+                held.insert(next, at: index)
                 recoverSoon = true
-                return
+                return false
             case .refused:
                 // The link's own no.
                 lostSends += 1
             }
         }
+        return usable()
     }
 
     // MARK: Pairing, removal, wipe (no command in front of them in S5a)
+
+    /// Internal enrollment boundary. The owner of a provisioned extra
+    /// issues only against its existing key. The caller must pass the
+    /// current intent again at publication. Neither path logs an offer.
+    func issueGrant(_ association: LinkAssociation, name: String, defaultRelays: [String],
+                    current: () -> Bool) -> Result<PairingOffer, PhoneLinkRefusal> {
+        guard grantTransition == nil, started, usable(), var link = machine, let scope = authority,
+              carriers?.phonePairingIsAdmitted == true, current() else { return .failure(.filesNotKnown) }
+        scope.begin()
+        defer { scope.end() }
+        guard let view = scope.view(issuing: association, canBind: link.delegatedAssociations.isEmpty),
+              view.authority.allows(association), let saved = relayAddresses() else { return .failure(.filesNotKnown) }
+        let relays = saved.isEmpty ? defaultRelays : saved
+        guard !relays.isEmpty, relays.allSatisfy({ configuration.endpoint($0) != nil }) else { return .failure(.relays) }
+        if saved.isEmpty {
+            guard link.devices.isEmpty, link.delegatedAssociations.isEmpty else { return .failure(.relays) }
+            do { try disk.saveRelays(relays) } catch { suspendIfUnknown(); return .failure(.storage) }
+        }
+        guard current() else { return .failure(.offer) }
+        do {
+            let offer = try Self.issueGrant(&link, association, relays: relays, name: name, now: clock.now(), entropy: &entropy)
+            machine = link
+            openOffer = 0
+            guard usable(), current(), link.canPublish(offer, for: association, now: clock.now()) else {
+                cancelPairingOffer()
+                return .failure(.offer)
+            }
+            plug()
+            return .success(offer)
+        } catch {
+            machine = link
+            suspendIfUnknown()
+            return .failure(pause == nil ? .offer : .storage)
+        }
+    }
+
+    /// Only enqueue to the authenticated caller here. No I/O or suspension
+    /// in the handoff. A retry or a delayed delivery must re-enter here.
+    func publishGrant(_ offer: PairingOffer, for association: LinkAssociation,
+                      current: () -> Bool, enqueue: (PairingOffer) -> Void) -> Bool {
+        guard started, usable(), let scope = authority else { return false }
+        scope.begin()
+        defer { scope.end() }
+        guard scope.view()?.authority.allows(association) == true, current(),
+              started, usable(), authority === scope, let link = machine,
+              carriers?.phonePairingIsAdmitted == true, let saved = relayAddresses(), saved.count == offer.relays.count,
+              saved.compactMap({ configuration.endpoint($0)?.text }) == offer.relays else { return false }
+        return Self.publishGrant(link, offer, for: association, now: clock.now(), current: current, enqueue: enqueue)
+    }
+
+    nonisolated static func issueGrant(_ link: inout AssistantLink, _ association: LinkAssociation, relays: [String],
+                                       name: String, now: LinkTime, entropy: inout SystemEntropy) throws -> PairingOffer {
+        try link.startDelegatedPairing(association, relays: relays, name: name, now: now, entropy: &entropy)
+    }
+
+    nonisolated static func publishGrant(_ link: AssistantLink, _ offer: PairingOffer, for association: LinkAssociation,
+                                         now: LinkTime, current: () -> Bool, enqueue: (PairingOffer) -> Void) -> Bool {
+        guard current(), link.canPublish(offer, for: association, now: now) else { return false }
+        enqueue(offer)
+        return true
+    }
+
+    /// Quarantine on uncertainty. Only a journalled retirement of the
+    /// exact main pairing can consume the local pairing and issue a farewell.
+    private func retireRemoved() -> Bool {
+        guard var link = machine, !link.delegatedAssociations.isEmpty,
+              let view = authority?.view() else { return true }
+        let now = clock.now()
+        var effects: [AssistantEffect] = []
+        for association in link.delegatedAssociations {
+            guard let erase = view.removal(association, now: now) else { continue }
+            do {
+                effects += try link.unpair(association.device, erase: erase, now: now)
+                machine = link
+            } catch {
+                machine = link
+                suspendIfUnknown()
+                recoverSoon = true
+                return false
+            }
+        }
+        if !effects.isEmpty {
+            guard usable() else { return false }
+            reconcile()
+            plug()
+            run(effects)
+        }
+        return usable()
+    }
 
     /// Opens a pairing and returns the code a phone scans.
     ///
@@ -1319,6 +2035,10 @@ final class PhoneLinkService: ChatChannel {
     /// reported a failure), nor that an earlier offer has ended. Asking
     /// again is always safe (a new offer ends the former one).
     func pairingOffer(relays: [String], name: String) -> Result<String, PhoneLinkRefusal> {
+        guard grantTransition == nil else { return .failure(.busy) }
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return .failure(.stopped) }
         guard relays.allSatisfy({ configuration.endpoint($0) != nil }) else { return .failure(.relays) }
         var probe = SystemEntropy()
@@ -1349,7 +2069,7 @@ final class PhoneLinkService: ChatChannel {
         guard usable(), let before = machine, let saved = relayAddresses() else { return .failure(.filesNotKnown) }
         let moved = saved != relays
         if moved {
-            guard before.devices.isEmpty else { return .failure(.relays) }
+            guard before.devices.isEmpty, before.delegatedAssociations.isEmpty else { return .failure(.relays) }
             // (Stage S11; plan §29 row 22, Codex S6) A removed phone that
             // is still told so was told the saved addresses: those the new
             // list drops are kept for it.
@@ -1394,7 +2114,7 @@ final class PhoneLinkService: ChatChannel {
         // (Stage S11) Also the user's own list (`briglia phone relays`)
         // when no phone is paired.
         let custom = delivery.relayState?.custom ?? false
-        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty || custom, let saved = relayAddresses(), !saved.isEmpty {
+        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty || !link.delegatedAssociations.isEmpty || custom, let saved = relayAddresses(), !saved.isEmpty {
             relays = saved
         }
         return pairingOffer(relays: relays, name: name)
@@ -1407,8 +2127,13 @@ final class PhoneLinkService: ChatChannel {
     /// next 30 days (the link keeps a record of the removal in its
     /// pairings file, and this host listens for as long as one lasts).
     func unpair(_ device: LinkPublicKey, erase: Bool = false) -> PhoneLinkOutcome {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
+        if link.delegatedAssociations.contains(where: { $0.device == device }),
+           !link.devices.contains(where: { $0.key == device }) { return .refused(.filesNotKnown) }
         do {
             let effects = try link.unpair(device, erase: erase, now: clock.now())
             machine = link
@@ -1435,6 +2160,9 @@ final class PhoneLinkService: ChatChannel {
     /// what was kept, and for one that is not known the file decides at
     /// the recovery.
     func wipe() -> PhoneLinkOutcome {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
         // The link refuses a wipe while a handler of its own is alive. A
@@ -1467,7 +2195,7 @@ final class PhoneLinkService: ChatChannel {
     /// known (the list in memory is then no evidence).
     func pairedPhones() -> [LinkDevice]? {
         guard started, usable(), let link = machine else { return nil }
-        return link.devices
+        return deciding { link.devices }
     }
 
     private func restartIdentities(_ devices: [LinkDevice], wipe: Int64) -> [UpgradeAuthority]? {
@@ -1481,17 +2209,23 @@ final class PhoneLinkService: ChatChannel {
     }
 
     func terminalRestartAudience() -> [UpgradeAuthority] {
+        let decision = authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return [] }
         if let devices = pairedPhones(), let link = machine {
-            if let current = restartIdentities(devices, wipe: link.wipeGeneration) { restartCandidates = current }
+            if let current = restartIdentities(devices, wipe: link.wipeGeneration) {
+                restartCandidates = current
+                return current
+            }
         } else if case .bytes(let bytes) = PhoneLinkStorage(disk: disk).load(.pairings),
                   let stored = try? AssistantLink.storedPairings(bytes),
-                  let current = restartIdentities(stored.devices, wipe: stored.wipe) {
+                  let current = restartIdentities(stored.devices.filter { $0.association == nil }, wipe: stored.wipe) {
             return current
         }
         // A cold start with no identity evidence has an empty ceiling.
         // Resolving against the next audience could invite a later pairing.
-        return restartCandidates
+        return membership == nil ? restartCandidates : []
     }
 
     /// Ends an open pairing offer (the Cancel of the surface that shows
@@ -1499,6 +2233,9 @@ final class PhoneLinkService: ChatChannel {
     /// that one (a surface ends its own code, not a newer one that another
     /// surface made since).
     func cancelPairingOffer(serial: Int? = nil) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started, usable(), var link = machine else { return }
         if let serial, serial != openOffer { return }
         link.cancelPairing()
@@ -1533,6 +2270,9 @@ final class PhoneLinkService: ChatChannel {
     /// handling of a pairing, and a write there would run the host's
     /// effects inside themselves.
     func notifyPhones(_ text: String, except: LinkPublicKey?) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return }
         guard usable(), let link = machine else {
             // The files are not known (the removal's own follow-up save
@@ -1541,8 +2281,9 @@ final class PhoneLinkService: ChatChannel {
             lostSends += 1
             return
         }
-        let scope = Scope(link)
-        for device in link.devices where !LinkText.same(device.key.hex, except?.hex ?? "") {
+        let (allowed, unchecked) = phones(link)
+        let scope = Scope(link, (allowed, unchecked))
+        for device in allowed + unchecked where !LinkText.same(device.key.hex, except?.hex ?? "") {
             if held.count >= Self.maximumHeldSends {
                 held.removeFirst()
                 lostSends += 1
@@ -1550,6 +2291,13 @@ final class PhoneLinkService: ChatChannel {
             held.append(Kept(text: text, role: .notice, only: device.key, scope: scope))
         }
     }
+
+    /// The first assistant's phone link was reset, and this assistant has
+    /// not done the same yet.
+    private var computerWasReset: Bool { (try? membership?.pendingReset()) != nil }
+
+    /// No key and nothing in progress: as after a reset.
+    var hasNoKey: Bool { started && pause == .noKey && grantTransition == nil && !draining }
 
     /// "Reset phone link" (plan §5.4, stage S6): every pairing, the
     /// outgoing log, the receipts, the relay list and the assistant's key
@@ -1575,10 +2323,15 @@ final class PhoneLinkService: ChatChannel {
     /// days, before a reset. Nothing tells the computer that a phone has
     /// erased its chat, so no surface says that one did.
     func reset() -> PhoneLinkOutcome {
+        guard grantTransition == nil else { return .refused(.busy) }
         guard started else { return .refused(.stopped) }
         UpgradeAuthority.publication.lock()
         defer { UpgradeAuthority.publication.unlock() }
         guard !draining, waiting.isEmpty else { return .refused(.busy) }
+        let heldLock: ProfileFileLock?
+        do { heldLock = try PhoneMainMembership.writer(disk.directory) } catch { return .refused(.busy) }
+        defer { heldLock?.release() }
+        revokeRequests { _, _ in true }
         // The link in memory ends here, whatever the files turn out to be.
         retire()
         epoch += 1
@@ -1598,6 +2351,11 @@ final class PhoneLinkService: ChatChannel {
             // recovers from what the files hold; asking again finishes.)
             guard (try? disk.remove(name)) != nil else { return .unknown }
         }
+        if membership != nil {
+            // Any trace of the old phones would keep this assistant from
+            // getting a new phone key (`PhonePhysicalStore.linkFiles`).
+            guard (try? disk.remove(PhoneExtraMembership.pinName)) != nil, blobs.wipe() else { return .unknown }
+        }
         // (Stage S11) The supervisor's records, the push registrations and
         // the relay state go with the pairings, before the key (a crash
         // after the key leaves no record of the old phones to fall back).
@@ -1608,6 +2366,9 @@ final class PhoneLinkService: ChatChannel {
         sessionConfig = [:]
         guard (try? PhoneLinkConfirmations.remove(directory: disk.directory)) != nil else { return .unknown }
         guard (try? keys.remove()) != nil else { return .unknown }
+        if let membership, let done = try? membership.pendingReset() {
+            guard (try? membership.noteReset(done)) != nil else { return .unknown }
+        }
         resets += 1
         // What the files say now: no key, nothing paired.
         revive()
@@ -1645,6 +2406,11 @@ final class PhoneLinkService: ChatChannel {
     /// run (the library's own notion of "present").
     func isConnected(_ device: LinkPublicKey) -> Bool {
         guard started, let last = heard[device.hex] else { return false }
+        if membership != nil {
+            guard let link = machine else { return false }
+            let now = phones(link)
+            guard (now.allowed + now.unchecked).contains(where: { $0.key == device }) else { return false }
+        }
         return last.adding(seconds: AssistantLink.presenceSeconds) >= clock.now()
     }
 
@@ -1667,6 +2433,8 @@ final class PhoneLinkService: ChatChannel {
     /// was on its way now and not after the restart, and that the
     /// connections are closed and not left open in the next image.
     func settleBeforeExit(drainSeconds: Double = 3) async {
+        guard started else { return }
+        if hasKept { await waitUntilChecked() }
         guard started else { return }
         if hasKept, usable() { flush() }
         var drained = true
@@ -1710,6 +2478,7 @@ final class PhoneLinkService: ChatChannel {
     /// as it was); not known (the save reported a failure and the files
     /// could not be read back: it may take effect at the next start).
     func wipeForUserData() -> PhoneLinkOutcome {
+        guard grantTransition == nil else { return .refused(.busy) }
         guard started else { return .refused(.stopped) }
         let outcome: PhoneLinkOutcome
         if pause == .noKey {
@@ -1776,7 +2545,7 @@ final class PhoneLinkService: ChatChannel {
         var entropy = SystemEntropy()
         let nobody = LinkSecretKey.generate(entropy: &entropy).publicKey
         func recovered() -> AssistantLink {
-            var link = AssistantLink(assistant: nobody, storage: PhoneLinkStorage(disk: disk))
+            var link = AssistantLink(assistant: nobody, storage: PhoneLinkStorage(disk: disk), authority: { nil })
             var receiptsAbsent = false
             if case .absent = disk.read(LinkFile.receipts.rawValue) { receiptsAbsent = true }
             let lookups = link.beginRecovery()
@@ -1811,7 +2580,7 @@ final class PhoneLinkService: ChatChannel {
             // probe never saves: with the pairings file alone there is
             // nothing to repair in it, so a pause on it means only that it
             // could not be loaded.)
-            var probe = AssistantLink(assistant: nobody, storage: PairingsOnly(disk: disk))
+            var probe = AssistantLink(assistant: nobody, storage: PairingsOnly(disk: disk), authority: { nil })
             _ = probe.beginRecovery()
             if case .paused(.pairings) = probe.currentPhase { return .notKnown }
             return probe.wipeGeneration > before ? .taken(clean: false) : .failed
@@ -1828,10 +2597,10 @@ final class PhoneLinkService: ChatChannel {
     /// nil when it cannot be read. (It does not depend on the key it is
     /// read under.)
     private func pairingFileListsPhones(_ assistant: LinkPublicKey) -> Bool? {
-        var probe = AssistantLink(assistant: assistant, storage: PairingsOnly(disk: disk))
+        var probe = AssistantLink(assistant: assistant, storage: PairingsOnly(disk: disk), authority: { nil })
         _ = probe.beginRecovery()
         if case .paused = probe.currentPhase { return nil }
-        return !probe.devices.isEmpty
+        return !probe.devices.isEmpty || !probe.delegatedAssociations.isEmpty
     }
 
     /// The pairings file alone, read-only (the file-only wipe reads the
@@ -1890,7 +2659,10 @@ final class PhoneLinkService: ChatChannel {
     var reach: Reach {
         guard started, pause != .noKey, pause != .stopped else { return .none }
         guard pause == nil, filesKnown, let link = machine else { return .notKnown }
-        return link.devices.isEmpty ? .none : .paired
+        return deciding {
+            if !link.devices.isEmpty { return .paired }
+            return link.delegatedAssociations.isEmpty ? .none : .notKnown
+        }
     }
 
     /// Whether carriers may leave the assistant's stores (plan §4.7 item
@@ -1910,8 +2682,14 @@ final class PhoneLinkService: ChatChannel {
     }
 
     func snapshot() -> Snapshot {
-        Snapshot(
-            started: started, epoch: epoch, pause: pause, phase: machine?.currentPhase, devices: machine?.devices ?? [],
+        let decision = authority
+        decision?.begin()
+        defer { decision?.end() }
+        let devices = machine?.devices ?? []
+        let visible = Set(devices.map { $0.key.hex })
+        let recent = membership == nil ? heard : heard.filter { visible.contains($0.key) }
+        return Snapshot(
+            started: started, epoch: epoch, pause: pause, phase: machine?.currentPhase, devices: devices,
             wipeGeneration: machine?.wipeGeneration ?? 0, relaysUp: relaysUp, hasSet: set != nil, waiting: waiting.count,
             counted: counted, paired: paired, unpaired: unpaired, recoveries: recoveries, setsMade: setsMade, ticks: ticks,
             undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, outdatedSends: outdatedSends,
@@ -1920,7 +2698,7 @@ final class PhoneLinkService: ChatChannel {
             unknownWraps: intake.unknownWraps, mirrored: mirrored, resets: resets,
             erasuresOwed: machine?.erasuresOwed(now: clock.now()).count ?? 0,
             pairingOpen: machine?.pairingIsOpen(now: clock.now()) ?? false, offerSerial: openOfferSerial, idleUnplugs: idleUnplugs,
-            heard: heard.mapValues { $0.seconds }, handing: handing, relayCount: relayCount, exitDrained: exitDrained,
+            heard: recent.mapValues { $0.seconds }, handing: handing, relayCount: relayCount, exitDrained: exitDrained,
             userDataWipes: userDataWipes)
     }
 
@@ -1937,19 +2715,27 @@ final class PhoneLinkService: ChatChannel {
 
     // MARK: From the relays, and the clock
 
-    private func handle(_ event: RelaySetEvent, from source: RelaySet) {
+    private func handle(_ event: RelaySetEvent, from source: RelaySet, route: PhoneRequestValidity? = nil) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return }
         // What a set that is no longer this host's still delivers (it had
         // read it before it was ended) is dropped: it was read under a
         // link that is gone.
         guard let set, set === source else {
             retiredDeliveries += 1
+            noteUnopened(event)
             return
         }
-        guard usable(), var link = machine, let secret else { return }
+        guard usable(), var link = machine, let secret else { return noteUnopened(event) }
         switch event {
         case .connectivity(let up):
             relaysUp = up
+            if up == 0 {
+                for token in enrollmentConnections.values { token.revoke() }
+                enrollmentConnections.removeAll()
+            }
         case .wrap(let wrap, let relay, let live):
             let now = clock.now()
             let gate = link
@@ -1971,7 +2757,19 @@ final class PhoneLinkService: ChatChannel {
                 // relays' stored events served again after a restart or a
                 // reconnection) was sent whenever, and does not say the
                 // phone is there now.
-                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }
+                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) {
+                    let hex = opened.signer.hex
+                    // A first wrap after a quiet interval must not renew an
+                    // inquiry that expired between two ticks.
+                    if let last = heard[hex], last.adding(seconds: AssistantLink.presenceSeconds) < now {
+                        for entry in liveRequests where entry.device == hex {
+                            entry.inquiry?.lifetime.revoke()
+                            entry.submission?.1.revoke()
+                            entry.picker?.lifetime.revoke()
+                        }
+                    }
+                    heard[hex] = now
+                }
                 // (0.2.80, C.0) The relay configuration a session's challenge
                 // is issued under; a session newly completed through a saved
                 // relay under that same configuration is evidence.
@@ -1979,35 +2777,71 @@ final class PhoneLinkService: ChatChannel {
                     // The configuration of a challenge's first issuance; a
                     // repeated answer with the same challenge keeps it.
                     if let challenge = Self.challenge(effects, to: device.key), sessionConfig[device.key.hex]?.challenge != challenge {
+                        enrollmentConnections.removeValue(forKey: device.key.hex)?.revoke()
                         sessionConfig[device.key.hex] = (challenge, relayConfiguration(assigning: true))
                     }
-                    if Self.newlyCompletesSession(effects, with: device.key), throughSavedRelay(relay) { confirm(device) }
+                    if Self.newlyCompletesSession(effects, with: device.key) {
+                        enrollmentConnections.removeValue(forKey: device.key.hex)?.revoke()
+                        if live { enrollmentConnections[device.key.hex] = PhoneRequestValidity() }
+                        if throughSavedRelay(relay) { confirm(device) }
+                    }
                 }
-                run(effects)
+                run(effects, liveInput: live ? opened : nil, route: route)
                 // (When a save failed while the wrap was worked on, `run`
                 // has ended the set, and this request goes with it.)
                 if opened.stored { set.requestDeletion(of: [opened.wrapID]) }
             case .refused(.duplicate):
                 if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }
             case .refused:
-                break
+                // From a stranger, or from a phone that can't be checked
+                // yet. That one is told once it can be, and asks again.
+                for device in phones(link).unchecked where isConnected(device.key) {
+                    choiceWatch.missed(by: device.key.hex, tick: ticks)
+                    noteMissing("answer", "it can't be checked now")
+                }
             }
         }
     }
 
+    private func refreshMembership(key: LinkPublicKey) { publisher?.refresh(key: key) }
+
     private func tick() {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         ticks += 1
         guard started else { return }
+        for entry in liveRequests where entry.inquiry != nil || entry.submission != nil ||
+            entry.picker != nil {
+            if let picker = entry.picker {
+                if !pickerAdmitted(picker, barrier: (carriers as? ConversationManager)?.browserSettingsMutation == true)
+                    || !recentlyHeard(entry.device) {
+                    picker.lifetime.revoke()
+                }
+                continue
+            }
+            if !inquiryAdmitted || !recentlyHeard(entry.device) {
+                entry.inquiry?.lifetime.revoke()
+                entry.submission?.1.revoke()
+            }
+        }
         // The files were not known, or something only they can account
-        // for happened: the link is recovered from them.
-        if pause != nil || recoverSoon {
-            if pause != .noKey {
+        // for happened: the link is recovered from them. Or the first
+        // assistant's phone link was reset.
+        let reset = computerWasReset
+        if pause != nil || recoverSoon || reset {
+            if pause != .noKey || reset {
                 revive()
                 flush()
             }
             return
         }
-        guard usable(), var link = machine else { return }
+        if let key = secret?.publicKey { refreshMembership(key: key) }
+        guard usable(), retireRemoved(), var link = machine else { return }
+        if !interrupted.isEmpty, link.devices.contains(where: { interrupted.contains($0.key.hex) }) {
+            revive()
+            return
+        }
         let effects = link.tick(now: clock.now(), entropy: &entropy)
         machine = link
         run(effects)
@@ -2016,6 +2850,9 @@ final class PhoneLinkService: ChatChannel {
         upkeepFiles()
         // (Stage S11)
         superviseDelivery()
+        sayWork()
+        watchList()
+        giveChoiceHints()
         unplugIfIdle()
     }
 
@@ -2025,7 +2862,8 @@ final class PhoneLinkService: ChatChannel {
     /// removed phone is told so when it is heard. (`plug` makes a set
     /// again when a code is asked for.)
     private func unplugIfIdle() {
-        guard set != nil, pause == nil, filesKnown, let link = machine, !hasSomethingToHear(link) else { return }
+        guard set != nil, pause == nil, filesKnown, let link = machine,
+              deciding({ !hasSomethingToHear(link) && phones(link).unchecked.isEmpty }) else { return }
         if openOffer != 0 { openOffer = 0 }
         idleUnplugs += 1
         retire()
@@ -2041,14 +2879,19 @@ final class PhoneLinkService: ChatChannel {
 
     /// A phone that is no longer paired gets nothing more: what waited
     /// for it is withdrawn, before its farewell is handed over. The link's
-    /// list of devices says it, with or without an `.unpaired` effect.
+    /// list of devices says it, with or without an `.unpaired` effect. One
+    /// that cannot be checked now stays as it is.
     private func reconcile() {
         guard let link = machine, link.currentPhase == .ready else { return }
-        let now = link.devices
+        let (allowed, unchecked) = phones(link)
+        let now = allowed + unchecked
         for (hex, key) in known where !now.contains(where: { LinkText.same($0.key.hex, hex) }) {
             set?.cancel(recipient: key)
             known[hex] = nil
             heard[hex] = nil
+            sessionConfig[hex] = nil
+            enrollmentConnections.removeValue(forKey: hex)?.revoke()
+            if waiting.contains(where: { $0.device.hex == hex }) { interrupted.insert(hex) }
             waiting.removeAll { LinkText.same($0.device.hex, hex) }
         }
         for device in now { known[device.key.hex] = device.key }
@@ -2058,7 +2901,7 @@ final class PhoneLinkService: ChatChannel {
         // there (removed, or paired again) has lost its authority.
         revokeRequests { device, pairing in current[device] != pairing }
         // (Stage S11) A phone that left takes its push registration along.
-        delivery.dropUnpaired(now)
+        delivery.dropUnpaired(now, preserving: Set(link.delegatedAssociations.map { $0.device.hex }))
         if audience != current {
             restartCandidates = restartIdentities(now, wipe: link.wipeGeneration) ?? []
             audience = current
@@ -2066,9 +2909,53 @@ final class PhoneLinkService: ChatChannel {
         }
     }
 
+    /// False when nothing was given to the relays. Otherwise `handed` says
+    /// whether one of them took it.
+    @discardableResult
+    private func transmit(_ transmission: Transmission, picker: PhonePermission? = nil,
+                          handed: RelaySet.Taken? = nil) -> Bool {
+        guard let link = machine, let set else { return false }
+        if membership == nil, link.delegatedAssociations.isEmpty {
+            set.transmit(transmission, permission: picker, handed: handed)
+            return true
+        }
+        let recipient = transmission.recipient
+        if let device = link.devices.first(where: { $0.key == recipient }) {
+            let permission = authority?.permission(device, wipe: link.wipeGeneration)
+            guard device.association == nil || permission != nil else { return false }
+            if let picker {
+                guard membership != nil, configuration.production else { return false }
+                set.transmit(transmission, permission: Self.pickerPermission(picker, association: device.association,
+                                                                             delegated: permission), handed: handed)
+            } else {
+                set.transmit(transmission, permission: permission, handed: handed)
+            }
+            return true
+        }
+        guard picker == nil, Self.control(.transmit(transmission), to: recipient)?.type == .unpaired else { return false }
+        set.transmit(transmission, handed: handed)
+        return true
+    }
+
+    // The delegated permission must span publication. Its inner picker
+    // veto never takes membership locks on a delegated link.
+    nonisolated static func pickerPermission(_ picker: PhonePermission, association: LinkAssociation?,
+                                             delegated: PhonePermission?) -> PhonePermission {
+        guard (association == nil) == (delegated == nil) else { return PhonePermission(check: { false }) }
+        guard let delegated else { return picker }
+        return PhonePermission(handoff: { send in
+            var sent = false
+            return delegated.handoff { sent = picker.handoff(send) } && sent
+        })
+    }
+
     /// Carries out what the link said. The files are looked at before
     /// each effect: once they are not known, the rest is void.
-    private func run(_ effects: [AssistantEffect]) {
+    private func run(_ effects: [AssistantEffect], liveInput: LinkIntake.Opened? = nil, route: PhoneRequestValidity? = nil,
+                     pickerReply: (LinkDevice, PhonePermission)? = nil) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         suspendIfUnknown()
         guard pause == nil else { return }
         reconcile()
@@ -2078,11 +2965,21 @@ final class PhoneLinkService: ChatChannel {
             guard pause == nil else { return }
             switch queue.removeFirst() {
             case .transmit(let transmission):
-                set?.transmit(transmission)
+                if let (original, permission) = pickerReply, transmission.recipient == original.key {
+                    guard let link = machine, link.wipeGeneration == original.wipeAcknowledged,
+                          link.devices.contains(where: {
+                              $0.key == original.key && $0.pairingGeneration == original.pairingGeneration &&
+                              $0.association == original.association && $0.pairedAt == original.pairedAt &&
+                              $0.wipeAcknowledged == original.wipeAcknowledged
+                          }) else { continue }
+                    transmit(transmission, picker: permission)
+                } else { transmit(transmission) }
             case .process(let item):
-                queue += process(item)
+                guard machine?.devices.contains(where: { $0.key == item.device }) == true else { continue }
+                queue += process(item, liveInput: liveInput, route: route)
             case .lookup(let lookup):
                 guard var link = machine else { return }
+                guard link.devices.contains(where: { $0.key.hex == lookup.receipt.device }) else { continue }
                 let result = carriers?.lookupPhoneCarrier(id: lookup.carrierID) ?? .unreadable
                 let more = link.lookupResult(lookup.receipt, result, now: clock.now())
                 machine = link
@@ -2092,6 +2989,7 @@ final class PhoneLinkService: ChatChannel {
                 // rule reads. Nothing else of a notice is used.
                 if message.type == .presence, let state = message.text("state") { delivery.notePresence(device, state: state) }
             case .paired(let device):
+                guard machine?.isAuthorized(device.key, pairing: device.pairingGeneration) == true else { continue }
                 paired += 1
                 carriers?.phoneWasPaired(device)
             case .unpaired:
@@ -2109,7 +3007,8 @@ final class PhoneLinkService: ChatChannel {
 
     /// An input the link handed on. A text waits for the inbound core
     /// (which suspends); what this stage does not do is settled at once.
-    private func process(_ item: LinkInboundItem) -> [AssistantEffect] {
+    private func process(_ item: LinkInboundItem, liveInput: LinkIntake.Opened?,
+                         route: PhoneRequestValidity?) -> [AssistantEffect] {
         guard var link = machine else { return [] }
         defer { machine = link }
         switch item.kind {
@@ -2122,12 +3021,14 @@ final class PhoneLinkService: ChatChannel {
             waiting.append(item)
             return []
         case .request(let message):
-            if let taken = takeRequest(item, message, link: &link) { return taken }
+            let accepted = Self.directRequest(item, message, liveInput)
+            if let taken = takeRequest(item, message, link: &link, route: accepted ? route : nil) { return taken }
             switch item.requestClass {
             case .inquiry?, .secretInquiry?, nil:
                 // Stage S9: no answer; the phone's own rule covers an
                 // unanswered inquiry.
                 counted["inquiry", default: 0] += 1
+                noteMissing("answer", "a question that isn't answered here")
                 return []
             case .mutation?, .secretMutation?:
                 // Nothing runs: the request is settled as refused.
@@ -2142,12 +3043,46 @@ final class PhoneLinkService: ChatChannel {
 
     // MARK: Typed requests (stage S8, plan §3.8)
 
+    // Closing a gap may emit several process effects. Only the exact
+    // numbered operation in this live wrap can inherit the accepting route.
+    private static func directRequest(_ item: LinkInboundItem, _ message: ControlMessage,
+                                      _ input: LinkIntake.Opened?) -> Bool {
+        guard let receipt = item.receipts.first else { return directDiscovery(item, input) }
+        guard let input, input.signer == item.device, input.envelope.messageID == item.itemID,
+              input.envelope.number == receipt.number else { return false }
+        guard message.type == .command, let action = message.value("operation")?.member("action")?.stringValue,
+              ["pick", "create", "edit", "delete", "enroll"].contains(action) else { return true }
+        guard input.stored, input.envelope.sentAt == item.sentAt, input.envelope.generation == receipt.generation,
+              case .control(let original) = input.envelope.body else { return false }
+        return original == message
+    }
+
+    // An unnumbered inquiry has no envelope id. Only the exact control
+    // from this live, authenticated wrap may inherit its relay line.
+    private static func directDiscovery(_ item: LinkInboundItem, _ input: LinkIntake.Opened?) -> Bool {
+        guard item.requestClass == .inquiry, item.receipts.isEmpty,
+              case .request(let message) = item.kind, message.type == .stateGet, !message.carriesSecret,
+              AssistantDiscovery.wantsDirectory(message) || AssistantDiscovery.wantsPicker(message) ||
+                  PhonePickerHosts.exact(message) != nil,
+              let input, input.signer == item.device, input.stored, input.envelope.sentAt == item.sentAt,
+              input.envelope.messageID == nil, input.envelope.number == nil, input.envelope.generation == nil,
+              case .control(let original) = input.envelope.body, let id = original.requestID,
+              LinkText.same(id, item.itemID) else { return false }
+        return original == message // ControlMessage compares the full encoding byte for byte.
+    }
+
     /// The requests this stage answers; nil for any other (refused or left
     /// unanswered as before). Each runs in a task of its own: the link has
     /// admitted the numbered ones in order, and a later `stop` is not
     /// queued behind an earlier request that is still running (plan §3.8,
     /// "Order and waiting").
-    private func takeRequest(_ item: LinkInboundItem, _ message: ControlMessage, link: inout AssistantLink) -> [AssistantEffect]? {
+    private func takeRequest(_ item: LinkInboundItem, _ message: ControlMessage, link: inout AssistantLink,
+                             route: PhoneRequestValidity?) -> [AssistantEffect]? {
+        // This form never reaches the line handler, even on rejection or
+        // when there is no carrier. Link already saved its started receipt.
+        if message.type == .command, message.has("operation") {
+            return takeOperation(item, message, link: &link, route: route)
+        }
         guard let carriers else { return nil }
         // (Codex round 2, a note: a request's validity is registered only
         // for a type this stage handles, once its shape is checked; nothing
@@ -2155,14 +3090,67 @@ final class PhoneLinkService: ChatChannel {
         switch message.type {
         case .stateGet:
             // An inquiry: no number, no record; asking twice is harmless.
-            guard item.receipts.isEmpty, let context = requestContext(of: item, in: link) else { return nil }
+            guard item.receipts.isEmpty,
+                  let context = requestContext(of: item, in: link, route: route, discovery: message) else { return nil }
             let mine = epoch
             requestsInFlight += 1
+            let lifetime = context.inquiry?.lifetime
+            let association = link.devices.first { $0.key == context.device }?.association
             Task { @MainActor [weak self, weak carriers] in
-                let state = await carriers?.phoneState(message, context: context)
+                var state: ControlMessage?
+                if let self, self.configuration.production, let manager = carriers as? ConversationManager {
+                    if self.membership == nil, (try? AssistantDiscovery.directoryRequest(id: context.requestID)) == message {
+                        return await self.answerDirectory(message, context, epoch: mine, manager: manager)
+                    }
+                    if (try? AssistantDiscovery.pickerRequest(id: context.requestID)) == message {
+                        return await self.answerChoices(message, context, of: association, epoch: mine, manager: manager)
+                    }
+                }
+                if let self, self.configuration.production, let lifetime,
+                   message.has("host_query"), let manager = carriers as? ConversationManager {
+                    // Finish on this same callback. The ordinary state path
+                    // closes discovery before it takes its transport decision.
+                    defer {
+                        lifetime.revoke()
+                        self.requestsInFlight -= 1
+                        self.liveRequests.removeAll { $0.validity === context.validity }
+                    }
+                    await withTaskCancellationHandler {
+                        guard context.validity.isValid else { return }
+                        await manager.phoneHostState(message, context: context) { original, result, read in
+                            guard let read, result != original,
+                                  self.currentPickerReply(context, epoch: mine),
+                                  let permission = try? read.hostDelivery(),
+                                  lifetime.isValid, !Task.isCancelled else {
+                                self.answer(original, context: context, epoch: mine)
+                                return
+                            }
+                            self.answer(result, context: context, epoch: mine, hosts: permission)
+                        }
+                    } onCancel: { lifetime.revoke() }
+                    return
+                }
+                if let lifetime {
+                    state = await withTaskCancellationHandler(operation: {
+                        defer { lifetime.revoke() }
+                        return await context.validity.settled() ? await carriers?.phoneState(message, context: context) : nil
+                    }, onCancel: { lifetime.revoke() })
+                } else if await context.validity.settled() {
+                    state = await carriers?.phoneState(message, context: context)
+                    _ = await context.validity.settled()
+                } else {
+                    state = nil
+                }
                 guard let self else { return }
                 self.requestsInFlight -= 1
-                self.liveRequests.removeAll { $0.validity === context.validity }
+                defer { self.liveRequests.removeAll { $0.validity === context.validity } }
+                // This host handles push on each link, independently of any
+                // directory privileges. Give all original sections priority.
+                if let original = state, self.configuration.pushEndpoint != nil, self.delivery.push != nil,
+                   AssistantDiscovery.wantsPushRoute(message),
+                   let decorated = try? AssistantDiscovery.addingPushRoute(to: original, for: message) {
+                    state = decorated
+                }
                 self.answer(state, context: context, epoch: mine)
             }
             return []
@@ -2180,11 +3168,18 @@ final class PhoneLinkService: ChatChannel {
             Task { @MainActor [weak self, weak carriers] in
                 defer { if work { self?.requestWork -= 1 } }
                 let early: @MainActor (PhoneRequestResult) -> Void = { [weak self] result in
-                    self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity)
+                    let allowed = context.validity.isValid
+                    // Busy at this instant: the same result is given again
+                    // at the return, after a wait.
+                    guard allowed || context.validity.isRevoked else { return }
+                    self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity, allowed: allowed)
                 }
-                let result = await carriers?.runPhoneRequest(message, context: context, deliver: early)
-                    ?? PhoneRequestResult(ok: false, code: Self.unsupportedCode, lines: [])
-                self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity)
+                let (result, allowed) = await Self.handled(context.validity, code: \.code,
+                    busy: PhoneRequestResult(ok: false, code: "busy", lines: [])) {
+                    await carriers?.runPhoneRequest(message, context: context, deliver: early)
+                        ?? PhoneRequestResult(ok: false, code: Self.unsupportedCode, lines: [])
+                }
+                self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity, allowed: allowed)
             }
             return []
         case .keyAdd, .keyReplace, .serverSave:
@@ -2203,8 +3198,8 @@ final class PhoneLinkService: ChatChannel {
             requestWork += 1
             Task { @MainActor [weak self, weak carriers] in
                 defer { self?.requestWork -= 1 }
-                let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
-                self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity)
+                let (result, allowed) = await Self.provider(message, context: context, carriers: carriers)
+                self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity, allowed: allowed)
             }
             return []
         case .serverCheck:
@@ -2215,7 +3210,7 @@ final class PhoneLinkService: ChatChannel {
             let mine = epoch
             requestsInFlight += 1
             Task { @MainActor [weak self, weak carriers] in
-                let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
+                let (result, _) = await Self.provider(message, context: context, carriers: carriers)
                 guard let self else { return }
                 self.requestsInFlight -= 1
                 self.liveRequests.removeAll { $0.validity === context.validity }
@@ -2230,12 +3225,19 @@ final class PhoneLinkService: ChatChannel {
             guard !item.receipts.isEmpty, let device = link.devices.first(where: { LinkText.same($0.key.hex, item.device.hex) }),
                   let token = message.text("token"), let capability = message.text("capability"),
                   let environment = message.text("environment") else { return nil }
+            func finishRegistration(_ ok: Bool) -> [AssistantEffect] {
+                let code = ok ? "ok" : "storage"
+                let reply = try? ControlMessage(.result, [
+                    .init("id", .string(item.itemID)), .init("ok", .bool(ok)), .init("code", .string(code)), .init("lines", .array([])),
+                ])
+                return link.finishEffect(item, outcome: .result(ok: ok, code: code), reply: reply, now: clock.now(), entropy: &entropy)
+            }
+            if let hint = message.text("notification_route") {
+                return finishRegistration(delivery.register(device: device, token: token, capability: capability,
+                                                            environment: environment, notificationRoute: hint, now: clock.now()))
+            }
             let ok = delivery.register(device: device, token: token, capability: capability, environment: environment, now: clock.now())
-            let code = ok ? "ok" : "storage"
-            let reply = try? ControlMessage(.result, [
-                .init("id", .string(item.itemID)), .init("ok", .bool(ok)), .init("code", .string(code)), .init("lines", .array([])),
-            ])
-            return link.finishEffect(item, outcome: .result(ok: ok, code: code), reply: reply, now: clock.now(), entropy: &entropy)
+            return finishRegistration(ok)
         case .signIn, .computerLogin, .removal:
             // Stage S9b (plan §3.9). `siwc status` asks (no number, no
             // record: answered as a `server_check`); `siwc finish` carries
@@ -2250,7 +3252,7 @@ final class PhoneLinkService: ChatChannel {
             requestsInFlight += 1
             if inquiry {
                 Task { @MainActor [weak self, weak carriers] in
-                    let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
+                    let (result, _) = await Self.provider(message, context: context, carriers: carriers)
                     guard let self else { return }
                     self.requestsInFlight -= 1
                     self.liveRequests.removeAll { $0.validity === context.validity }
@@ -2262,8 +3264,8 @@ final class PhoneLinkService: ChatChannel {
             requestWork += 1
             Task { @MainActor [weak self, weak carriers] in
                 defer { self?.requestWork -= 1 }
-                let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
-                self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity)
+                let (result, allowed) = await Self.provider(message, context: context, carriers: carriers)
+                self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity, allowed: allowed)
             }
             return []
         default:
@@ -2278,11 +3280,16 @@ final class PhoneLinkService: ChatChannel {
     /// exception): this assistant's key, its wipe generation, and every
     /// paired phone with its pairing generation. Any of them changing (a
     /// wipe, a reset with a new key, a phone paired, removed or paired
-    /// again) makes it another destination. Nil when no phone can get a
-    /// text now. A digest of public values only; never a key.
+    /// again) makes it another destination. Nil when no phone is paired.
+    /// A digest of public values only; never a key.
     var noticeIdentity: String? {
-        guard reach == .paired, let link = machine, let key = secret?.publicKey else { return nil }
-        let phones = link.devices.map { $0.key.hex.lowercased() + ":" + String($0.pairingGeneration) }.sorted().joined(separator: ",")
+        guard started, pause == nil, filesKnown, let link = machine, let key = secret?.publicKey else { return nil }
+        // (With the phones that cannot be checked now: the audience is the
+        // same one until the list says otherwise.)
+        let now = self.phones(link)
+        let everyone = now.allowed + now.unchecked
+        guard !everyone.isEmpty else { return nil }
+        let phones = everyone.map { $0.key.hex.lowercased() + ":" + String($0.pairingGeneration) }.sorted().joined(separator: ",")
         return Self.noticeIdentity(assistant: key.hex.lowercased(), wipe: link.wipeGeneration, phones: phones)
     }
 
@@ -2321,6 +3328,9 @@ final class PhoneLinkService: ChatChannel {
     /// Not `durable` (a sign-in's end, with no mark): as the chat's own
     /// texts, kept in memory when its save fails (`deliver`).
     func sendBoundNotice(_ text: String, identity: String, durable: Bool = true) -> BoundNoticeOutcome {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard noticeIdentity == identity else {
             boundNoticesRefused += 1
             return .refused
@@ -2353,6 +3363,446 @@ final class PhoneLinkService: ChatChannel {
         }
     }
 
+    // MARK: Numbered assistant operations
+
+    private func registerPicker(_ operation: AssistantOperation, context: PhoneRequestContext, receipt: ReceiptKey,
+                                device: LinkDevice, assistant: LinkPublicKey, save: Int) -> PhonePickerRegistration? {
+        guard case .pick = operation.action, save != 0, inquiryAdmitted, let carriers,
+              !HostExitPlan.closing, !HostQuit.shared.accepted, !HostQuit.shared.sealed,
+              !Task.isCancelled, SettingsCapture.current == nil, !SettingsSupersede.maintenanceWrite,
+              device.pairingGeneration > 0, device.wipeAcknowledged == context.wipeGeneration,
+              recentlyHeard(device.key.hex),
+              let index = liveRequests.lastIndex(where: { $0.validity === context.validity }),
+              let connection = liveRequests[index].connection, !connection.isRevoked,
+              let route = liveRequests[index].route, !route.isRevoked else { return nil }
+        if operation.target.isMain {
+            guard publisher != nil, membership == nil, assistant == operation.computer,
+                  device.association == nil else { return nil }
+        } else {
+            guard publisher == nil, let membership, membership.profile == operation.target.id,
+                  assistant != operation.computer else { return nil }
+        }
+        let writer: SettingsWriter?
+        if let manager = carriers as? ConversationManager {
+            guard configuration.production || pickerLabOwner(manager),
+                  manager.pickerAdmissionOpen,
+                  let current = manager.settingsWriterStorage, current.host === manager,
+                  SettingsClient.inProcessWriter === current, !current.gate.isHeld, current.gate.queued == 0,
+                  current.gate.admissionClosedReason == nil,
+                  AssistantProfile.isDefault == operation.target.isMain,
+                  AssistantProfile.selectedName == operation.target.id,
+                  operation.target.isMain || MemberEntry.generation == operation.target.generation
+            else { return nil }
+            writer = current
+        } else {
+            guard !configuration.production else { return nil }
+            writer = nil
+        }
+        let extra: PhoneExtraPicker.Pin?
+        if configuration.production, !operation.target.isMain {
+            guard let manager = carriers as? ConversationManager, let writer, manager.canBeginPhonePicker,
+                  let pin = PhoneExtraPicker.Pin(manager, writer: writer, assistant: assistant),
+                  operation.computer == pin.computer, operation.target.key == assistant,
+                  operation.target.generation == pin.generation else { return nil }
+            extra = pin
+        } else { extra = nil }
+        let picker = PhonePickerRegistration(carrier: carriers, writer: writer, epoch: epoch,
+            assistant: assistant, device: device, receipt: receipt, operation: operation,
+            transport: context.validity, connection: connection, route: route,
+            pickerLaunch: .picker(production: configuration.production, main: operation.target.isMain), extra: extra)
+        liveRequests[index].picker = picker
+        return picker
+    }
+
+    private func pickerAdmitted(_ picker: PhonePickerRegistration, barrier: Bool) -> Bool {
+        guard started, picker.epoch == epoch, !recoverSoon, grantTransition == nil, pause == nil,
+              filesKnown, set != nil, relaysUp > 0, let carriers, carriers === picker.carrier,
+              carriers.phoneIntakeIsOpen, !HostQuit.shared.accepted, !HostQuit.shared.sealed,
+              picker.lifetime.isValid else { return false }
+        if let manager = carriers as? ConversationManager {
+            return (configuration.production || pickerLabOwner(manager))
+                && manager.phoneLink === self && (manager.channels[.phone] as? PhoneLinkService) === self
+                && picker.admits(manager, underBarrier: barrier)
+        }
+        return !configuration.production && carriers.phonePairingIsAdmitted
+    }
+
+    /// Also used under publication, settings and membership readers.
+    /// Never ask Link for devices or call the retained permission here.
+    func pickerIdentity(_ request: PhoneOperationRequest, barrier: Bool = false) -> PhonePickerRegistration? {
+        let context = request.context
+        guard request.service === self, let picker = context.picker, picker.running,
+              picker.validity === context.validity, picker.assistant == request.assistant,
+              picker.receipt == request.item, picker.device.key == context.device,
+              picker.device.association == request.association,
+              picker.device.pairingGeneration == context.pairingGeneration,
+              picker.receipt.generation == context.wipeGeneration,
+              picker.body.elementsEqual(request.operation.json.encoded().utf8),
+              let entry = liveRequests.first(where: { $0.picker === picker }),
+              entry.validity === picker.transport, entry.connection === picker.connection, entry.route === picker.route,
+              entry.device == context.device.hex, entry.pairing == context.pairingGeneration,
+              LinkText.same(entry.id, context.requestID) else { return nil }
+        guard !Task.isCancelled, !context.validity.isRevoked, pickerAdmitted(picker, barrier: barrier),
+              requestWork > 0, requestsInFlight > 0, recentlyHeard(entry.device),
+              let connection = entry.connection, enrollmentConnections[entry.device] === connection,
+              entry.route?.isRevoked == false, machine?.assistant == picker.assistant,
+              secret?.publicKey == picker.assistant, machine?.wipeGeneration == context.wipeGeneration else {
+            picker.lifetime.revoke()
+            return nil
+        }
+        return picker
+    }
+
+    /// Call outside the writer's locks. An unrelated candidate must never
+    /// revoke the authentic registration.
+    func registeredPicker(_ request: PhoneOperationRequest, carriers owner: PhoneLinkCarriers) -> PhonePickerRegistration? {
+        let managerCallback = configuration.production || owner is ConversationManager
+        guard carriers === owner, let picker = pickerIdentity(request),
+              !managerCallback || PhonePickerRegistration.callback === picker else { return nil }
+        let device = picker.device
+        guard !managerCallback || PhoneExperiment.isEnabled(),
+              request.context.validity.isValid, let link = machine,
+              deciding({
+                  link.isAuthorized(device.key, pairing: device.pairingGeneration) && link.devices.contains {
+                      $0.key == device.key && $0.pairingGeneration == device.pairingGeneration &&
+                      $0.pairedAt == device.pairedAt && $0.association == device.association &&
+                      $0.wipeAcknowledged == picker.receipt.generation
+                  }
+              }), picker.lifetime.isValid else {
+            picker.lifetime.revoke()
+            return nil
+        }
+        return picker
+    }
+
+    private func takeOperation(_ item: LinkInboundItem, _ message: ControlMessage, link: inout AssistantLink,
+                               route: PhoneRequestValidity?) -> [AssistantEffect] {
+        guard item.requestClass == .mutation, item.receipts.count == 1, let receipt = item.receipts.first,
+              receipt.device == item.device.hex, receipt.generation == link.wipeGeneration, receipt.number > 0,
+              let id = message.requestID, LinkText.same(id, item.itemID), !message.has("line"),
+              secret?.publicKey == link.assistant,
+              let device = link.devices.first(where: { $0.key == item.device }),
+              link.isAuthorized(item.device, pairing: device.pairingGeneration),
+              let operation = try? AssistantOperation(request: message, assistant: link.assistant,
+                                                       pairing: device.pairingGeneration),
+              acceptsRoute(operation, from: device),
+              let context = requestContext(of: item, in: link, operation: operation, route: route) else {
+            // There is no verified request to which a public result could
+            // be bound. Refuse the numbered item without echoing any field.
+            return link.finishEffect(item, outcome: .refused(code: "invalid"), now: clock.now(), entropy: &entropy)
+        }
+        let mine = epoch
+        let owed = HostQuit.shared.beginSave()
+        let transport = PhoneOperationRequest(service: self, assistant: link.assistant, context: context,
+                                              item: receipt, association: device.association, operation: operation)
+        let first = registered(transport, device: device, save: owed)
+        requestsInFlight += 1
+        requestWork += 1
+        Task { @MainActor [self] in
+            var attempt = first
+            defer {
+                attempt.picker?.lifetime.revoke()
+                context.validity.revoke()
+                liveRequests.removeAll { $0.validity === context.validity }
+                requestsInFlight -= 1
+                requestWork -= 1
+                HostQuit.shared.endSave(owed)
+                if [.create, .edit, .delete].contains(operation.action.kind) { assistantsChanged() }
+            }
+            // The phone, as the look that lets the request go on found it.
+            // Nobody looks at the list again for that: right after a look
+            // that found it free the next one may be writing.
+            @MainActor func present() async -> LinkDevice? {
+                let found = await judged(transport, epoch: mine) { there, _ -> [LinkDevice]? in
+                    guard there, let link = machine else { return [] }
+                    return link.devices.filter { $0.key == context.device && $0.pairingGeneration == context.pairingGeneration }
+                }
+                return found?.first
+            }
+            guard await present() != nil else { return }
+            let deadline = DispatchTime.now() + Self.trySeconds
+            var result = await perform(attempt, save: owed)
+            while canWait(attempt, result), DispatchTime.now() < deadline {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard let there = await present(), let next = registeredAgain(transport, device: there, save: owed) else { return }
+                attempt = next
+                result = await perform(attempt, save: owed)
+            }
+            if canWait(attempt, result) {
+                result = refusal(transport, device: device)
+                attempt = OperationAttempt(request: transport, picker: nil, enrollment: nil)
+            }
+            // It is over, and only a phone that is gone is not told how it
+            // ended. That its callback ended says nothing about the phone.
+            await judged(transport, epoch: mine) { there, late -> Void? in
+                guard there, var after = machine else { return () }
+                let deliver = attempt.enrollment.map { currentEnrollmentReply(context, $0, assistant: attempt.request.assistant) } ?? true
+                if !deliver, !late, result != nil, configuration.production { return nil }
+                let verified = deliver ? result?.verified(for: attempt.request, message: message) : nil
+                let effects = after.finishEffect(item, outcome: verified?.outcome ?? .uncertain, reply: verified?.reply,
+                                                 now: clock.now(), entropy: &entropy)
+                machine = after
+                let permission = verified == nil ? nil : attempt.enrollment?.delivery
+                run(effects, pickerReply: permission.map { (device, $0) })
+                return ()
+            }
+        }
+        return []
+    }
+
+    /// One try of a numbered request, and what it is registered as.
+    private struct OperationAttempt {
+        let request: PhoneOperationRequest
+        let picker: PhonePickerRegistration?
+        let enrollment: MainEnrollment?
+    }
+
+    private func registered(_ request: PhoneOperationRequest, device: LinkDevice, save: Int) -> OperationAttempt {
+        let context = request.context
+        guard let picker = registerPicker(request.operation, context: context, receipt: request.item, device: device,
+                                          assistant: request.assistant, save: save) else {
+            let enrollment = liveRequests.last(where: { $0.validity === context.validity })?.mainEnrollment
+            return OperationAttempt(request: request, picker: nil, enrollment: enrollment)
+        }
+        var caller = PhoneRequestContext(device: context.device, requestID: context.requestID,
+            pairingGeneration: context.pairingGeneration, wipeGeneration: context.wipeGeneration,
+            validity: picker.validity)
+        caller.picker = picker
+        return OperationAttempt(request: again(request, context: caller), picker: picker, enrollment: nil)
+    }
+
+    /// The same request for another try, which has begun nothing yet.
+    private func again(_ request: PhoneOperationRequest, context: PhoneRequestContext) -> PhoneOperationRequest {
+        PhoneOperationRequest(service: self, assistant: request.assistant, context: context, item: request.item,
+                              association: request.association, operation: request.operation)
+    }
+
+    /// A fresh registration for the phone that was just found. The one
+    /// before ended with its try. Nil when the request is over.
+    private func registeredAgain(_ transport: PhoneOperationRequest, device: LinkDevice, save: Int) -> OperationAttempt? {
+        var context = transport.context
+        guard let link = machine, let index = liveRequests.firstIndex(where: { $0.validity === context.validity })
+        else { return nil }
+        liveRequests[index].picker?.lifetime.revoke()
+        liveRequests[index].picker = nil
+        if let operation = liveRequests[index].enrollment {
+            var admitted: AdmittedEnrollment?
+            if let connection = liveRequests[index].connection, let route = liveRequests[index].route {
+                admitted = admitEnrollment(operation, &context, receipt: transport.item, device: device, link: link,
+                                           connection: connection, route: route)
+            }
+            liveRequests[index].submission = admitted?.submission
+            liveRequests[index].mainEnrollment = admitted?.main
+        }
+        return registered(again(transport, context: context), device: device, save: save)
+    }
+
+    /// Nil: nobody knows whether it was done.
+    private func perform(_ attempt: OperationAttempt, save: Int) async -> PhoneOperationReceipt? {
+        let request = attempt.request
+        do {
+            try Task.checkCancellation()
+            guard let carriers else { return try request.unavailable() }
+            guard save != 0, carriers.phoneIntakeIsOpen, carriers.phonePairingIsAdmitted else { return try request.refusal(.busy) }
+            defer {
+                attempt.enrollment?.task = nil
+                request.context.enrollment?.revoke()
+            }
+            if let picker = attempt.picker {
+                return try await PhonePickerRegistration.$callback.withValue(picker) {
+                    try await withTaskCancellationHandler {
+                        picker.running = true
+                        defer {
+                            picker.running = false
+                            picker.lifetime.revoke()
+                        }
+                        try Task.checkCancellation()
+                        return try await carriers.runPhoneOperation(request)
+                    } onCancel: { picker.lifetime.revoke() }
+                }
+            }
+            guard let enrollment = attempt.enrollment else { return try await carriers.runPhoneOperation(request) }
+            enrollment.task = SettingsCommitGate.currentTaskKey()
+            let receipt = try await carriers.runPhoneOperation(request)
+            guard let manager = carriers as? ConversationManager, registeredEnrollment(request, carriers: manager) != nil
+            else { throw PhoneRequestValidity.Revoked() }
+            return receipt
+        } catch {
+            // This includes cancellation and ambiguous writes. The
+            // transport has no evidence that the effect did not run.
+            return nil
+        }
+    }
+
+    /// An AI choice or an enrollment that has begun nothing can wait for
+    /// what is in its way: a settings save, a question, a file in use.
+    private func canWait(_ attempt: OperationAttempt, _ result: PhoneOperationReceipt?) -> Bool {
+        guard configuration.production, let manager = carriers as? ConversationManager,
+              [.pick, .enroll].contains(attempt.request.operation.action.kind), !attempt.request.start.begun,
+              !Task.isCancelled, !manager.upgradeShutdown.exiting, !shuttingDown else { return false }
+        return result.map { [.unavailable, .busy].contains($0.code) } ?? true
+    }
+
+    private var shuttingDown: Bool { HostQuit.shared.accepted || HostQuit.shared.sealed || HostExitPlan.closing }
+
+    /// After the wait: nothing was changed, and it can be asked again. When
+    /// an earlier delivery of the same choice was let in, the phone hears
+    /// what became of that one; nil while nothing says so. `device`: the
+    /// phone as it was when it asked. The list of phones is not needed for
+    /// this, and it may be in use.
+    private func refusal(_ transport: PhoneOperationRequest, device: LinkDevice) -> PhoneOperationReceipt? {
+        guard let manager = carriers as? ConversationManager else { return nil }
+        let pick = transport.operation.action.kind == .pick
+        var code = AssistantOperationResult.Code.busy
+        do {
+            if pick {
+                let authority = try UpgradeAuthority.phone(device, link: transport.assistant.hex,
+                    epoch: PhonePrivateFile.epoch(dataDirectory), wipe: transport.context.wipeGeneration)
+                let intent = PickerIntent(transport.operation, authority: authority)
+                guard let id = intent.receiptID(for: transport.operation) else { return nil }
+                let before = try SettingsPendingStore.update { SettingsCallerRequests.lookup(id, in: $0) }
+                if before.state != "unknown" {
+                    let noted = before.state == "pending" ? "pending" : before.code ?? ""
+                    guard before.digest == intent.digest, let known = AssistantOperationResult.Code(rawValue: noted) else { return nil }
+                    code = known
+                }
+            }
+            if code == .busy {
+                let obstacle = (pick ? manager.phonePickerObstacle : manager.phoneDiscoveryObstacle) ?? manager.mainWorkObstacle
+                noteMissing(pick ? "change of its AI" : "connection to an assistant", obstacle ?? "a file in use")
+            }
+            return try transport.receipt(AssistantOperationResult(for: transport.operation, code: code))
+        } catch { return nil }
+    }
+
+    private func currentEnrollmentReply(_ context: PhoneRequestContext, _ registration: MainEnrollment,
+                                        assistant: LinkPublicKey) -> Bool {
+        guard !Task.isCancelled, inquiryAdmitted, recentlyHeard(context.device.hex),
+              let manager = carriers as? ConversationManager, manager.mainEnrollmentReady,
+              (try? mainPickerIdentity(for: manager)) == assistant,
+              (try? PhoneOperationActivation.pickerSeal()) == registration.pin.seal,
+              (try? PhoneDiscovery.Admission.grant(self, context, assistant)) == registration.pin.grant,
+              let entry = liveRequests.first(where: { $0.validity === context.validity }),
+              entry.mainEnrollment === registration, entry.connection === enrollmentConnections[entry.device],
+              let link = machine, link.wipeGeneration == context.wipeGeneration else { return false }
+        return link.devices.contains {
+            registration.session.matches($0, context: context, epoch: epoch, connection: entry.connection, route: entry.route)
+        } && registration.delivery.allows()
+    }
+
+    // Only a veto. Neither the inquiry window nor the numbered writer
+    // registration may be reopened to deliver a result.
+    static func pickerRouteCurrent(connection: PhoneRequestValidity?, current: PhoneRequestValidity?,
+                                   route: PhoneRequestValidity?) -> Bool {
+        guard let connection, let route else { return false }
+        return connection === current && connection.isValid && route.isValid
+    }
+
+    private func currentPickerReply(_ transport: PhoneRequestContext, epoch mine: Int, list: Bool = false) -> Bool {
+        let device = transport.device
+        guard !Task.isCancelled, epoch == mine, inquiryAdmitted, recentlyHeard(device.hex), transport.validity.isValid,
+              let manager = carriers as? ConversationManager, list || manager.phonePickerRuntimeReady,
+              let link = machine, link.assistant == secret?.publicKey,
+              link.wipeGeneration == transport.wipeGeneration, PhoneExperiment.isEnabled(),
+              let entry = liveRequests.first(where: { $0.validity === transport.validity }),
+              entry.device == device.hex, entry.pairing == transport.pairingGeneration,
+              LinkText.same(entry.id, transport.requestID), entry.picker == nil,
+              Self.pickerRouteCurrent(connection: entry.connection, current: enrollmentConnections[entry.device],
+                                      route: entry.route),
+              let inquiry = transport.inquiry, entry.inquiry === inquiry, inquiry.assistant == link.assistant,
+              inquiry.epoch == mine, inquiry.wipe == transport.wipeGeneration, inquiry.pickerLaunch.current,
+              inquiry.transport.allows() else { return false }
+        let original = inquiry.device
+        if let extra = inquiry.extra {
+            guard extra.assistant == link.assistant, let writer = manager.settingsWriterStorage,
+                  extra.attached(manager, writer: writer) else { return false }
+        } else {
+            guard original.association == nil, (try? mainPickerIdentity(for: manager)) == link.assistant else { return false }
+        }
+        guard original.key == device, original.pairingGeneration == transport.pairingGeneration,
+              original.wipeAcknowledged == transport.wipeGeneration else { return false }
+        return deciding {
+            link.isAuthorized(device, pairing: entry.pairing) && link.devices.contains {
+                $0.key == device && $0.pairingGeneration == entry.pairing && $0.association == original.association &&
+                    $0.wipeAcknowledged == transport.wipeGeneration && $0.pairedAt == original.pairedAt
+            }
+        }
+    }
+
+    /// The codec checks the destination key. An extra cannot impersonate
+    /// main by naming its own key as the computer. An inherited link also
+    /// has a locally authenticated computer and immutable target.
+    private func acceptsRoute(_ operation: AssistantOperation, from device: LinkDevice) -> Bool {
+        switch operation.action {
+        case .create, .edit, .delete, .enroll:
+            return membership == nil && device.association == nil
+        case .pick:
+            if let association = device.association {
+                return association.device == device.key && association.computer == operation.computer
+                    && association.target == operation.target
+            }
+            if let membership { return !operation.target.isMain && operation.target.id == membership.profile }
+            return publisher == nil || operation.target.isMain
+        }
+    }
+
+    /// Whether the phone of a request is still there, and what follows from
+    /// it, in one look at the first assistant's list. While that list is
+    /// being written nobody can say, so it is looked at again: right after
+    /// a look that found it free the next one may be writing. That is no
+    /// "no", which would end the connection and leave this request, and
+    /// every other one, without its answer. Nothing is done again meanwhile.
+    /// The same when `body` has no answer yet, for 2 s: then it is `late`.
+    @discardableResult
+    private func judged<T>(_ request: PhoneOperationRequest, epoch mine: Int, _ body: (_ there: Bool, _ late: Bool) -> T?) async -> T? {
+        let start = DispatchTime.now()
+        while true {
+            let now = DispatchTime.now()
+            let late = now >= start + 2.0
+            let last = now >= start + Self.lookSeconds || Task.isCancelled || !started || mine != epoch || (late && shuttingDown)
+            let answer = deciding { () -> T? in
+                if !last, request.association != nil, let link = machine, !phones(link).unchecked.isEmpty,
+                   authority?.busy == true { return nil }
+                var allowed = false
+                do { allowed = try request.context.validity.look() } catch {
+                    if !last { return nil }
+                }
+                let there = checkedOperationPermission(request, epoch: mine, allowed: allowed) && currentOperation(request, epoch: mine)
+                return body(there, late || last)
+            }
+            if answer != nil || last { return answer }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// How long a list that stays in use is waited for.
+    private static let lookSeconds = 30.0
+
+    private func checkedOperationPermission(_ request: PhoneOperationRequest, epoch mine: Int, allowed: Bool) -> Bool {
+        let validity = request.context.validity
+        if !allowed, mine == epoch, machine?.wipeGeneration == request.context.wipeGeneration,
+           request.association != nil || liveRequests.contains(where: { $0.validity === validity }) {
+            // A started Link receipt whose handler lost authority needs
+            // recovery if this device is still paired or becomes visible again.
+            interrupted.insert(request.context.device.hex)
+        }
+        return allowed
+    }
+
+    private func currentOperation(_ request: PhoneOperationRequest, epoch mine: Int) -> Bool {
+        let context = request.context
+        guard started, mine == epoch, usable(), let link = machine,
+              link.assistant == request.assistant, secret?.publicKey == request.assistant,
+              link.wipeGeneration == context.wipeGeneration, !context.validity.isRevoked,
+              liveRequests.contains(where: { $0.validity === context.validity && $0.device == context.device.hex
+                  && $0.pairing == context.pairingGeneration && $0.id == context.requestID }),
+              link.isAuthorized(context.device, pairing: context.pairingGeneration) else {
+            if mine == epoch, request.association != nil { interrupted.insert(context.device.hex) }
+            return false
+        }
+        return true
+    }
+
     /// The `provider_result` of a provider request (stage S9a): no free
     /// text, a closed code, the masked state.
     static func providerReply(_ id: String, _ result: PhoneProviderResult) -> ControlMessage? {
@@ -2368,12 +3818,19 @@ final class PhoneLinkService: ChatChannel {
     /// request was admitted under is not told: the next start finds the
     /// request begun and settles it `uncertain`; nothing runs twice.
     private func finishProviderRequest(_ item: LinkInboundItem, _ result: PhoneProviderResult, epoch mine: Int, once: RequestOnce,
-                                       validity: PhoneRequestValidity) {
+                                       validity: PhoneRequestValidity, allowed: Bool) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         // (Once, as `finishRequest`.)
         if once.done { return }
         once.done = true
         requestsInFlight -= 1
         liveRequests.removeAll { $0.validity === validity }
+        guard allowed, !validity.isRevoked else {
+            if mine == epoch, membership != nil { interrupted.insert(item.device.hex) }
+            return
+        }
         guard started, mine == epoch, usable(), var link = machine else {
             recoverSoon = true
             return
@@ -2392,6 +3849,9 @@ final class PhoneLinkService: ChatChannel {
     /// was asked under (a check read across a stop, a recovery, a wipe or a
     /// new pairing of that phone is dropped: the phone asks again).
     private func answerCheck(_ item: LinkInboundItem, _ result: PhoneProviderResult, context: PhoneRequestContext, epoch mine: Int) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started, mine == epoch, usable(), var link = machine, context.validity.isValid,
               context.wipeGeneration == link.wipeGeneration,
               link.devices.contains(where: { LinkText.same($0.key.hex, context.device.hex) && $0.pairingGeneration == context.pairingGeneration }),
@@ -2407,12 +3867,158 @@ final class PhoneLinkService: ChatChannel {
 
     /// The context a request is handled with: made now, from the link as it
     /// admitted the request. Nil when its phone is not paired.
-    private func requestContext(of item: LinkInboundItem, in link: AssistantLink) -> PhoneRequestContext? {
+    private func requestContext(of item: LinkInboundItem, in link: AssistantLink, operation: AssistantOperation? = nil,
+                                route: PhoneRequestValidity? = nil, discovery: ControlMessage? = nil) -> PhoneRequestContext? {
         guard let device = link.devices.first(where: { LinkText.same($0.key.hex, item.device.hex) }) else { return nil }
-        let validity = PhoneRequestValidity()
-        liveRequests.append((device: item.device.hex, pairing: device.pairingGeneration, validity: validity))
-        return PhoneRequestContext(device: item.device, requestID: item.itemID,
-                                   pairingGeneration: device.pairingGeneration, wipeGeneration: link.wipeGeneration, validity: validity)
+        let permission = authority?.permission(device, wipe: link.wipeGeneration, request: true)
+        guard device.association == nil || permission != nil else { return nil }
+        let validity = PhoneRequestValidity(permission: permission)
+        var enrollment: AssistantOperation?
+        if route?.isValid == true, publisher != nil, let op = operation,
+           case .enroll = op.action { enrollment = op }
+        var context = PhoneRequestContext(device: item.device, requestID: item.itemID,
+                                          pairingGeneration: device.pairingGeneration, wipeGeneration: link.wipeGeneration, validity: validity)
+        let connection = enrollmentConnections[item.device.hex]
+        let directory = discovery.map(AssistantDiscovery.wantsDirectory) == true && membership == nil
+        let hosts = configuration.production && discovery.flatMap(PhonePickerHosts.exact)?.context.target.key == link.assistant
+        let extraRead = configuration.production && membership != nil &&
+            (hosts || discovery.map { (try? AssistantDiscovery.pickerRequest(id: context.requestID)) == $0 } == true)
+        let manager = (directory || hosts || extraRead) ? carriers as? ConversationManager : nil
+        let admission = manager?.settingsWriterStorage?.renameAdmission.ticket()
+        var admitted: AdmittedEnrollment?
+        if let enrollment, let receipt = item.receipts.first, let connection, let route {
+            admitted = admitEnrollment(enrollment, &context, receipt: receipt, device: device, link: link,
+                                       connection: connection, route: route)
+        }
+        var inquiry: PhoneInquiry?
+        if let route, let discovery, let connection, !connection.isRevoked, !route.isRevoked,
+           discovery.type == .stateGet, !discovery.carriesSecret, item.requestClass == .inquiry,
+           let id = discovery.requestID, LinkText.same(id, context.requestID),
+           AssistantDiscovery.wantsPicker(discovery) || (hosts && manager != nil && admission != nil) ||
+               (AssistantDiscovery.wantsDirectory(discovery) && membership == nil && device.association == nil),
+           inquiryAdmitted, device.pairingGeneration > 0, device.wipeAcknowledged == link.wipeGeneration,
+           link.isAuthorized(device.key, pairing: device.pairingGeneration), secret?.publicKey == link.assistant {
+            let main = membership == nil && device.association == nil && AssistantProfile.isDefault
+            let extra: PhoneExtraPicker.Pin?
+            if extraRead, let manager, let writer = manager.settingsWriterStorage, manager.canBeginPhonePicker {
+                extra = PhoneExtraPicker.Pin(manager, writer: writer, assistant: link.assistant)
+            } else { extra = nil }
+            inquiry = PhoneInquiry(service: self, message: discovery, epoch: epoch, assistant: link.assistant,
+                                   device: device, extra: extra, context: context, connection: connection, route: route,
+                                   admission: admission, pickerLaunch: .picker(production: configuration.production, main: main))
+            if extraRead {
+                if extra == nil || admission == nil { inquiry?.lifetime.revoke() }
+            } else if let manager, !manager.canBeginPhoneDiscovery { inquiry?.lifetime.revoke() }
+            context.inquiry = inquiry
+        }
+        liveRequests.append((item.device.hex, device.pairingGeneration, validity, enrollment, item.itemID,
+                             connection, route, inquiry, admitted?.submission, nil, admitted?.main))
+        return context
+    }
+
+    private typealias AdmittedEnrollment = (submission: (ReceiptKey, PhoneRequestValidity), main: MainEnrollment?)
+
+    /// Nil when something is in the way of an enrollment just now.
+    private func admitEnrollment(_ enrollment: AssistantOperation, _ context: inout PhoneRequestContext, receipt: ReceiptKey,
+                                 device: LinkDevice, link: AssistantLink, connection: PhoneRequestValidity,
+                                 route: PhoneRequestValidity) -> AdmittedEnrollment? {
+        guard let manager = carriers as? ConversationManager, inquiryAdmitted, manager.canBeginPhoneDiscovery,
+              let admission = manager.settingsWriterStorage?.renameAdmission.ticket(),
+              device.wipeAcknowledged == link.wipeGeneration else { return nil }
+        let validity = context.validity
+        let session: PhoneEnrollmentSession?
+        let delivery: PhonePermission?
+        if configuration.production, AssistantProfile.isDefault, membership == nil, device.association == nil,
+           manager.mainEnrollmentReady, let last = heard[device.key.hex], let monitor = manager.upgradeMonitorTask,
+           let (state, hosted) = HostContext.directoryLaunch {
+            let original = PhoneEnrollmentSession(device: device, epoch: epoch, connection: connection, route: route,
+                expires: last.adding(seconds: AssistantLink.presenceSeconds), launch: .enrollment(state, hosted: hosted))
+            session = original
+            delivery = PhonePermission(check: { [clock] in
+                !HostExitPlan.closing && !monitor.isCancelled && admission.current && original.connected(at: clock.now())
+            })
+        } else {
+            session = nil
+            delivery = nil
+        }
+        let lifetime = PhoneRequestValidity(permission: PhonePermission(check: {
+            [weak validity, weak connection, weak route] in
+            validity?.isRevoked == false && connection?.isRevoked == false &&
+                route?.isRevoked == false && admission.current && delivery?.allows() != false
+        }))
+        context.enrollment = lifetime
+        var main: MainEnrollment?
+        if let session, let delivery, delivery.allows(),
+           let pin = try? PhoneOperationActivation.Enrollment.capture(enrollment, context: context,
+               number: receipt.number, computer: link.assistant, session: session) {
+            main = MainEnrollment(session, delivery: delivery, pin: pin)
+        }
+        return (submission: (receipt, lifetime), main: main)
+    }
+
+    private func recentlyHeard(_ device: String) -> Bool {
+        guard let last = heard[device] else { return false }
+        return last.adding(seconds: AssistantLink.presenceSeconds) >= clock.now()
+    }
+
+    // Used inside the original Link decision as well as on the tick.
+    // Leave the process switch and retained membership to the outer check.
+    private var inquiryAdmitted: Bool {
+        guard started, !recoverSoon, grantTransition == nil, pause == nil, filesKnown,
+              let carriers, carriers.phoneIntakeIsOpen, carriers.phonePairingIsAdmitted,
+              set != nil, relaysUp > 0 else { return false }
+        if let manager = carriers as? ConversationManager {
+            return manager.phoneLink === self && (manager.channels[.phone] as? PhoneLinkService) === self
+        }
+        return true
+    }
+
+    /// Call outside any authority or file lock. A mismatched candidate
+    /// cannot revoke the real callback. Loss of its own authority is final.
+    func registeredInquiry(_ message: ControlMessage, context: PhoneRequestContext,
+                           carriers owner: PhoneLinkCarriers) -> PhoneInquiry? {
+        guard !Task.isCancelled, let inquiry = context.inquiry, carriers === owner,
+              let entry = liveRequests.first(where: { $0.validity === context.validity }),
+              entry.inquiry === inquiry, entry.device == context.device.hex,
+              entry.pairing == context.pairingGeneration, inquiry.wipe == context.wipeGeneration,
+              LinkText.same(entry.id, context.requestID), inquiry.message == message else { return nil }
+        // Resolve the original retained permission before beginning a
+        // fresh Link decision. Neither lock scope crosses a suspension.
+        guard inquiry.lifetime.isValid, inquiry.epoch == epoch, inquiryAdmitted,
+              !configuration.production || PhoneExperiment.isEnabled(),
+              let connection = entry.connection, enrollmentConnections[entry.device] === connection,
+              let route = entry.route, !route.isRevoked, let link = machine,
+              link.assistant == inquiry.assistant, secret?.publicKey == inquiry.assistant,
+              link.wipeGeneration == inquiry.wipe, context.validity.isValid,
+              deciding({
+                  isConnected(context.device) && link.isAuthorized(context.device, pairing: entry.pairing)
+                      && link.devices.contains { $0.key == context.device && $0.pairingGeneration == entry.pairing
+                          && $0.association == inquiry.association && $0.pairedAt == inquiry.device.pairedAt
+                          && $0.wipeAcknowledged == inquiry.wipe }
+              }), inquiry.lifetime.isValid else {
+            inquiry.lifetime.revoke()
+            return nil
+        }
+        return inquiry
+    }
+
+    /// Runs a phone's request. A lock that is busy for an instant is waited
+    /// out before the work and before its answer, which is final only while
+    /// the second value is true.
+    private static func handled<R>(_ validity: PhoneRequestValidity, code: KeyPath<R, String>, busy: R,
+                                   _ work: @MainActor () async -> R) async -> (R, Bool) {
+        guard await validity.settled() else { return (busy, false) }
+        let result = await work()
+        let allowed = await validity.settled()
+        // Still allowed, so the work met a busy lock and stopped there.
+        return (allowed && result[keyPath: code] == "revoked" ? busy : result, allowed)
+    }
+
+    private static func provider(_ message: ControlMessage, context: PhoneRequestContext,
+                                 carriers: PhoneLinkCarriers?) async -> (PhoneProviderResult, Bool) {
+        await handled(context.validity, code: \.code, busy: .refused("busy")) {
+            await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(unsupportedCode)
+        }
     }
 
     /// One request's end is given to the link once: a request that gives
@@ -2428,11 +4034,18 @@ final class PhoneLinkService: ChatChannel {
     /// recovery, a failed save meanwhile) is not told: the recovery finds
     /// the receipts begun and settles them `uncertain`; nothing runs twice.
     private func finishRequest(_ item: LinkInboundItem, _ result: PhoneRequestResult, epoch mine: Int, once: RequestOnce,
-                               validity: PhoneRequestValidity) {
+                               validity: PhoneRequestValidity, allowed: Bool) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard !once.done else { return }
         once.done = true
         requestsInFlight -= 1
         liveRequests.removeAll { $0.validity === validity }
+        guard allowed, !validity.isRevoked else {
+            if mine == epoch, membership != nil { interrupted.insert(item.device.hex) }
+            return
+        }
         guard started, mine == epoch, usable(), var link = machine else {
             recoverSoon = true
             return
@@ -2450,30 +4063,414 @@ final class PhoneLinkService: ChatChannel {
     /// The `state` for a `state_get`, sent to the asking phone alone, and
     /// only to the link and the pairing it was asked under: a state read
     /// across a stop, a recovery, a wipe or a new pairing of that phone is
-    /// dropped (the phone asks again).
-    private func answer(_ state: ControlMessage?, context: PhoneRequestContext, epoch mine: Int) {
-        guard let state, started, mine == epoch, usable(), let link = machine,
+    /// dropped (the phone asks again). True when it was given to the relays;
+    /// `departure` then says how that went.
+    @discardableResult
+    private func answer(_ state: ControlMessage?, context: PhoneRequestContext, epoch mine: Int,
+                        hosts: PhonePermission? = nil, pickerLaunch: PhoneOperationActivation.Launch = .standard,
+                        extraDelivery: PhonePermission? = nil, directory: PhonePermission? = nil,
+                        departure: Departure? = nil) -> Bool {
+        guard context.validity.isValid else { statesDropped += 1; return false }
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
+        guard let state, !state.has("grant"),
+              !configuration.production ||
+                (state.value("sections")?.member("assistants")?.member("computer") != nil) == (directory != nil),
+              (state.value("sections")?.member("hosts")?.member("proposed") != nil) == (hosts != nil),
+              started, mine == epoch, usable(), let link = machine, !context.validity.isRevoked,
               link.wipeGeneration == context.wipeGeneration,
               link.devices.contains(where: { LinkText.same($0.key.hex, context.device.hex) && $0.pairingGeneration == context.pairingGeneration }),
               let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) else {
             statesDropped += 1
-            return
+            return false
+        }
+        if let permission = directory ?? hosts ?? extraDelivery {
+            guard configuration.production, let last = heard[context.device.hex],
+                  effects.count == 1, case .transmit(let transmission) = effects[0],
+                  transmission.recipient == context.device, let inquiry = context.inquiry,
+                  (membership == nil) == (inquiry.extra == nil),
+                  link.devices.contains(where: {
+                      $0.key == context.device && $0.pairingGeneration == context.pairingGeneration &&
+                      $0.association == inquiry.association && $0.pairedAt == inquiry.device.pairedAt &&
+                      $0.wipeAcknowledged == context.wipeGeneration
+                  }),
+                  (hosts == nil && directory == nil) || inquiry.lifetime.isValid,
+                  !Task.isCancelled else { statesDropped += 1; return false }
+            let until = last.adding(seconds: AssistantLink.presenceSeconds)
+            let picker = PhonePermission(handoff: { [clock] send in clock.now() <= until && permission.handoff(send) })
+            guard transmit(transmission, picker: departure?.watched(picker) ?? picker, handed: departure?.handed) else {
+                statesDropped += 1
+                return false
+            }
+        } else {
+            guard effects.count == 1, case .transmit(let transmission) = effects[0] else { statesDropped += 1; return false }
+            var permission: PhonePermission?
+            if case .mainPicker = pickerLaunch { permission = PhonePermission(check: { pickerLaunch.current }) }
+            guard transmit(transmission, picker: departure?.watched(permission) ?? permission, handed: departure?.handed) else {
+                statesDropped += 1
+                return false
+            }
         }
         statesAnswered += 1
-        for case .transmit(let transmission) in effects { set?.transmit(transmission) }
+        return true
+    }
+
+    // MARK: The list of assistants and the AI choices
+
+    private var listWatch = PhoneListWatch()
+    /// Of this one only the hints are used: for phones that asked for the
+    /// AI choices and got none.
+    private var choiceWatch = PhoneListWatch()
+    private var missNoted: [String: LinkTime] = [:]
+
+    /// How long a question is tried again before the phone gets the answer
+    /// without the list or the AI choices.
+    private static let trySeconds = 3.0
+    /// How often the answer to one question may leave, whatever is reported
+    /// of it: once, and once more if it seems not to be on its way.
+    private static let sendings = 2
+
+    /// One answer on its way out. Just before it leaves, its permission is
+    /// looked at once more, and a file that is busy at that instant stops it.
+    final class Departure: @unchecked Sendable {
+        private let lock = NSLock()
+        private var gone = false
+        private let reports: AsyncStream<Bool>
+        private let report: AsyncStream<Bool>.Continuation
+        /// The list it carries. Read and written on the main actor only.
+        var list: ControlMessage?
+
+        init() { (reports, report) = AsyncStream<Bool>.makeStream() }
+
+        /// The last look let it go.
+        var left: Bool { lock.withLock { gone } }
+        private func leaves() { lock.withLock { gone = true } }
+
+        func watched(_ permission: PhonePermission?) -> PhonePermission {
+            PhonePermission(handoff: { [self] send in
+                guard let permission else {
+                    leaves()
+                    send()
+                    return true
+                }
+                return permission.handoff {
+                    self.leaves()
+                    send()
+                }
+            })
+        }
+
+        var handed: RelaySet.Taken {
+            return { [report] taken in
+                report.yield(taken)
+                report.finish()
+            }
+        }
+
+        /// Nil when nobody said it in time: then it may have gone out. The
+        /// last try can begin just before the deadline, so it gets a second.
+        func taken(by deadline: DispatchTime) async -> Bool? {
+            let now = DispatchTime.now()
+            let rest: UInt64 = deadline > now ? deadline.uptimeNanoseconds - now.uptimeNanoseconds : 0
+            let limit = Task { [report] in
+                try? await Task.sleep(nanoseconds: max(rest, 1_000_000_000))
+                report.finish()
+            }
+            defer { limit.cancel() }
+            for await taken in reports { return taken }
+            return nil
+        }
+    }
+
+    private func endQuestion(_ question: PhoneRequestContext) {
+        for entry in liveRequests where entry.validity === question.validity { entry.inquiry?.lifetime.revoke() }
+        liveRequests.removeAll { $0.validity === question.validity }
+        requestsInFlight -= 1
+    }
+
+    /// Answers a question for the list. A change, a settings save or another
+    /// question can be in the way for a moment, and nothing is held between
+    /// two tries, so that it can finish. Reading twice is harmless.
+    private func answerDirectory(_ message: ControlMessage, _ question: PhoneRequestContext, epoch mine: Int,
+                                 manager: ConversationManager) async {
+        let phone = question.device.hex
+        defer { endQuestion(question) }
+        let deadline = DispatchTime.now() + Self.trySeconds
+        var original: ControlMessage?
+        var left = 0
+        while true {
+            if let end = ended(question, of: nil, epoch: mine, manager: manager) {
+                manager.phoneDiscovery.obstacle = end
+                break
+            }
+            if let name = manager.phoneDiscoveryObstacle ?? manager.mainWorkObstacle {
+                manager.phoneDiscovery.obstacle = name
+            } else if let asked = askAgain(message, question, manager: manager) {
+                manager.phoneDiscovery.obstacle = "question not admitted"
+                let departure = Departure()
+                original = await manager.phoneState(message, context: asked) { result, permission in
+                    // The writer and this very try must both still be
+                    // registered when the list is handed over.
+                    guard self.currentPickerReply(asked, epoch: mine, list: true),
+                          asked.inquiry?.lifetime.isValid == true,
+                          self.answer(result, context: asked, epoch: mine, directory: permission, departure: departure)
+                    else { return false }
+                    departure.list = result
+                    return true
+                }
+                if let list = departure.list {
+                    let taken = await departure.taken(by: deadline)
+                    if taken == true {
+                        listTold(list, for: message, to: phone)
+                        return
+                    }
+                    if taken == nil { left = Self.sendings } else if departure.left { left += 1 }
+                    manager.phoneDiscovery.obstacle = "sending the list"
+                }
+            } else {
+                manager.phoneDiscovery.obstacle = "phone link not ready"
+            }
+            guard DispatchTime.now() < deadline, left < Self.sendings else { break }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        let obstacle = manager.phoneDiscovery.obstacle
+        if obstacle != Self.phoneGone { listWatch.missed(by: phone, tick: ticks) }
+        noteMissing("list of assistants", obstacle)
+        // After the last sending the list may still arrive.
+        guard left < Self.sendings, await question.validity.settled() else { return }
+        if original == nil { original = await PhoneStateSnapshot.build(manager, request: message, context: question) }
+        answer(original, context: question, epoch: mine)
+    }
+
+    /// The same for the AI choices, in the first assistant and in the
+    /// others. They come in an answer of their own, so nothing else waits
+    /// for them.
+    private func answerChoices(_ message: ControlMessage, _ question: PhoneRequestContext, of association: LinkAssociation?,
+                               epoch mine: Int, manager: ConversationManager) async {
+        let phone = question.device.hex
+        defer { endQuestion(question) }
+        let deadline = DispatchTime.now() + Self.trySeconds
+        var original: ControlMessage?
+        var left = 0
+        var obstacle = ""
+        while true {
+            if let end = ended(question, of: association, epoch: mine, manager: manager) {
+                obstacle = end
+                break
+            }
+            obstacle = "phone link not ready"
+            if let name = manager.phonePickerObstacle {
+                obstacle = name
+            } else if let asked = askAgain(message, question, manager: manager) {
+                let state = await manager.phoneState(message, context: asked)
+                if state?.value("sections")?.member("providers")?.member("picker") == nil {
+                    original = state
+                    obstacle = manager.phonePickerObstacle ?? manager.phoneDiscovery.pickerObstacle
+                } else if let inquiry = asked.inquiry, currentPickerReply(asked, epoch: mine),
+                          membership == nil || inquiry.delivery.permission != nil {
+                    let departure = Departure()
+                    if answer(state, context: asked, epoch: mine, pickerLaunch: inquiry.pickerLaunch,
+                              extraDelivery: inquiry.delivery.permission, departure: departure) {
+                        let taken = await departure.taken(by: deadline)
+                        if taken == true {
+                            choiceWatch.got(phone)
+                            return
+                        }
+                        if taken == nil { left = Self.sendings } else if departure.left { left += 1 }
+                    }
+                    obstacle = "sending them"
+                } else {
+                    obstacle = "question no longer registered"
+                }
+            }
+            guard DispatchTime.now() < deadline, left < Self.sendings else { break }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        if obstacle != Self.phoneGone { choiceWatch.missed(by: phone, tick: ticks) }
+        noteMissing("AI choices", obstacle)
+        guard left < Self.sendings, await question.validity.settled() else { return }
+        if original == nil { original = await PhoneStateSnapshot.build(manager, request: message, context: question) }
+        answer(original, context: question, epoch: mine)
+    }
+
+    /// Such a phone is not told to ask again.
+    private static let phoneGone = "the phone was removed or its data deleted"
+
+    /// What has ended a question for certain, for the log. Nil while it can
+    /// still be answered.
+    private func ended(_ question: PhoneRequestContext, of association: LinkAssociation?, epoch mine: Int,
+                       manager: ConversationManager) -> String? {
+        guard started, !Task.isCancelled, PhoneExperiment.isEnabled(), !manager.upgradeShutdown.exiting,
+              !HostQuit.shared.sealed, !HostExitPlan.closing else { return "this assistant is stopping" }
+        guard mine == epoch, let link = machine else { return "the phone link was read again" }
+        let now = phones(link)
+        guard link.wipeGeneration == question.wipeGeneration, (now.allowed + now.unchecked).contains(where: {
+            $0.key == question.device && $0.pairingGeneration == question.pairingGeneration && $0.association == association
+        }) else { return Self.phoneGone }
+        guard !question.validity.isRevoked else { return "its permission ended" }
+        guard let entry = liveRequests.first(where: { $0.validity === question.validity }),
+              Self.pickerRouteCurrent(connection: entry.connection, current: enrollmentConnections[entry.device],
+                                      route: entry.route) else { return "the phone has a new connection" }
+        return nil
+    }
+
+    /// The same question with a fresh admission. The one before ended with
+    /// whatever stood in its way.
+    private func askAgain(_ message: ControlMessage, _ question: PhoneRequestContext,
+                          manager: ConversationManager) -> PhoneRequestContext? {
+        guard inquiryAdmitted, recentlyHeard(question.device.hex), let link = machine,
+              link.assistant == secret?.publicKey,
+              let index = liveRequests.firstIndex(where: { $0.validity === question.validity }),
+              let connection = liveRequests[index].connection, let route = liveRequests[index].route,
+              let device = link.devices.first(where: { $0.key == question.device }),
+              device.wipeAcknowledged == link.wipeGeneration,
+              let writer = manager.settingsWriterStorage else { return nil }
+        let main = membership == nil
+        let extra = main ? nil : PhoneExtraPicker.Pin(manager, writer: writer, assistant: link.assistant)
+        guard main || extra != nil else { return nil }
+        liveRequests[index].inquiry?.lifetime.revoke()
+        var asked = question
+        let inquiry = PhoneInquiry(service: self, message: message, epoch: epoch, assistant: link.assistant,
+                                   device: device, extra: extra, context: question, connection: connection, route: route,
+                                   admission: writer.renameAdmission.ticket(),
+                                   pickerLaunch: .picker(production: true, main: main))
+        liveRequests[index].inquiry = inquiry
+        asked.inquiry = inquiry
+        return asked
+    }
+
+    /// One line a minute at most for each condition, and nothing else in it.
+    private func noteMissing(_ what: String, _ why: String) {
+        let line = "\(what) \(why)"
+        if let last = missNoted[line], last.adding(seconds: 60) > clock.now() { return }
+        missNoted[line] = clock.now()
+        print("[ConversationManager] Phone app: a phone got no \(what) (\(why)).")
+    }
+
+    /// It may have been a question, and it can't be opened any more.
+    private func noteUnopened(_ event: RelaySetEvent) {
+        if case .wrap(_, _, let live) = event, live { noteMissing("answer", "the phone link was read again") }
+    }
+
+    private func listTold(_ reply: ControlMessage, for message: ControlMessage, to phone: String) {
+        guard let key = secret?.publicKey,
+              let directory = try? AssistantDiscovery.directory(in: reply, for: message, main: key) else { return }
+        if listWatch.told(directory, to: phone) { listWatch.owe(presentPhones.filter { $0 != phone }, tick: ticks) }
+    }
+
+    private var presentPhones: Set<String> {
+        Set((machine?.devices ?? []).filter { isConnected($0.key) }.map { $0.key.hex })
+    }
+
+    /// Every tick, for the first assistant only.
+    private func watchList() {
+        guard configuration.production, publisher != nil, let manager = carriers as? ConversationManager,
+              let key = secret?.publicKey else { return }
+        let present = presentPhones
+        guard !present.isEmpty else { return }
+        if listWatch.wantsLook(tick: ticks), let now = listWatch.look(main: key), listWatch.saw(now) {
+            listWatch.owe(present, tick: ticks)
+        }
+        giveListHints(manager, to: present)
+    }
+
+    /// A phone asks as soon as it is told, so it is told when there is a
+    /// list to get, not before.
+    private func giveListHints(_ manager: ConversationManager, to present: Set<String>) {
+        let phones = listWatch.due(among: present, tick: ticks)
+        guard !phones.isEmpty, manager.phoneDiscoveryObstacle == nil, manager.mainWorkObstacle == nil,
+              PhoneOperationActivation.Launch.picker(production: true, main: true).currentDirectory else { return }
+        guard let source = try? DirectoryObservations.Owner(manager, nonblocking: true).prepare(),
+              let roster = try? MachineDirectory().status(), (try? source.inputs(roster)) != nil else {
+            // This reads the settings, so not at every tick.
+            return listWatch.owe(phones, tick: ticks + PhoneListWatch.retryTicks)
+        }
+        listWatch.hint(phones)
+        sendStateChanged(to: phones)
+    }
+
+    /// Every tick, in every assistant: a phone that got no AI choices is
+    /// told once they can be read again. It asks then.
+    private func giveChoiceHints() {
+        guard configuration.production, let manager = carriers as? ConversationManager else { return }
+        // As before an answer: still paired, and nothing of it left to delete.
+        let able = (machine?.devices ?? []).filter { isConnected($0.key) && $0.wipeAcknowledged == machine?.wipeGeneration }
+        let phones = choiceWatch.due(among: Set(able.map { $0.key.hex }), tick: ticks)
+        guard !phones.isEmpty, manager.phonePickerObstacle == nil,
+              (try? PhonePrivateFile.lock(StoragePaths.configRoot.appendingPathComponent("secrets.lock"))) != nil else { return }
+        choiceWatch.hint(phones)
+        sendStateChanged(to: phones)
     }
 
     /// Ephemeral: "an open page should read `state` again", to the phones
     /// heard in the last two minutes (plan §3.8). A lost one is lost.
-    func sendStateChanged() {
+    func sendStateChanged(to phones: Set<String>? = nil) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started, usable(), let link = machine, let message = try? ControlMessage(.stateChanged, []) else { return }
-        for device in link.devices where isConnected(device.key) {
+        for device in link.devices where isConnected(device.key) && phones?.contains(device.key.hex) != false {
             guard let effects = try? link.unnumbered(message, to: device.key, now: clock.now()) else { continue }
-            for case .transmit(let transmission) in effects { set?.transmit(transmission) }
+            for case .transmit(let transmission) in effects { transmit(transmission) }
             stateHints += 1
         }
     }
     private var stateHints = 0
+
+    // MARK: Working or free
+
+    /// What this assistant does now, as far as this link was told.
+    private var working: Bool?
+    /// What the phones were last told of it.
+    private var workSaid: Bool?
+    private var workLook: Task<Void, Never>?
+
+    /// A task began or ended. Only noted here: the phones are told in a step
+    /// of its own, so nothing in it can delay or fail the turn. An end waits
+    /// a second, so a task that begins right after another shows as one.
+    func workChanged(_ now: Bool) {
+        working = now
+        workLook?.cancel()
+        workLook = Task { [weak self] in
+            if !now { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            guard !Task.isCancelled, let self else { return }
+            self.workLook = nil
+            self.sayWork()
+        }
+    }
+
+    /// Ephemeral and without content, to the phones heard in the last two
+    /// minutes and those whose app is open, however quiet. A lost one is
+    /// lost: a phone that shows a task asks about it from time to time.
+    /// While the files are not known, a later tick tries again.
+    private func sayWork() {
+        guard let working, working != workSaid, workLook == nil, started, usable(), let link = machine,
+              let message = try? ControlMessage(.status, [.init("state", .string(working ? "working" : "idle"))]) else { return }
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
+        workSaid = working
+        let now = phones(link)
+        for device in now.allowed + now.unchecked where isConnected(device.key) || delivery.isOpen(device.key) {
+            guard let effects = try? link.unnumbered(message, to: device.key, now: clock.now()) else { continue }
+            for case .transmit(let transmission) in effects { transmit(transmission) }
+        }
+    }
+
+    /// After a change, whatever its outcome. The phones are told now, or at
+    /// a later tick if the list can't be read yet. The first extra also
+    /// needs the record of phones before it can be shown.
+    func assistantsChanged() {
+        if let key = secret?.publicKey { refreshMembership(key: key) }
+        guard configuration.production, let manager = carriers as? ConversationManager,
+              let key = secret?.publicKey else { return sendStateChanged() }
+        // Told now, so not once more by the next look.
+        if let now = listWatch.look(main: key) { _ = listWatch.saw(now) }
+        let present = presentPhones
+        listWatch.owe(present, tick: ticks)
+        giveListHints(manager, to: present)
+    }
 
     /// What a request's answer may carry: the closed schema's limits
     /// (`code` a token of at most 32 bytes; at most 200 lines of at most
@@ -2512,11 +4509,26 @@ final class PhoneLinkService: ChatChannel {
 
     // MARK: Delivery supervision (stage S11): records, pings, relays
 
+    /// Capture the lifetime of the work as well as the entire registration.
+    /// A legacy replacement can change just the route in the same second.
+    func pingIsCurrent(_ registration: PhonePushRegistration) -> @MainActor @Sendable () -> Bool {
+        let mine = epoch
+        let wipe = machine?.wipeGeneration
+        return { [weak self] in
+            guard let self, self.started, self.epoch == mine, self.usable(), let link = self.machine,
+                  link.wipeGeneration == wipe,
+                  let device = link.devices.first(where: { LinkText.same($0.key.hex, registration.key) }),
+                  device.pairingGeneration == registration.pairing else { return false }
+            return self.delivery.registration(for: device) == registration
+        }
+    }
+
     /// A supervised text was written: its record, from the counters that
     /// moved in its commit (one number per phone it went to: its last).
     private func superviseWritten(_ text: String, mid chosen: String?, before: [String: Int64], in link: AssistantLink, rumors: [String]) {
         var phones: [PhoneRecipient] = []
-        for device in link.devices {
+        let now = self.phones(link)
+        for device in now.allowed + now.unchecked {
             guard let earlier = before[device.key.hex], device.counter > earlier else { continue }
             phones.append(PhoneRecipient(key: device.key.hex, pairing: device.pairingGeneration, number: device.counter))
         }
@@ -2531,19 +4543,23 @@ final class PhoneLinkService: ChatChannel {
     private func superviseDelivery() {
         guard pause == nil, filesKnown, let link = machine else { return }
         let now = clock.now()
-        let devices = link.devices
+        let (devices, unchecked) = phones(link)
         let possible = carriers?.phoneFallbackIsPossible ?? false
         delivery.reloadRecordsIfUnknown()
-        delivery.review(now: now, devices: devices, wipe: link.wipeGeneration, telegram: possible) { text in
+        delivery.review(now: now, devices: devices + unchecked, wipe: link.wipeGeneration, telegram: possible) { text in
             self.carriers?.handPhoneFallback(text)
         }
         let pings = delivery.pings(now: now, devices: devices, heard: heard, endpoint: configuration.pushEndpoint != nil)
         if let endpoint = configuration.pushEndpoint {
             let group = loop
             for registration in pings {
+                let current = pingIsCurrent(registration)
                 Task { [weak self] in
-                    let ok = await PhonePush.ping(registration, endpoint: endpoint, group: group)
-                    self?.delivery.notePing(ok: ok)
+                    guard let self, current(), let key = try? LinkPublicKey(hex: registration.key) else { return }
+                    let permission = self.permission(for: key)
+                    let ok = await PhonePush.ping(registration, endpoint: endpoint, group: group,
+                                                  permission: permission, current: current)
+                    self.delivery.notePing(ok: ok)
                 }
             }
         }
@@ -2659,8 +4675,15 @@ final class PhoneLinkService: ChatChannel {
     /// the list, then the announcement's entry (written by `upkeepRelays`,
     /// which writes it again until it is in the log). Returns the new list.
     func changeRelays(_ change: RelayChange, defaults: [String]) -> Result<[String], RelayRefusal> {
+        guard grantTransition == nil else { return .failure(.filesNotKnown) }
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started else { return .failure(.stopped) }
         guard usable(), let link = machine, let saved = relayAddresses(), var state = delivery.relayState else {
+            return .failure(.filesNotKnown)
+        }
+        guard link.delegatedAssociations.count == link.devices.filter({ $0.association != nil }).count else {
             return .failure(.filesNotKnown)
         }
         let current = saved.isEmpty ? defaults : saved
@@ -2749,10 +4772,14 @@ final class PhoneLinkService: ChatChannel {
     /// last removed phone still told, or at their time. The connections
     /// follow.
     private func upkeepRelays(again: Bool) {
+        let decision = self.authority
+        decision?.begin()
+        defer { decision?.end() }
         guard pause == nil, filesKnown, var link = machine, var state = delivery.relayState else { return }
         // (Nothing kept and nothing announced, the usual case: no file is
         // read.)
         guard state.announcement != nil || !state.kept.isEmpty else { return }
+        guard link.delegatedAssociations.count == link.devices.filter({ $0.association != nil }).count else { return }
         // (Codex S11 round 1, R1) While the list cannot be read, nothing is
         // settled: what is kept stays kept and an announcement waits.
         guard let list = relayAddresses() else { return }
@@ -2873,8 +4900,13 @@ final class PhoneLinkService: ChatChannel {
             // run, a text waits here (the next tick asks again). Nothing
             // is refused and nothing is stored.
             guard carriers.phoneIntakeIsOpen else { return }
-            let item = waiting.removeFirst()
+            // What came from a phone that cannot be checked now waits here
+            // too.
+            let unchecked = machine.map { phones($0).unchecked } ?? []
+            guard let next = waiting.firstIndex(where: { item in !unchecked.contains { $0.key == item.device } }) else { return }
+            let item = waiting.remove(at: next)
             let mine = epoch
+            guard admitted(item, epoch: mine) else { continue }
             switch item.kind {
             case .file(let description, let of):
                 await takeFile(item, description, inline: nil, attachedTo: of, carriers: carriers, epoch: mine)
@@ -2895,8 +4927,8 @@ final class PhoneLinkService: ChatChannel {
             // before the wait, not after: a phone paired while the text
             // was inside the assistant gets nothing from before its
             // pairing).
-            let audience = machine.map { Scope($0) }
-            handing = true
+            let audience = machine.map { scope($0) }
+            guard admitted(item, epoch: mine, claim: true) else { continue }
             let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text, itemID: item.itemID, device: item.device.hex)
             handing = false
             // The link this piece was working for is gone (a stop, a
@@ -2904,10 +4936,16 @@ final class PhoneLinkService: ChatChannel {
             // link in memory. Whatever the core stored is found by the
             // recovery asked for here. (The copy for the other phones is
             // not made then: at most once, see `mirror`.)
+            let decision = authority
+            decision?.begin()
+            defer { decision?.end() }
             guard started, mine == epoch, usable(), var link = machine else {
                 recoverSoon = true
                 continue
             }
+            // An independent phone's already accepted carrier still
+            // belongs to the chat even if its sender left meanwhile.
+            if audience?.delegated.contains(item.device.hex) == true, !admitted(item, epoch: mine) { continue }
             let effects = link.carrierOutcome(item, saved.outcome, now: clock.now())
             machine = link
             run(effects)
@@ -2958,7 +4996,9 @@ final class PhoneLinkService: ChatChannel {
     /// computer fetches (`BlobEndpoint`), a 404 and bytes that do not hash
     /// to `x` move on to the next; a size over the cap ends it at once.
     /// Nothing is decrypted before its hash is checked.
-    func fetch(_ description: DirectMessage.FileDescription, inline: String?) async -> Fetched {
+    func fetch(_ description: DirectMessage.FileDescription, inline: String?, permission: PhonePermission? = nil) async -> Fetched {
+        var client = blobClient
+        client.permission = permission
         let cap = BlossomClient.maximumStoredBytes
         if let size = description.encryptedSize, size > Int64(cap) { return .refused("too_large") }
         if let inline {
@@ -2972,7 +5012,7 @@ final class PhoneLinkService: ChatChannel {
         var refusedAddresses = 0
         let urls = [description.url] + description.fallbackURLs
         for url in urls {
-            switch await blobClient.download(url, maximumBytes: cap) {
+            switch await client.download(url, maximumBytes: cap) {
             case .bytes(let stored):
                 if let plain = try? BlobCipher.decrypt(stored, description: description) { return .plain(plain) }
             case .gone:
@@ -3003,9 +5043,9 @@ final class PhoneLinkService: ChatChannel {
         // §5.2): the phones that are paired now, as it is handed over,
         // before the fetch (a phone paired while the file was fetched or
         // inside the assistant gets nothing from before its pairing).
-        let audience = machine.map { Scope($0) }
-        handing = true
-        let fetched = await fetch(description, inline: inline)
+        let audience = machine.map { scope($0) }
+        guard admitted(item, epoch: mine, claim: true) else { return }
+        let fetched = await fetch(description, inline: inline, permission: permission(for: item.device))
         var notice: String?
         var first = false
         let outcome: CarrierOutcome
@@ -3017,7 +5057,7 @@ final class PhoneLinkService: ChatChannel {
             filesNotFetched += 1
             outcome = .notSaved
         case .plain(let bytes):
-            guard started, mine == epoch, usable() else {
+            guard admitted(item, epoch: mine) else {
                 handing = false
                 recoverSoon = true
                 return
@@ -3031,10 +5071,14 @@ final class PhoneLinkService: ChatChannel {
             first = taken.first
         }
         handing = false
+        let decision = authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started, mine == epoch, usable(), var link = machine else {
             recoverSoon = true
             return
         }
+        guard admitted(item, epoch: mine) else { return }
         let effects = link.carrierOutcome(item, outcome, now: clock.now())
         machine = link
         run(effects)
@@ -3099,13 +5143,15 @@ final class PhoneLinkService: ChatChannel {
     ) async {
         let sender = item.device
         func meant(_ link: AssistantLink) -> [LinkPublicKey] { audience.still(in: link, except: sender) }
-        guard let before = machine, before.wipeGeneration == audience.wipe, !meant(before).isEmpty else { return }
+        guard admitted(item, epoch: mine), let before = machine, before.wipeGeneration == audience.wipe, !meant(before).isEmpty else { return }
         guard let hosts = blobHosts, let sealed = try? BlobCipher.seal(bytes, entropy: &entropy) else {
             fileMirrorsLost += 1
             return
         }
         let mid = LinkHex.encode(entropy.nextBytes(8))
-        let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: blobClient, now: { self.clock.now().milliseconds })
+        var client = blobClient
+        client.permission = uploadPermission(meant(before), sender: sender)
+        let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: client, now: { self.clock.now().milliseconds })
         let body: LinkEnvelope.Body
         switch sent {
         case .failure:
@@ -3120,12 +5166,15 @@ final class PhoneLinkService: ChatChannel {
         }
         // The link may have changed while the copy was uploaded (or the
         // copy was ended).
-        guard started, mine == epoch, !Task.isCancelled else {
+        await waitUntilChecked()
+        let decision = authority
+        decision?.begin()
+        defer { decision?.end() }
+        guard admitted(item, epoch: mine), !Task.isCancelled else {
             fileMirrorsLost += 1
             return
         }
-        if hasKept { flush() }
-        guard !hasKept, usable(), var current = machine else {
+        guard !hasKept || flush(), usable(), var current = machine else {
             fileMirrorsLost += 1
             return
         }
@@ -3160,16 +5209,67 @@ final class PhoneLinkService: ChatChannel {
         // uploaded again after the sweep only for one of them that owes it.
         let present = link.devices.filter { isConnected($0.key) }.map(\.key.hex)
         let client = blobClient
+        let mine = epoch
         blobUpkeep = Task { [weak self] in
             guard let self else { return }
+            defer { self.blobUpkeep = nil }
+            @MainActor func recipients(_ mid: String) -> [LinkPublicKey] {
+                guard self.started, self.epoch == mine, self.usable(), let current = self.machine else { return [] }
+                let active = Set(current.devices.map { $0.key.hex })
+                return current.owers(of: mid)?.filter { present.contains($0.hex) && active.contains($0.hex) } ?? []
+            }
             await self.blobs.tick(
-                owes: { [weak self] mid in self?.machine?.owes(messageID: mid) },
-                presentOwer: { [weak self] mid in
-                    self?.machine?.owers(of: mid)?.contains { owner in present.contains { LinkText.same($0, owner.hex) } } ?? false
-                },
-                client: client, now: { self.clock.now().milliseconds })
-            await self.carriers?.phoneFilesTick()
-            self.blobUpkeep = nil
+                owes: { mid in
+                    guard self.started, self.epoch == mine, self.usable(), let current = self.machine else { return nil }
+                    return self.deciding {
+                        guard current.delegatedAssociations.count == current.devices.filter({ $0.association != nil }).count
+                        else { return nil }
+                        return current.owes(messageID: mid)
+                    }
+                }, presentOwer: { !recipients($0).isEmpty }, client: client,
+                permission: { self.uploadPermission(recipients($0)) }, now: { self.clock.now().milliseconds })
+            guard self.started, self.epoch == mine, self.usable() else { return }
+            if self.membership != nil, let manager = self.carriers as? ConversationManager {
+                await self.releaseExtraMedia(manager, epoch: mine)
+            } else {
+                await self.carriers?.phoneFilesTick()
+            }
+        }
+    }
+
+    /// The ordinary carrier tick admits a batch. An extra needs a fresh
+    /// decision for each expired attachment, including after a prior
+    /// acceptance suspended. Leave blocked files alone without stalling
+    /// another phone. Only remove the exact entry that was accepted.
+    private func releaseExtraMedia(_ manager: ConversationManager, epoch mine: Int) async {
+        guard let list = manager.readPhoneMedia() else { return }
+        for entry in list {
+            guard started, epoch == mine, usable(), !manager.admissionPaused,
+                  !manager.isRestoringMind, manager.phoneIntakeIsOpen else { return }
+            guard Date().timeIntervalSince1970 - entry.at >= ConversationManager.phoneMediaWindowSeconds,
+                  let id = UUID(uuidString: entry.carrier), !manager.phoneMediaClaimed.contains(entry.carrier),
+                  manager.readPhoneMedia()?.contains(entry) == true else { continue }
+            let names = (entry.images + entry.documents).map(\.name)
+            let stored = Set((manager.messages + manager.pendingMidTurnMessages).flatMap {
+                $0.imageFileNames + $0.documentFileNames
+            })
+            if names.isEmpty || !names.allSatisfy(stored.contains) {
+                let claimed = deciding {
+                    guard machine?.devices.contains(where: { $0.key.hex == entry.device }) == true else { return false }
+                    return manager.phoneMediaClaimed.insert(entry.carrier).inserted
+                }
+                guard claimed else { continue }
+                let message = Message(id: id, role: .user, content: "", timestamp: manager.phoneCarrierStamp(),
+                                      imageFileNames: entry.images.map(\.name), documentFileNames: entry.documents.map(\.name),
+                                      imageFileSizes: entry.images.map(\.size), documentFileSizes: entry.documents.map(\.size),
+                                      originChannel: Self.address)
+                let accepted = await manager.acceptPhoneMessage(message)
+                manager.phoneMediaClaimed.remove(entry.carrier)
+                guard case .saved = accepted.outcome else { continue }
+            }
+            guard started, epoch == mine, usable(), let remaining = manager.readPhoneMedia(),
+                  remaining.contains(entry) else { continue }
+            _ = manager.writePhoneMedia(remaining.filter { $0 != entry })
         }
     }
 
@@ -3178,6 +5278,120 @@ final class PhoneLinkService: ChatChannel {
     /// phone's pairing id.
     var assistantPublicKeyHex: String? { secret?.publicKey.hex }
 
+    // Select the discovery path only. Neither path can admit a caller on this alone.
+    var isProduction: Bool { configuration.production }
+
+    // Structural only. No Link decision or retained permission under the
+    // writer's locks. This never supplies a directory or enrollment identity.
+    func extraPickerIdentity(for manager: ConversationManager) throws -> LinkPublicKey {
+        guard configuration.production, AssistantProfile.isExtra, publisher == nil,
+              let membership, membership.profile == AssistantProfile.selectedName,
+              membership.config == StoragePaths.configRoot, membership.root == StoragePaths.dataRoot,
+              disk.directory.path.utf8.elementsEqual(membership.root.path.utf8),
+              manager.appFolder.path.utf8.elementsEqual(disk.directory.path.utf8),
+              manager.phoneDiscovery.active == nil, carriers === manager, manager.phoneLink === self,
+              (manager.channels[.phone] as? PhoneLinkService) === self,
+              started, !recoverSoon, grantTransition == nil, pause == nil, filesKnown, hasReceipts,
+              let key = secret?.publicKey, machine?.assistant == key, authority?.key == key
+        else { throw PhonePrivateFile.Unknown() }
+        return key
+    }
+
+    /// A cached no-key, stopped or recovering service cannot vouch for a
+    /// new identity. Never revive it as a side effect of local management.
+    func mainIdentity(for manager: ConversationManager) throws -> LinkPublicKey {
+        guard configuration.production else { throw PhonePrivateFile.Unknown() }
+        return try attachedMainIdentity(manager)
+    }
+
+    /// Only the isolated dispatch exercise can opt in here.
+    func pickerLabOwner(_ manager: ConversationManager) -> Bool {
+        guard !configuration.production, adaCLIVersion.hasSuffix("-dev"),
+              let writer = manager.settingsWriterStorage, carriers === manager,
+              membership == nil, publisher != nil else { return false }
+        return PhoneChannelSelftest.pickerDispatchEnabled(manager, self, writer)
+    }
+
+    // Structural owner only. The caller must also hold the exact inquiry
+    // or numbered registration. Safe inside the writer's locked handoff.
+    func mainPickerIdentity(for manager: ConversationManager) throws -> LinkPublicKey {
+        guard configuration.production, AssistantProfile.isDefault, MemberEntry.generation == nil,
+              manager.phoneLink === self, (manager.channels[.phone] as? PhoneLinkService) === self,
+              manager.appFolder.path.utf8.elementsEqual(disk.directory.path.utf8),
+              let writer = manager.settingsWriterStorage, writer.host === manager,
+              SettingsClient.inProcessWriter === writer, LiveEnrollment.owns(manager)
+        else { throw PhonePrivateFile.Unknown() }
+        if let member = MemberEntry.current {
+            guard !member.sidecar.coordinator, manager.upgradeMonitorTask?.isCancelled == false
+            else { throw PhonePrivateFile.Unknown() }
+        } else if manager.upgradeMonitorTask != nil || CoordinationMode.active { throw PhonePrivateFile.Unknown() }
+        return try discoveryIdentity(for: manager)
+    }
+
+    /// Picker reads never use the dispatch lab's directory identity. Check
+    /// the original Link registration again outside the membership locks.
+    func pickerReadIdentity(for manager: ConversationManager, inquiry: PhoneInquiry,
+                            context: PhoneRequestContext) throws -> LinkPublicKey {
+        guard configuration.production, inquiry.association == nil,
+              registeredInquiry(inquiry.message, context: context, carriers: manager) === inquiry
+        else { throw PhonePrivateFile.Unknown() }
+        return try mainPickerIdentity(for: manager)
+    }
+
+    private func attachedMainIdentity(_ manager: ConversationManager) throws -> LinkPublicKey {
+        guard publisher != nil, membership == nil, carriers === manager,
+              disk.directory.path == StoragePaths.dataRoot.path, started, !recoverSoon,
+              grantTransition == nil, pause == nil, filesKnown, let secret else { throw PhonePrivateFile.Unknown() }
+        return secret.publicKey
+    }
+
+    func discoveryIdentity(for manager: ConversationManager) throws -> LinkPublicKey {
+        guard let publisher, publisher.root.path.utf8.elementsEqual(MachinePaths.defaultDataRoot().path.utf8),
+              publisher.registry.path.utf8.elementsEqual(MachinePaths.sharedRoot().path.utf8),
+              publisher.storeLock == PhoneMainMembership.live.storeLock else { throw PhonePrivateFile.Unknown() }
+        if configuration.production { return try mainIdentity(for: manager) }
+        guard adaCLIVersion.hasSuffix("-dev"), PhoneChannelSelftest.discoveryService === self || pickerLabOwner(manager)
+        else { throw PhonePrivateFile.Unknown() }
+        return try attachedMainIdentity(manager)
+    }
+
+    var usesFixtureCarriers: Bool {
+        adaCLIVersion.hasSuffix("-dev") && !configuration.production && carriers != nil && !(carriers is ConversationManager)
+    }
+
+    func enrollmentPin(_ request: PhoneOperationRequest, carriers owner: ConversationManager,
+                       submission: PhoneRequestValidity) -> PhoneOperationActivation.Enrollment? {
+        guard configuration.production, registeredEnrollment(request, carriers: owner) === submission else { return nil }
+        return liveRequests.first { $0.validity === request.context.validity }?.mainEnrollment?.pin
+    }
+
+    /// Enrollment has a separate, numbered callback. A new context with
+    /// identical fields cannot borrow this submission or substitute its item.
+    func registeredEnrollment(_ request: PhoneOperationRequest, carriers owner: ConversationManager) -> PhoneRequestValidity? {
+        let context = request.context
+        guard !Task.isCancelled, request.service === self, carriers === owner, request.association == nil,
+              request.assistant == request.operation.computer, let lifetime = context.enrollment,
+              let entry = liveRequests.first(where: { $0.validity === context.validity }),
+              let (receipt, original) = entry.submission, receipt == request.item, lifetime === original,
+              let operation = entry.enrollment,
+              PhoneEnrollmentSession.sameSubmission(request.operation, original: operation, context: context,
+                  validity: entry.validity, id: entry.id, device: entry.device, pairing: entry.pairing, wipe: receipt.generation)
+        else { return nil }
+        guard lifetime.isValid, upgradeWorkBusy, inquiryAdmitted,
+              enrollmentTransport(operation, context: context) != nil, let link = machine,
+              link.assistant == request.assistant,
+              deciding({
+                  link.isAuthorized(context.device, pairing: entry.pairing) && link.devices.contains {
+                      $0.key == context.device && $0.pairingGeneration == entry.pairing &&
+                          $0.association == nil && $0.wipeAcknowledged == context.wipeGeneration
+                  }
+              }), lifetime.isValid else {
+            lifetime.revoke()
+            return nil
+        }
+        return lifetime
+    }
+
     /// (0.2.80) The folder of the link's files (and of the reset epoch and
     /// the confirmation record beside them).
     var dataDirectory: URL { disk.directory }
@@ -3185,6 +5399,7 @@ final class PhoneLinkService: ChatChannel {
     /// (0.2.80) What `reset()` would refuse before it changes anything, so
     /// a caller can ask before writing the reset epoch.
     func resetRefusal() -> PhoneLinkRefusal? {
+        guard grantTransition == nil else { return .busy }
         guard started else { return .stopped }
         guard !draining, waiting.isEmpty else { return .busy }
         return nil
@@ -3390,30 +5605,217 @@ final class PhoneLinkService: ChatChannel {
     /// A sign-in address typed as text: an effect, recorded as begun in
     /// the receipts before it runs, never a message and never run twice.
     private func takeSignIn(_ item: LinkInboundItem, _ text: String, carriers: PhoneLinkCarriers, epoch mine: Int) async {
-        guard var link = machine else { return }
-        do {
-            try link.beginEffect(item)
-            machine = link
-        } catch {
-            // Nothing runs after a failed begin.
-            machine = link
-            suspendIfUnknown()
-            return
+        let begun = deciding {
+            guard admitted(item, epoch: mine), var link = machine else { return false }
+            do {
+                try link.beginEffect(item)
+                machine = link
+                return admitted(item, epoch: mine, claim: true)
+            } catch {
+                machine = link
+                suspendIfUnknown()
+                return false
+            }
         }
-        guard usable() else { return }
-        handing = true
+        guard begun else { return }
         let reply = await carriers.takePhoneSignIn(text)
         handing = false
         // The effect ran. If the link it belonged to is gone, its receipts
         // are found as begun by the recovery and settled `uncertain`; it
         // is not run again.
+        let decision = authority
+        decision?.begin()
+        defer { decision?.end() }
         guard started, mine == epoch, usable(), var after = machine else {
             recoverSoon = true
             return
         }
+        guard admitted(item, epoch: mine) else { return }
         let effects = after.finishEffect(item, outcome: .signIn, now: clock.now(), entropy: &entropy)
         machine = after
         run(effects)
         if let reply { try? deliver(reply, role: .notice, only: item.device) }
+    }
+}
+
+// MARK: - Private owner enrollment
+
+extension PhoneLinkService {
+    /// A newly created owner with confirmed empty phone storage. No ordinary
+    /// code is issued. Loading and first recovery run with the key install.
+    func startForEnrollment() {
+        started = true
+        epoch += 1
+        pause = .noKey
+        startTicker()
+    }
+
+    private var enrollmentAdmitted: Bool {
+        started && !recoverSoon && carriers?.phonePairingIsAdmitted == true && carriers?.phoneIntakeIsOpen == true
+            && (!configuration.production || PhoneExperiment.isEnabled())
+    }
+
+    /// Another grant, or the recovery after one that failed.
+    private var grantIsOnlyLater: Bool { enrollmentAdmitted && (grantTransition != nil || pause == .failedSave) }
+
+    /// A phone's message was saved after `extra` looked at this link: only
+    /// that look is out of date, nothing was refused.
+    func hasMoved(since extra: PhoneEnrollmentExtra) -> Bool {
+        started && secret?.publicKey == extra.running && authority?.pairings != extra.observedPairings
+    }
+
+    func grantReached(_ moment: GrantMoment) async { await grantStepForTesting?(moment) }
+
+    func enrollmentExtra(name: String, defaults: [String]) throws -> PhoneEnrollmentExtra {
+        guard enrollmentAdmitted, grantTransition == nil, let membership, publisher == nil,
+              (pause == .noKey && machine == nil && secret == nil) ||
+                (pause == nil && filesKnown && secret != nil && delivery.relayState != nil)
+        else {
+            throw PhonePrivateFile.Unknown(busy: grantIsOnlyLater)
+        }
+        return PhoneEnrollmentExtra(source: membership, disk: disk, keys: keys, clock: clock,
+                                    configuration: configuration, defaults: defaults, name: name,
+                                    running: secret?.publicKey, observedPairings: authority?.pairings)
+    }
+
+    func issueGrant(_ proposal: PhoneEnrollmentExtra.Proposal, extra: PhoneEnrollmentExtra,
+                    evidence: PhoneEnrollmentEvidence, current: @escaping @Sendable () -> Bool) async throws
+        -> PhoneEnrollmentExtra.Issued {
+        guard enrollmentAdmitted, grantTransition == nil, disk === extra.disk, extra.running == secret?.publicKey,
+              pause == .noKey || (pause == nil && filesKnown), !Task.isCancelled
+        else { throw PhonePrivateFile.Unknown(busy: grantIsOnlyLater) }
+        guard !hasMoved(since: extra) else { throw PhonePrivateFile.Unknown(busy: true) }
+        let transition = PhoneRequestValidity()
+        grantTransition = transition
+        defer { grantTransition = nil }
+        let before = machine
+        let scope = authority
+        let observed = scope?.pairings
+        let mine = epoch
+        let saves = disk.activity.saves
+        var installed = false
+        do {
+            await grantReached(.prepared)
+            let issued = try await Task.detached {
+                try extra.issueGrant(proposal, evidence: evidence, previous: before, scope: scope, observed: observed,
+                                     current: { transition.isValid && current() })
+            }.value
+            await grantReached(.saved)
+            guard started, epoch == mine, transition.isValid, disk.failedSaves == failuresSeen else {
+                throw PhonePrivateFile.Unknown()
+            }
+            issued.scope.observed(Array(issued.saved))
+            authority = issued.scope
+            secret = proposal.key
+            installed = true
+            machine = issued.link
+            pause = nil
+            openOffer = 0
+            if before == nil { recoveries += 1 }
+            guard enrollmentAdmitted, !Task.isCancelled else { throw PhonePrivateFile.Unknown() }
+            plug(enrollmentRelays: proposal.relays)
+            return issued
+        } catch {
+            // This same link took its next step meanwhile (each second, or
+            // with a phone's message), which ends what was prepared on the
+            // step before. Nothing was refused, so the caller asks again.
+            let overtaken = !installed && started && mine == epoch && transition.isRevoked
+            // A save may have replaced a file before reporting failure.
+            // Never install a snapshot over a concurrent live step.
+            if started, mine == epoch, before == nil || disk.activity.saves != saves {
+                pause = .failedSave
+                revokeRequests { _, _ in true }
+                retire()
+            }
+            throw PhonePrivateFile.Unknown(busy: overtaken || AssistantChanges.passing(error))
+        }
+    }
+
+    func canHandOff(_ issued: PhoneEnrollmentExtra.Issued) -> Bool {
+        enrollmentAdmitted && pause == nil && filesKnown && authority === issued.scope &&
+            secret?.publicKey == issued.offer.assistant && authority?.pairings == issued.saved &&
+            set != nil && grantTransition == nil && issued.offer.expiresAt > clock.now().seconds
+    }
+
+    /// Only the registered, numbered request with this exact validity
+    /// object, signer, session and body can acquire this capability.
+    func enrollmentSource(_ operation: AssistantOperation, context: PhoneRequestContext)
+        -> (PhoneMainMembership, PhoneRequestValidity, PhoneRequestValidity, PhoneLinkClock)? {
+        if configuration.production {
+            guard let manager = carriers as? ConversationManager, let active = manager.phoneDiscovery.active,
+                  case .mainEnrollment(let pin) = active.purpose, active.service === self,
+                  pin.operation == operation, active.installation?.matches(active.lifetime, context) == true,
+                  (try? active.check(manager)) != nil else { return nil }
+        }
+        return enrollmentTransport(operation, context: context)
+    }
+
+    // Registration is checked before the writer opens and again within
+    // active.check. Only enrollmentSource may supply the coordinator.
+    private func enrollmentTransport(_ operation: AssistantOperation, context: PhoneRequestContext)
+        -> (PhoneMainMembership, PhoneRequestValidity, PhoneRequestValidity, PhoneLinkClock)? {
+        guard let publisher, membership == nil, enrollmentAdmitted, pause == nil, filesKnown,
+              secret?.publicKey == operation.computer, let link = machine, link.wipeGeneration == context.wipeGeneration,
+              context.pairingGeneration > 0, context.validity.isValid, relaysUp > 0, isConnected(context.device),
+              link.devices.contains(where: {
+                  $0.key == context.device && $0.pairingGeneration == context.pairingGeneration && $0.association == nil
+              }),
+              let entry = liveRequests.first(where: { $0.validity === context.validity }),
+              entry.enrollment == operation, LinkText.same(entry.id, context.requestID), entry.device == context.device.hex,
+              entry.pairing == context.pairingGeneration, let connection = entry.connection, connection.isValid,
+              enrollmentConnections[entry.device] === connection, let route = entry.route, route.isValid else { return nil }
+        if configuration.production {
+            guard let registration = entry.mainEnrollment, let task = registration.task,
+                  task == SettingsCommitGate.currentTaskKey(), !Task.isCancelled,
+                  let (receipt, lifetime) = entry.submission, context.enrollment === lifetime, lifetime.isValid,
+                  receipt.device == entry.device, receipt.generation == context.wipeGeneration, receipt.number > 0,
+                  case .enroll(let device) = operation.action, device != context.device,
+                  operation.target.key != context.device, !operation.target.isMain,
+                  requestWork > 0, requestsInFlight > 0, inquiryAdmitted, link.assistant == operation.computer,
+                  authority?.key == link.assistant, link.isAuthorized(context.device, pairing: entry.pairing),
+                  link.devices.contains(where: {
+                      registration.session.matches($0, context: context, epoch: epoch, connection: connection, route: route)
+                  }), lifetime.isValid else { return nil }
+        }
+        return (publisher, connection, route, clock)
+    }
+
+    func handOffEnrollment(_ offer: PairingOffer, result: AssistantOperationResult, operation: AssistantOperation,
+                           context: PhoneRequestContext, permission: PhonePermission) async -> Bool {
+        // The extra owner has just answered over the socket. Revalidate
+        // the original manager and sealed installation before wrapping it.
+        let manager = carriers as? ConversationManager
+        let active = manager?.phoneDiscovery.active
+        if configuration.production, manager == nil { return false }
+        if let manager {
+            guard let active, active.service === self, case .enrollment(let request, _) = active.origin,
+                  request.operation == operation, request.context.validity === context.validity,
+                  request.context == context, let installation = active.installation else { return false }
+            do {
+                try active.check(manager)
+                try await PhoneEnrollmentSocket.io { try installation.check() }
+                try active.check(manager)
+            } catch { return false }
+        }
+        guard let (_, _, route, _) = enrollmentSource(operation, context: context), let link = machine, let set,
+              let request = try? operation.request(id: context.requestID, pairing: context.pairingGeneration),
+              let grant = try? AssistantEnrollment.grant(for: request, result: result, offer: offer, now: clock.now()),
+              let effects = try? link.unnumbered(grant, to: context.device, now: clock.now()),
+              effects.count == 1, case .transmit(let transmission) = effects[0],
+              transmission.recipient == context.device, transmission.delivery == .ephemeral else { return false }
+        // A timeout can leave work queued on the relay loop.
+        let sending = PhoneRequestValidity()
+        defer { sending.revoke() }
+        let installation = active?.installation
+        let lifetime = active?.lifetime
+        let guarded = PhonePermission(check: {
+            sending.isValid && permission.allows() && installation?.permitsHandoff() != false &&
+                lifetime?.isValid != false && sending.isValid
+        })
+        let sent = await set.transmitGrant(transmission, route: route, permission: guarded)
+        if let manager {
+            guard self.set === set, let active, (try? active.check(manager)) != nil else { return false }
+        }
+        return sent
     }
 }

@@ -42,6 +42,7 @@ UNREVIEWED = "unreviewed"
 # briglia_link_boundary.py and is not allowlistable.
 import briglia_link_boundary
 import host_identity_scan
+import private_log_scan
 
 
 def source_files():
@@ -139,6 +140,7 @@ def main():
         problems += 1
     problems += briglia_link_boundary.report()
     problems += host_identity_scan.report()
+    problems += private_log_scan.report()
     print(f"{len(sites)} call sites, {len(entries)} allowlist entries, {problems} problem(s)")
     sys.exit(1 if problems else 0)
 

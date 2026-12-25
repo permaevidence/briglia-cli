@@ -171,13 +171,25 @@ extension ConversationManager {
             try? await sendText("✖ " + why)
             return
         }
-        try? KeychainHelper.saveBatch(changes)
-        modelRoutingGeneration += 1
         // Remember the switch in the active provider profile so /provider
         // hops away and back restore it.
-        ProviderProfiles.recordModelChange(stored, textOnly: knownTextOnly)
-        if let adjustedEffort { ProviderProfiles.recordEffortChange(adjustedEffort) }
+        changes.merge(ProviderProfiles.modelChange(stored, textOnly: knownTextOnly)) { $1 }
+        if let adjustedEffort { changes.merge(ProviderProfiles.effortChange(adjustedEffort)) { $1 } }
+        guard await saved(changes) else { return }
+        modelRoutingGeneration += 1
         try? await sendText("✅ Model switched to \(stored) — takes effect from the next message.\(note)")
+    }
+
+    /// One save for everything a command changes. The user hears when it
+    /// didn't work, for example because another assistant hangs.
+    private func saved(_ changes: [String: String?]) async -> Bool {
+        do {
+            try KeychainHelper.saveBatch(changes)
+            return true
+        } catch {
+            try? await sendText("✖ Could not save the change: \(error.localizedDescription)")
+            return false
+        }
     }
 
     /// D11 (owner, 2026-10-18): OpenRouter also takes `max` (its validator
@@ -239,8 +251,9 @@ extension ConversationManager {
 
         let requested = argument.lowercased()
         if requested == "off", provider == .openAICompatible {
-            try? KeychainHelper.delete(key: effortKey)
-            ProviderProfiles.recordEffortChange(nil)
+            var changes = ProviderProfiles.effortChange(nil)
+            changes[effortKey] = .some(nil)
+            guard await saved(changes) else { return }
             try? await sendText("✅ Reasoning effort cleared — the endpoint's default applies from the next message.")
             return
         }
@@ -254,8 +267,9 @@ extension ConversationManager {
             try? await sendText(message)
             return
         }
-        try? KeychainHelper.save(key: effortKey, value: requested)
-        ProviderProfiles.recordEffortChange(requested)
+        var changes = ProviderProfiles.effortChange(requested)
+        changes[effortKey] = .some(requested)
+        guard await saved(changes) else { return }
         try? await sendText("✅ Reasoning effort set to \(requested) — takes effect from the next message.")
     }
 
