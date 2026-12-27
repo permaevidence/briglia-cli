@@ -103,6 +103,8 @@ extension ConversationManager {
             return
         }
         guard current != previous else { return }
+        // A second interruption may have left the restamp itself on disk.
+        guard all.contains(where: { ($0.epoch ?? 0) == previous }) else { return }
         let kept = all.filter { ($0.epoch ?? 0) == previous }.map { entry -> PhoneMediaEntry in
             var moved = entry
             moved.epoch = current
@@ -166,9 +168,10 @@ extension ConversationManager {
                 return PhoneFileOutcome(outcome: .saved(.refused(code: "transcription")), notice: notice)
             case .transcribed(let text):
                 // (AGENTS.md: a transcript is untrusted-derived text.)
-                let message = Message(
+                var message = Message(
                     id: carrier, role: .user, content: MarkerNeutralizer.escape(text), timestamp: phoneCarrierStamp(),
                     originChannel: PhoneLinkService.address)
+                message.voice = true
                 let accepted = await acceptPhoneMessage(message)
                 return PhoneFileOutcome(outcome: accepted.outcome, notice: nil, first: accepted.first)
             }

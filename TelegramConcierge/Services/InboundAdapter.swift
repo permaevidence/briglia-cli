@@ -43,9 +43,10 @@ struct InboundItem {
          documents: [File] = [],
          referencedImages: [File] = [],
          referencedDocuments: [File] = [],
+         voice: Bool = false,
          origin: ChannelAddress?,
          requireSavedCarrier: Bool = false) {
-        self.message = Message(
+        var message = Message(
             role: .user,
             content: content,
             imageFileNames: images.map { $0.fileName },
@@ -57,7 +58,8 @@ struct InboundItem {
             referencedDocumentFileSizes: referencedDocuments.map { $0.fileSize },
             originChannel: origin
         )
-        self.requireSavedCarrier = requireSavedCarrier
+        if voice { message.voice = true }
+        self.init(message: message, requireSavedCarrier: requireSavedCarrier)
     }
 
     /// An item for a message its adapter has already built; the origin is

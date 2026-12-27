@@ -4,7 +4,7 @@
 CI_PUBLIC_ONLY_PLAN §6.4. The `smoke-coverage` job of ci.yml runs
 
     python3 scripts/smoke_coverage.py --repo R --run-id ID --run-attempt A --sha SHA \
-        --producers linux-smoke-1,...,macos-smoke-3
+        --producers linux-smoke-1,...,macos-smoke-5
 
 with NEEDS_JSON (the job's `toJSON(needs)`) and GH_TOKEN in the environment.
 
@@ -27,6 +27,10 @@ every section ran in the shard scripts/fixtures/smoke-shards.json maps it to;
 every section recorded at least one check or a permitted skip; every check
 outcome is PASS; every skip is on the closed `permitted_skips` list for this
 mode, platform, section and label.
+
+A macOS part may have tested the program part 1 built (scripts/ci_program.py,
+off by default). Then it must be this run's, for this commit, and the very
+program part 1 tested.
 
 Section-level coverage cannot see an assertion deleted inside a present
 section; that stays source review's job.
@@ -104,6 +108,17 @@ class GitHubFetcher:
             raise Refused(f"GET {path}: larger than {MAX_REPORT_BYTES} bytes")
         return data
 
+    def save(self, path, target, limit):
+        """Download to a file (scripts/ci_program.py)."""
+        with self._open(path) as r, open(target, "wb") as f:
+            try:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+                    if f.tell() > limit:
+                        raise Refused(f"GET {path}: larger than {limit} bytes")
+            except OSError as e:
+                raise Refused(f"GET {path}: {e}")
+
 
 def _digits(v, what):
     if not isinstance(v, str) or not re.fullmatch(r"[1-9][0-9]*", v):
@@ -162,6 +177,13 @@ def check_report(report, producer, plat, k, n, attempt, run_id, sha, expected_se
         got = report.get(key)
         if got != value or type(got) is not type(value):
             errs.append(f"{producer}: report {key} is {got!r}, expected {value!r}")
+    # Only a macOS part other than 1 may have taken its program, from this run.
+    taken = report.get("program_from")
+    if taken is not None and (plat != "macos" or k == 1 or not isinstance(taken, dict)
+                              or taken.get("run_id") != run_id or taken.get("commit") != sha
+                              or type(taken.get("attempt")) is not int or not 1 <= taken["attempt"] <= attempt
+                              or taken.get("program_sha256") != report.get("binary_sha256")):
+        errs.append(f"{producer}: the program it tested, {taken!r}, is not the shared program of this run")
     if report.get("complete") is not True:
         errs.append(f"{producer}: report has no completion marker")
     parts = report.get("parts")
@@ -241,6 +263,7 @@ def check_coverage(needs, producers, repo, run_id, run_attempt, sha, fetcher, se
     run_head_sha = run["head_sha"]
     seen_ids = {}
     covered = {plat: {} for plat in per_os}
+    built, took = {}, []  # part 1's program per attempt; what the other parts took
     for producer in producers:
         plat, k = PRODUCER_RE.fullmatch(producer).group(1), int(PRODUCER_RE.fullmatch(producer).group(2))
         n = len(smap[plat])
@@ -260,12 +283,22 @@ def check_coverage(needs, producers, repo, run_id, run_attempt, sha, fetcher, se
         except Refused as e:
             errors.append(f"{producer}: {e}")
             continue
+        if producer == "macos-smoke-1":
+            built[attempt] = report.get("binary_sha256")
+        elif report.get("program_from"):
+            took.append((producer, report["program_from"]))
         for s in ran:
             if s in covered[plat]:
                 errors.append(f"{plat}: section {s!r} ran in both {covered[plat][s]} and {producer}")
             covered[plat][s] = producer
         summary.append(f"{producer}: attempt {attempt}, {len(ran)} sections, "
-                       f"{sum(len(p['checks']) for p in report['parts'])} checks")
+                       f"{sum(len(p['checks']) for p in report['parts'])} checks, "
+                       f"{sum(p.get('seconds') or 0 for p in report['parts']) / 60:.1f} min, "
+                       + ("program taken from part 1" if report.get("program_from") else "own build"))
+    for producer, t in took:
+        # After a rerun of part 1 its report is of the newer attempt; then only the commit and run are known.
+        if t["attempt"] in built and built[t["attempt"]] != t["program_sha256"]:
+            errors.append(f"{producer}: took a program that part 1 did not test in attempt {t['attempt']}")
     for plat in per_os:
         missing = [s for s in expected if s not in covered[plat]]
         extra = [s for s in covered[plat] if s not in expected]

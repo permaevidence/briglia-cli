@@ -244,6 +244,10 @@ extension ConversationManager {
         )
     }
 
+    func shouldNotifyApp(_ run: UUID, destination: ChannelAddress?) -> Bool {
+        submissionRun == run || destination == nil
+    }
+
     /// Immediate delivery for the mid_turn_message_user tool. The message is
     /// appended to conversation history FIRST — same order as final replies —
     /// so it persists through pruning/archiving (the compact tool log drops
@@ -276,7 +280,9 @@ extension ConversationManager {
         guard !silent else { throw BackgroundReply.Refusal.marker }
         guard !roomWakeWithoutUserHistory else { throw BackgroundReply.Refusal.peer }
         let question = joinedUser?.run == runId ? joinedUser?.message : nil
-        messages.append(Message(role: .assistant, content: text))
+        var update = Message(role: .assistant, content: text)
+        update.notifyApp = shouldNotifyApp(runId, destination: target)
+        messages.append(update)
         saveConversation()
         // (Experimental phone channel, plan §29 row 30: an answer to a
         // phone's message that a reset of the phone link released is not
@@ -314,13 +320,16 @@ extension ConversationManager {
     /// Returns false when the turn was superseded mid-delivery.
     static func deliverQueuedTurnMedia(
         stillCurrent: () -> Bool,
+        keeping: (ToolExecutor.QueuedDocument, String?) -> Void = { _, _ in },
         sendPhoto: (Data, String?, String) async throws -> Void,
         sendDocument: (Data, String, String?, String) async throws -> Void
     ) async throws -> Bool {
-        for (documentData, filename, mimeType, rawCaption) in ToolExecutor.getPendingDocuments() {
+        for file in ToolExecutor.getPendingDocuments() {
+            let (documentData, filename, mimeType) = (file.data, file.filename, file.mimeType)
             try Task.checkCancellation()
             guard stillCurrent() else { return false }
-            let caption = rawCaption.flatMap { BackgroundReply.isMarker($0) ? nil : $0 }
+            let caption = file.caption.flatMap { BackgroundReply.isMarker($0) ? nil : $0 }
+            keeping(file, caption)
             do {
                 if mimeType.hasPrefix("image/") {
                     try await sendPhoto(documentData, caption, mimeType)
@@ -467,58 +476,11 @@ extension ConversationManager {
             }
         }
 
-        var images: [(fileName: String, fileSize: Int)] = []
-        var documents: [(fileName: String, fileSize: Int)] = []
-        var copiedURLs: [URL] = []
-        func discardCopies() {
-            for url in copiedURLs { try? FileManager.default.removeItem(at: url) }
-        }
-        for url in attachments {
-            let isImage = FilesystemTools.mimeType(forPath: url.path).hasPrefix("image/")
-            let directory = isImage ? imagesDirectory : documentsDirectory
-            // Name reservation is O_EXCL inside the copy: uniqueFileName's
-            // pick can go stale during the awaited copy (a concurrent client
-            // choosing the same name), so losing the exclusive create is not
-            // an error — re-pick and retry, bounded against pathologia.
-            var attemptsLeft = 5
-            copyLoop: while true {
-                let fileName = uniqueFileName(url.lastPathComponent, in: directory)
-                let destination = directory.appendingPathComponent(fileName)
-                do {
-                    let size = try await Self.copyRegularFile(
-                        from: url, to: destination,
-                        maxBytes: policy.maxBytes,
-                        allowEmpty: policy.allowEmpty)
-                    copiedURLs.append(destination)
-                    if isImage {
-                        // Provider-refused formats (HEIC/TIFF/BMP/…) are not
-                        // filed as images (plan v2 §2.3): converted copy as
-                        // the image, original kept as a document.
-                        let filed = fileIngestedImage(at: destination, fileName: fileName, size: size)
-                        copiedURLs.removeLast()
-                        copiedURLs.append(contentsOf: filed.created)
-                        images.append(contentsOf: filed.images)
-                        documents.append(contentsOf: filed.documents)
-                    } else {
-                        documents.append((fileName, size))
-                    }
-                    break copyLoop
-                } catch is CopyDestinationExists {
-                    attemptsLeft -= 1
-                    guard attemptsLeft > 0 else {
-                        discardCopies()
-                        return .refused("attachment \(url.lastPathComponent): could not reserve a destination file name")
-                    }
-                } catch {
-                    // All-or-nothing: with acceptance now a durability
-                    // promise, silently dropping one attachment would be a
-                    // lie. Refuse the whole submission; the app restores the
-                    // composer for a retry.
-                    discardCopies()
-                    return .refused("attachment \(url.lastPathComponent): \(error.localizedDescription)")
-                }
-            }
-        }
+        let copies: AppCopies
+        do { copies = try await copyAppAttachments(attachments, policy: policy) }
+        catch { return .refused(error.localizedDescription) }
+        let images = copies.images, documents = copies.documents
+        func discardCopies() { copies.discard() }
 
         let content = trimmed.isEmpty ? "I sent you some files as attachments." : trimmed
         let userMessage = Message(
@@ -597,6 +559,90 @@ extension ConversationManager {
         return .accepted
     }
 
+    struct AppCopies {
+        var images: [(fileName: String, fileSize: Int)] = []
+        var documents: [(fileName: String, fileSize: Int)] = []
+        var copiedURLs: [URL] = []
+        func discard() {
+            for url in copiedURLs { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    struct AttachmentFailure: LocalizedError {
+        let index: Int
+        let disk: Bool
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    struct DestinationFailure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    func copyAppAttachments(_ attachments: [URL], policy: AttachmentPolicy, submitting: Bool = false) async throws -> AppCopies {
+        var copies = AppCopies()
+        for (index, url) in attachments.enumerated() {
+            let isImage = FilesystemTools.mimeType(forPath: url.path).hasPrefix("image/")
+            let directory = isImage ? imagesDirectory : documentsDirectory
+            // Name reservation is O_EXCL inside the copy: uniqueFileName's
+            // pick can go stale during the awaited copy (a concurrent client
+            // choosing the same name), so losing the exclusive create is not
+            // an error — re-pick and retry, bounded against pathologia.
+            var attemptsLeft = 5
+            copyLoop: while true {
+                let fileName = uniqueFileName(url.lastPathComponent, in: directory)
+                let destination = directory.appendingPathComponent(fileName)
+                do {
+                    let size = try await Self.copyRegularFile(
+                        from: url, to: destination,
+                        maxBytes: policy.maxBytes,
+                        allowEmpty: policy.allowEmpty)
+                    copies.copiedURLs.append(destination)
+                    if isImage {
+                        // Provider-refused formats (HEIC/TIFF/BMP/…) are not
+                        // filed as images (plan v2 §2.3): converted copy as
+                        // the image, original kept as a document.
+                        let outcome: ModelImage.Outcome?
+                        if submitting {
+                            outcome = await Task.detached { Self.classifyAppImage(destination) }.value
+                        } else {
+                            outcome = Self.classifyAppImage(destination)
+                        }
+                        let filed = fileIngestedImage(at: destination, fileName: fileName, size: size, outcome: outcome)
+                        copies.copiedURLs.removeLast()
+                        copies.copiedURLs.append(contentsOf: filed.created)
+                        copies.images.append(contentsOf: filed.images)
+                        copies.documents.append(contentsOf: filed.documents)
+                    } else {
+                        copies.documents.append((fileName, size))
+                    }
+                    break copyLoop
+                } catch is CopyDestinationExists {
+                    attemptsLeft -= 1
+                    guard attemptsLeft > 0 else {
+                        copies.discard()
+                        throw AttachmentFailure(index: index, disk: true, message: "attachment \(url.lastPathComponent): could not reserve a destination file name")
+                    }
+                } catch {
+                    // All-or-nothing: with acceptance now a durability
+                    // promise, silently dropping one attachment would be a
+                    // lie. Refuse the whole submission; the app restores the
+                    // composer for a retry.
+                    copies.discard()
+                    throw AttachmentFailure(index: index, disk: error is DestinationFailure,
+                                            message: "attachment \(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        }
+        return copies
+    }
+
+    nonisolated static func classifyAppImage(_ url: URL) -> ModelImage.Outcome? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return ModelImage.classifyCached(data: data)
+    }
+
     /// Streamed, revalidating file copy for app attachments. Runs off the
     /// main actor (nonisolated async). The source is opened with O_NONBLOCK
     /// so a FIFO with no writer cannot block the open, then fstat on the OPEN
@@ -638,7 +684,7 @@ extension ConversationManager {
         let destFD = open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard destFD >= 0 else {
             if errno == EEXIST { throw CopyDestinationExists() }
-            throw CopyError(message: "could not create the destination file (\(String(cString: strerror(errno))))")
+            throw DestinationFailure(message: "could not create the destination file (\(String(cString: strerror(errno))))")
         }
         let output = FileHandle(fileDescriptor: destFD, closeOnDealloc: true)
         defer { try? output.close() }
@@ -660,9 +706,10 @@ extension ConversationManager {
             }
             do {
                 try output.write(contentsOf: Data(bytes: chunk, count: n))
+                if total == n { AppChatSocketServer.submitCheckpointForTesting?("copy") }
             } catch {
                 try? FileManager.default.removeItem(at: destination)
-                throw CopyError(message: "write failed (disk full?)")
+                throw DestinationFailure(message: "write failed (disk full?)")
             }
         }
         guard total > 0 || allowEmpty else {
@@ -754,9 +801,7 @@ extension ConversationManager {
         }
     }
 
-    /// Persist an agent-sent photo (send_document_to_chat with an image, on
-    /// an app-originated turn) and append it to history as a visible message.
-    func appendAppChannelPhoto(data: Data, caption: String?, mimeType: String) async {
+    nonisolated static func appPhotoName(_ mimeType: String) -> String {
         let ext: String
         switch mimeType.lowercased() {
         case "image/jpeg", "image/jpg": ext = "jpg"
@@ -765,19 +810,26 @@ extension ConversationManager {
         case "image/heic": ext = "heic"
         default: ext = "png"
         }
-        let fileName = uniqueFileName("ada-\(UUID().uuidString.prefix(8)).\(ext)", in: imagesDirectory)
+        return "ada-\(UUID().uuidString.prefix(8)).\(ext)"
+    }
+
+    /// Persist an agent-sent photo (send_document_to_chat with an image, on
+    /// an app-originated turn) and append it to history as a visible message.
+    func appendAppChannelPhoto(data: Data, caption: String?, mimeType: String) async {
+        let fileName = uniqueFileName(Self.appPhotoName(mimeType), in: imagesDirectory)
         do {
             try PrivateStorage.writeAtomically(data, to: imagesDirectory.appendingPathComponent(fileName))
         } catch {
             print("[ConversationManager] Failed to persist app-channel photo: \(error)")
             return
         }
-        let message = Message(
+        var message = Message(
             role: .assistant,
             content: caption ?? "",
             imageFileNames: [fileName],
             imageFileSizes: [data.count]
         )
+        message.notifyApp = activeRunId != nil && submissionRun == activeRunId
         messages.append(message)
         saveConversation()
     }
@@ -792,12 +844,13 @@ extension ConversationManager {
             print("[ConversationManager] Failed to persist app-channel document: \(LogText.code(error))")
             return
         }
-        let message = Message(
+        var message = Message(
             role: .assistant,
             content: caption ?? "",
             documentFileNames: [safeName],
             documentFileSizes: [data.count]
         )
+        message.notifyApp = activeRunId != nil && submissionRun == activeRunId
         messages.append(message)
         saveConversation()
     }
@@ -820,11 +873,10 @@ extension ConversationManager {
     /// where read_file explains why it cannot be attached. Any file-system
     /// failure keeps the original as an image (the request guard still
     /// converts or notes it at send time).
-    private func fileIngestedImage(at url: URL, fileName: String, size: Int)
+    private func fileIngestedImage(at url: URL, fileName: String, size: Int, outcome: ModelImage.Outcome?)
         -> (images: [(fileName: String, fileSize: Int)], documents: [(fileName: String, fileSize: Int)], created: [URL]) {
         let unchanged = ([(fileName: fileName, fileSize: size)], [(fileName: String, fileSize: Int)](), [url])
-        guard let data = try? Data(contentsOf: url) else { return unchanged }
-        let outcome = ModelImage.classifyCached(data: data)
+        guard let outcome else { return unchanged }
         if case .supported = outcome { return unchanged }
         let documentName = uniqueFileName(fileName, in: documentsDirectory)
         let documentURL = documentsDirectory.appendingPathComponent(documentName)
@@ -841,7 +893,7 @@ extension ConversationManager {
         return ([(imageName, converted.count)], [(documentName, size)], [imageURL, documentURL])
     }
 
-    private func uniqueFileName(_ proposed: String, in directory: URL) -> String {
+    func uniqueFileName(_ proposed: String, in directory: URL) -> String {
         let proposedURL = URL(fileURLWithPath: proposed)
         let base = proposedURL.deletingPathExtension().lastPathComponent
         let ext = proposedURL.pathExtension

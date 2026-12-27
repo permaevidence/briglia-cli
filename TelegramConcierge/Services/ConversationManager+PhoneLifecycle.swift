@@ -361,7 +361,8 @@ extension ConversationManager {
         }
         record.questions = Self.mergedPhoneQuestions(record.questions, Self.turnMembers(trigger: trigger, work: work))
         let resumable = trigger.map { $0.kind == .userText || $0.kind == .reminderFired } ?? false
-        guard resumable || !record.isEmpty else { return .notNeeded(record) }
+        let includesSubmission = trigger?.submission != nil || work.contains { $0.submission != nil }
+        guard resumable || !record.isEmpty || includesSubmission else { return .notNeeded(record) }
         // (`keepingStart`: a rewrite of the same turn's marker keeps the time
         // the turn started, which a /stop of an unreadable marker compares
         // with.)
@@ -375,6 +376,9 @@ extension ConversationManager {
         }
         let marker = Self.turnMarker(triggerId: triggerId, startedAt: startedAt, record: record, carryOnly: !resumable)
         if persistActiveTurnMarker(marker) { return .written(record) }
+        // Coverage proves only that the phone questions survived. It
+        // cannot prove that the trigger of this submission reached disk.
+        if includesSubmission { return .refused }
         return record.isCovered(by: carried) ? .covered(record) : .refused
     }
 
@@ -487,12 +491,11 @@ extension ConversationManager {
     /// unchanged, and the caller leaves the batch queued for a later boundary.
     /// (A write that failed after it replaced the file may leave the joining
     /// messages in the record on disk: a conservative extra reference, never
-    /// a rollback.) A batch with no phone message writes
+    /// a rollback.) A batch without a protected message writes
     /// nothing. (Through `commitTurnRecord`, for every kind of turn: a turn
     /// a finished job started gets its `carryOnly` marker here.)
     func recordJoiningPhoneQuestions(_ batch: [Message]) -> Bool {
-        let joining = Self.phoneQuestionRefs(batch)
-        guard !joining.isEmpty, let run = activeRunId, let trigger = activeTurnTriggerMessage else { return true }
+        guard Self.holdsSavedCarrier(batch), let run = activeRunId, let trigger = activeTurnTriggerMessage else { return true }
         let commit = commitTurnRecord(trigger: trigger, taking: batch, current: turnRecord(of: run), keepingStart: true)
         // (`.covered` only when every joining message is already on disk.)
         guard let record = commit.record else {

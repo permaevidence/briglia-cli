@@ -210,17 +210,28 @@ extension ProfileHarness {
         defer { fx.release(); resetStage3Seams() }
         let reg = BackgroundProcessRegistry.shared
         let body = "$SIG{TERM}=sub{}; open(R,\">\",$ARGV[0]); close R; while(1){ sleep 0.005 }"
-        guard let first = killDuringGrace(fx, reg: reg, body: body, tag: "rm", label: "S3-R5-1 removeEntry") else { return }
-        let (job, killFlag, killDone, receipt) = (first.job, first.flag, first.done, first.receipt)
-        _ = wait { await reg.removeEntry(uuid: receipt.jobUUID) }
-        let retained = wait { await reg.hasEntryForTesting(handleId: job.id) }
-        let live = wait { await reg.unsettledEntryIds() }.contains(job.id)
-        check("S3-R5-1 removeEntry: an entry still being terminated is not retired; it stays live",
-              retained && live && !killFlag.done, "retained \(retained) live \(live) killDone \(killFlag.done)")
-        _ = killDone.wait(timeout: .now() + 10)
-        let gone = until(2) { !wait({ await reg.hasEntryForTesting(handleId: job.id) }) }
-        check("S3-R5-1 removeEntry: the deferred removal happens once the termination ended", gone)
-        _ = wait { await reg.acknowledgeCompletions([receipt]) }
+        for attempt in 1...5 {
+            guard let first = killDuringGrace(fx, reg: reg, body: body, tag: "rm\(attempt)", label: "S3-R5-1 removeEntry") else { return }
+            let (job, killFlag, killDone, receipt) = (first.job, first.flag, first.done, first.receipt)
+            _ = wait { await reg.removeEntry(uuid: receipt.jobUUID) }
+            let retained = wait { await reg.hasEntryForTesting(handleId: job.id) }
+            let live = wait { await reg.unsettledEntryIds() }.contains(job.id)
+            // Read last: with the termination over by now, the two readings above prove nothing.
+            let over = killFlag.done
+            if over && attempt < 5 {
+                _ = killDone.wait(timeout: .now() + 10)
+                _ = wait { await reg.acknowledgeCompletions([receipt]) }
+                print("  (S3-R5-1 removeEntry: the grace was over before everything was read, attempt \(attempt); retrying)")
+                continue
+            }
+            check("S3-R5-1 removeEntry: an entry still being terminated is not retired; it stays live",
+                  retained && live && !over, "retained \(retained) live \(live) killDone \(over)")
+            _ = killDone.wait(timeout: .now() + 10)
+            let gone = until(2) { !wait({ await reg.hasEntryForTesting(handleId: job.id) }) }
+            check("S3-R5-1 removeEntry: the deferred removal happens once the termination ended", gone)
+            _ = wait { await reg.acknowledgeCompletions([receipt]) }
+            break
+        }
 
         // purgeAllForWipe (/deleteuserdata) drops every entry: it first joins
         // a termination already in flight elsewhere instead of dropping it.
@@ -251,7 +262,7 @@ extension ProfileHarness {
                 print("  (S3-R5-1: fixture ordering reached on attempt \(attempt) of 5)")
                 return
             }
-            print("  (S3-R5-1: receipt not observed inside the grace on attempt \(attempt); retrying)")
+            print("  (S3-R5-1: the grace was over before everything was read, attempt \(attempt); retrying)")
         }
         check("S3-R5-1: the receipt is published during the termination grace (fixture ordering, 5 attempts)", false)
     }
@@ -325,14 +336,15 @@ extension ProfileHarness {
             receipt = wait { await reg.pendingReceipt(handleId: job.id) }
             if receipt == nil { Thread.sleep(forTimeInterval: 0.001) }
         }
-        guard let receipt, !killFlag.done else {
-            // Ordering missed: let the termination finish and release it all (defer), retry.
+        // Ordering missed: let the termination finish and release it all (defer), retry.
+        func missed() -> Bool {
             _ = killDone.wait(timeout: .now() + 10)
             _ = until(10) { !wait({ await ClaimScopes.liveJobs() }).contains(jobKey) }
             _ = wait { await ClaimScopes.shared.tick() }
             if let r = wait({ await reg.pendingReceipt(handleId: job.id) }) { _ = wait { await reg.acknowledgeCompletions([r]) } }
             return true
         }
+        guard let receipt, !killFlag.done else { return missed() }
         let liveBefore = wait { await reg.unsettledEntryIds() }.contains(job.id)
         _ = wait { await reg.acknowledgeCompletions([receipt]) }          // count-cap pass
         _ = wait { await reg._testSetPruneOverrides(retentionSeconds: 0, countCap: 0) }
@@ -341,9 +353,12 @@ extension ProfileHarness {
         let liveAfter = wait { await reg.unsettledEntryIds() }.contains(job.id)
         let expired = wait { await reg.isExpiredHandle(job.id) }
         _ = wait { await ClaimScopes.shared.tick() }
-        let stillTerminating = !killFlag.done
         let held = !FileClaims.claims(ofSelf: a).isEmpty && Tripwire.shared.hasWatches
             && ClaimScopes.shared.pendingScopesForTesting[scope]?.contains(jobKey) == true
+        // Read last: on a slow runner the grace can be over by now (public CI,
+        // 0.2.87). Then the readings above say nothing about it.
+        let stillTerminating = !killFlag.done
+        if !stillTerminating { return missed() }
         check("S3-R5-1: acknowledging the receipt during the termination grace does not retire the entry (count cap and age pass)",
               liveBefore && liveAfter && !expired, "before \(liveBefore) after \(liveAfter) expired \(expired)")
         check("S3-R5-1: after the acknowledgement and a ticker pass, the claim, pending scope and watch stay while the termination runs",

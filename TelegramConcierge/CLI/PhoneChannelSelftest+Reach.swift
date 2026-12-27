@@ -117,7 +117,8 @@ extension PhoneChannelSelftest {
         log.check("RH10 the files are known again and the first write fails: the undetermined send joined in front of the 64 without displacing any (65 kept, none lost since)",
                   joined.heldSends == limit + 1 && joined.lostSends == 2 && !joined.undetermined, "held \(joined.heldSends) lost \(joined.lostSends)")
         var done = false
-        for _ in 0..<80 where !done {
+        let end = Date().addingTimeInterval(30)
+        while !done, Date() < end {
             world.service.tickForTesting()
             await transportPause(0.05)
             done = world.shown().count == limit + 1

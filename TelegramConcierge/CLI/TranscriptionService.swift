@@ -51,6 +51,13 @@ actor OpenAITranscriptionService {
     nonisolated(unsafe) static var overrideForTesting: OpenAITranscriptionService?
     static var shared: OpenAITranscriptionService { overrideForTesting ?? defaultInstance }
 
+    // A redirect must not upload the same recording again. Keep the
+    // old voice command on its existing transport.
+    private static let singleUpload = OpenAITranscriptionService(transport: {
+        try await NoticeHTTPTransport.sendCancellable($0, bodyLimit: Int.max)
+    })
+    static var forAppTranscript: OpenAITranscriptionService { overrideForTesting ?? singleUpload }
+
     /// Where a transcription goes. `.openAI` is the historical path
     /// (api.openai.com, byte-identical). `.openRouter` serves a saved
     /// OpenRouter key when no OpenAI key is configured (`MediaRouting.transcription`):
@@ -113,6 +120,8 @@ actor OpenAITranscriptionService {
     /// a generic "check the API key".
     struct TranscriptionServiceError: LocalizedError {
         let message: String
+        var mayHaveSent = true
+        var noSpeech = false
         var errorDescription: String? { message }
     }
 
@@ -138,7 +147,7 @@ actor OpenAITranscriptionService {
         }
         let text = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            throw TranscriptionServiceError(message: "the audio contained no recognizable speech")
+            throw TranscriptionServiceError(message: "the audio contained no recognizable speech", noSpeech: true)
         }
         return text
     }
@@ -199,13 +208,14 @@ actor OpenAITranscriptionService {
     ) async throws -> Data {
         let trimmedApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedApiKey.isEmpty else {
-            throw TranscriptionServiceError(message: "no \(route.label) API key is configured")
+            throw TranscriptionServiceError(message: "no \(route.label) API key is configured", mayHaveSent: false)
         }
 
         guard let endpoint = URL(string: route.url) else {
-            throw TranscriptionServiceError(message: "invalid endpoint URL")
+            throw TranscriptionServiceError(message: "invalid endpoint URL", mayHaveSent: false)
         }
 
+        var handedToTransport = false
         do {
             let fileData = try Data(contentsOf: url)
             let boundary = "Boundary-\(UUID().uuidString)"
@@ -234,6 +244,7 @@ actor OpenAITranscriptionService {
                     throw ProviderAccounts.Failure()
                 }
             }
+            handedToTransport = true
             let (data, response) = try await transport(request)
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw TranscriptionServiceError(message: "invalid HTTP response from \(route.label)")
@@ -251,7 +262,10 @@ actor OpenAITranscriptionService {
                 let message = "HTTP \(httpResponse.statusCode): \(detail)"
                 print("[OpenAITranscriptionService] API error \(message)")
                 await ToolServiceHealth.shared.recordFailure(.transcription, error: message)
-                throw TranscriptionServiceError(message: message)
+                // A provider that turns the request down (a wrong key, no
+                // credit) has not done the work. 408 does not say so.
+                let turnedDown = (400..<500).contains(httpResponse.statusCode) && httpResponse.statusCode != 408
+                throw TranscriptionServiceError(message: message, mayHaveSent: !turnedDown)
             }
 
             await ToolServiceHealth.shared.recordSuccess(.transcription)
@@ -261,7 +275,8 @@ actor OpenAITranscriptionService {
         } catch {
             print("[OpenAITranscriptionService] Transcription error: \(error.localizedDescription)")
             await ToolServiceHealth.shared.recordFailure(.transcription, error: error.localizedDescription)
-            throw TranscriptionServiceError(message: error.localizedDescription)
+            let sent = handedToTransport && !ConversationManager.sendFailureProvesNotSent(error)
+            throw TranscriptionServiceError(message: error.localizedDescription, mayHaveSent: sent)
         }
     }
 

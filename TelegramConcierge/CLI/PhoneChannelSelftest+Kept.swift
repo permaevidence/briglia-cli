@@ -39,7 +39,8 @@ extension PhoneChannelSelftest {
     /// Ticks until the phone shows what is expected (or the time is up).
     @MainActor
     private static func ticksUntil(_ world: ChannelWorld, _ done: @escaping @MainActor () -> Bool) async -> Bool {
-        for _ in 0..<60 {
+        let end = Date().addingTimeInterval(30)
+        while Date() < end {
             world.service.tickForTesting()
             await transportPause(0.05)
             if done() { return true }

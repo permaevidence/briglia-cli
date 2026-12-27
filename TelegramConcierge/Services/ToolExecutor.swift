@@ -53,7 +53,9 @@ actor ToolExecutor {
     /// explicit archive reads see the live index, chunks published since
     /// startup, and children retained for a live prompt view (background
     /// archiving §4.4). A standalone executor (selftests) keeps its own.
-    private var archiveService = ConversationArchiveService()
+    // A manager injects its archive after interrupted replacements have
+    // settled. Opening a fallback here would create the directory earlier.
+    private lazy var archiveService = ConversationArchiveService()
 
     func setArchiveService(_ service: ConversationArchiveService) {
         archiveService = service
@@ -3247,7 +3249,14 @@ extension ToolExecutor {
     private static let pendingToolOutputsLock = NSLock()
 
     /// Store for documents to be sent after tool execution
-    private static var pendingDocuments: [(data: Data, filename: String, mimeType: String, caption: String?)] = []
+    struct QueuedDocument {
+        let data: Data
+        let source: URL
+        let mimeType: String
+        let caption: String?
+        var filename: String { source.lastPathComponent }
+    }
+    private static var pendingDocuments: [QueuedDocument] = []
     
     /// Legacy transient store for downloaded attachment bytes. ConversationManager
     /// drains this after each turn; durable descriptions are generated at prune time.
@@ -3257,7 +3266,7 @@ extension ToolExecutor {
     private static var pendingDownloadedFilenames: [String] = []
     
     /// Get and clear pending documents
-    static func getPendingDocuments() -> [(data: Data, filename: String, mimeType: String, caption: String?)] {
+    static func getPendingDocuments() -> [QueuedDocument] {
         pendingToolOutputsLock.lock()
         defer { pendingToolOutputsLock.unlock() }
         let documents = pendingDocuments
@@ -3292,9 +3301,9 @@ extension ToolExecutor {
         pendingDownloadedFilenames = []
     }
 
-    private static func queuePendingDocument(data: Data, filename: String, mimeType: String, caption: String?) {
+    private static func queuePendingDocument(data: Data, source: URL, mimeType: String, caption: String?) {
         pendingToolOutputsLock.lock()
-        pendingDocuments.append((data: data, filename: filename, mimeType: mimeType, caption: caption))
+        pendingDocuments.append(QueuedDocument(data: data, source: source, mimeType: mimeType, caption: caption))
         pendingToolOutputsLock.unlock()
     }
     
@@ -4445,7 +4454,7 @@ extension ToolExecutor {
             // Store the document for sending after the main-agent tool response.
             ToolExecutor.queuePendingDocument(
                 data: documentData,
-                filename: filename,
+                source: documentURL,
                 mimeType: mimeType,
                 caption: args.caption
             )

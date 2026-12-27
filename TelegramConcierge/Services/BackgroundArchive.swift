@@ -75,6 +75,7 @@ enum ArchiveCommitCheck {
     /// Sanitized fields other than content, references and the media flag.
     private static func stableSanitizedFieldsEqual(_ a: Message, _ b: Message) -> Bool {
         a.id == b.id && a.role == b.role && a.kind == b.kind && a.timestamp == b.timestamp
+            && a.submission == b.submission && a.voice == b.voice && a.sentFiles == b.sentFiles
             && a.imageFileNames == b.imageFileNames && a.documentFileNames == b.documentFileNames
             && a.imageFileSizes == b.imageFileSizes && a.documentFileSizes == b.documentFileSizes
             && a.referencedImageFileNames == b.referencedImageFileNames

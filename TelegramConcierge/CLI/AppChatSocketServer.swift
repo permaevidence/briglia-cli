@@ -125,9 +125,28 @@ final class AppChatSocketServer {
     private var listenerFD: Int32 = -1
     private var clients: [ClientHandle] = []
     private var nextClientId = 0
+    private var historyToken = AcceptToken()
+    private var historyBlocked = false
+    private var firstBeforeReplacement: Int?
+    private var submitArchive = AppChatArchiveLookup()
+    private var submissions = [UUID: Task<AppChatSubmit.Result, Never>]()
+    private var admittingSubmission = false
+    private var legacySends = 0
+    private var transcriptions = [UUID: Task<AppChatTranscribe.Result, Never>]()
+    private var waitingForReplacement = [CheckedContinuation<Void, Never>]()
+    nonisolated(unsafe) static var submitCheckpointForTesting: ((String) -> Void)?
+
+    @MainActor
+    private final class Command {
+        let client: ClientHandle
+        var resetAfterReply = false
+        init(_ client: ClientHandle) { self.client = client }
+    }
+    @TaskLocal private static var command: Command?
 
     /// Message ids already broadcast as final history entries.
     private var broadcastFinalIds = Set<UUID>()
+    private var broadcastSentCounts = [UUID: Int]()
     /// Message ids broadcast in their queued (mid-turn pending) form.
     private var broadcastQueuedIds = Set<UUID>()
     /// Message events withheld while privacy mode is active, replayed in
@@ -150,13 +169,14 @@ final class AppChatSocketServer {
         openRenames(manager)
         // Seed dedup with existing history so startup doesn't re-broadcast
         // the whole conversation (clients receive it via their snapshot).
-        broadcastFinalIds = Set(manager.messages.map(\.id))
-        broadcastQueuedIds = Set(manager.pendingMidTurnMessages.map(\.id))
+        seedBroadcastIds(manager)
 
         let path = Self.socketURL.path
         guard let fd = Self.makeListener(path: path) else { return }
         boundPath = path
         listenerFD = fd
+        historyBlocked = manager.replacingChatHistory || (try? ChatEpochs.read().unsettled) != false
+        if historyBlocked && !manager.replacingChatHistory { print("[Chat] " + ChatEpochs.saveWarning) }
         subscribe(to: manager)
         // (The listener is non-blocking and close-on-exec, or there is
         // none: `makeListener`.)
@@ -185,6 +205,15 @@ final class AppChatSocketServer {
         private var value = false
         var stopped: Bool { lock.lock(); defer { lock.unlock() }; return value }
         func stop() { lock.lock(); value = true; lock.unlock() }
+
+        // Revocation and each nonblocking write are ordered. Never wait
+        // for space in the peer's socket with this lock held.
+        func writeHistory(_ fd: Int32, _ address: UnsafeRawPointer, _ count: Int) -> Int? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !value else { return nil }
+            return write(fd, address, count)
+        }
     }
     private var acceptToken: AcceptToken?
 
@@ -223,10 +252,13 @@ final class AppChatSocketServer {
         }
         boundPath = nil
         enrollmentFixture = nil
+        invalidateHistory()
         for client in clients { client.shutdownConnection() }
         clients.removeAll()
         cancellables.removeAll()
+        resumeTranscriptions()
         broadcastFinalIds.removeAll()
+        broadcastSentCounts.removeAll()
         broadcastQueuedIds.removeAll()
         heldWhilePrivate.removeAll()
     }
@@ -409,7 +441,17 @@ final class AppChatSocketServer {
 
     // MARK: - Client management
 
+    nonisolated static func setBlocking(_ blocking: Bool, _ fd: Int32) -> Bool {
+        let mode = fcntl(fd, F_GETFL)
+        return mode >= 0 && fcntl(fd, F_SETFL, blocking ? mode & ~O_NONBLOCK : mode | O_NONBLOCK) == 0
+    }
+
     private func addClient(fd: Int32, token: AcceptToken) {
+        // macOS ignores MSG_DONTWAIT when sending. Only the descriptor's own
+        // mode keeps a write from waiting, and a write that waits with the
+        // history token locked would hold up every other client and the
+        // assistant itself.
+        guard Self.setBlocking(false, fd) else { close(fd); return }
         let handle = ClientHandle(id: nextClientId, fd: fd)
         nextClientId += 1
         clients.append(handle)
@@ -430,6 +472,10 @@ final class AppChatSocketServer {
                 if n == 0 { break }
                 if n < 0 {
                     if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                        if poll(&item, 1, -1) >= 0 || errno == EINTR { continue }
+                    }
                     break
                 }
                 // A record separator as the very first byte switches this
@@ -444,6 +490,10 @@ final class AppChatSocketServer {
                 while let nl = buffer.firstIndex(of: 0x0A) {
                     let lineData = buffer.subdata(in: buffer.startIndex..<nl)
                     buffer.removeSubrange(buffer.startIndex...nl)
+                    guard lineData.count <= maxBytes else {
+                        overflowed = true
+                        break reading
+                    }
                     if let line = String(data: lineData, encoding: .utf8),
                        !line.trimmingCharacters(in: .whitespaces).isEmpty {
                         continuation.yield(line)
@@ -467,12 +517,16 @@ final class AppChatSocketServer {
         }
         Task { @MainActor [weak self] in
             for await line in stream {
+                // A reset retires the audience immediately. Keep draining
+                // until the reader ends, so only it gives up the descriptor.
+                guard self?.clients.contains(where: { $0 === handle }) == true else { continue }
                 if line.isEmpty {
                     guard let self, !token.stopped else { break }
                     self.clients.removeAll { $0 === handle }
                     let fixture = self.enrollmentFixture
                     let manager = self.manager
-                    guard await handle.flushedForEnrollment(), !token.stopped else { break }
+                    // That exchange expects a connection that waits.
+                    guard await handle.flushedForEnrollment(), !token.stopped, Self.setBlocking(true, fd) else { break }
                     await PhoneEnrollmentSocket.serve(fd, token: token, manager: manager, fixture: fixture)
                     break
                 }
@@ -484,6 +538,7 @@ final class AppChatSocketServer {
 
     private func removeClient(_ handle: ClientHandle) {
         clients.removeAll { $0 === handle }
+        handle.historyTask?.cancel()
         handle.closeConnection()
     }
 
@@ -494,13 +549,18 @@ final class AppChatSocketServer {
     // MARK: - Outbound events
 
     private func subscribe(to manager: ConversationManager) {
+        // These publications are synchronous on the manager's main actor.
+        // An old list queued for later could cross a replacement boundary.
+        manager.$replacingChatHistory
+            .dropFirst()
+            .sink { [weak self] replacing in self?.replacementChanged(replacing) }
+            .store(in: &cancellables)
+
         manager.$messages
-            .receive(on: mainScheduler)
             .sink { [weak self] messages in self?.broadcastNewMessages(messages) }
             .store(in: &cancellables)
 
         manager.$pendingMidTurnMessages
-            .receive(on: mainScheduler)
             .sink { [weak self] pending in self?.broadcastQueuedMessages(pending) }
             .store(in: &cancellables)
 
@@ -519,6 +579,13 @@ final class AppChatSocketServer {
             .removeDuplicates()
             .receive(on: mainScheduler)
             .sink { [weak self] _ in self?.broadcastStatus() }
+            .store(in: &cancellables)
+
+        manager.$isPrivacyModeEnabled
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                if enabled { self?.invalidateHistory() }
+            }
             .store(in: &cancellables)
 
         manager.$isPrivacyModeEnabled
@@ -561,15 +628,74 @@ final class AppChatSocketServer {
             .store(in: &cancellables)
     }
 
+    private func seedBroadcastIds(_ manager: ConversationManager) {
+        broadcastSentCounts.removeAll()
+        for row in manager.messages {
+            if let files = row.sentFiles { broadcastSentCounts[row.id] = files.count }
+        }
+        broadcastQueuedIds = Set(manager.pendingMidTurnMessages.map(\.id))
+        broadcastFinalIds = Set(manager.messages.compactMap {
+            $0.submission != nil && broadcastQueuedIds.contains($0.id) ? nil : $0.id
+        })
+    }
+
+    /// `send` and `voice` promise their ack before the message itself. The ack
+    /// follows the append without a suspension, so one turn of the main actor
+    /// is enough. The lists are read again: a failed save takes its row back.
+    private func afterLegacyAck() -> Bool {
+        guard legacySends > 0 else { return false }
+        Task { @MainActor [weak self] in
+            guard let self, let manager = self.manager else { return }
+            let open = self.legacySends
+            self.legacySends = 0
+            defer { self.legacySends = open }
+            self.broadcastNewMessages(manager.messages)
+            self.broadcastQueuedMessages(manager.pendingMidTurnMessages)
+        }
+        return true
+    }
+
+    private func sendLegacy(_ text: String, attachments: [URL] = [], to manager: ConversationManager) async -> ConversationManager.AppSubmitOutcome {
+        legacySends += 1
+        defer { legacySends -= 1 }
+        return await manager.sendFromApp(text: text, attachments: attachments)
+    }
+
     private func broadcastNewMessages(_ messages: [Message]) {
-        for message in messages where !broadcastFinalIds.contains(message.id) {
+        guard !historyBlocked, !admittingSubmission, !afterLegacyAck() else { return }
+        for message in messages {
+            // Files can finish after the text is already visible. The same
+            // message id updates the existing bubble on connected clients.
+            guard let notify = message.notifyApp else { continue }
+            let count = message.sentFiles?.count ?? 0
+            if broadcastFinalIds.contains(message.id), count <= (broadcastSentCounts[message.id] ?? 0) { continue }
+            if count > 0 { broadcastSentCounts[message.id] = count }
+            if message.submission != nil && broadcastQueuedIds.contains(message.id) { continue }
             broadcastFinalIds.insert(message.id)
-            guard let event = Self.renderMessageEvent(message, queued: false) else { continue }
+            guard var event = Self.renderMessageEvent(message, queued: false) else { continue }
+            if message.role == .assistant && notify { event["for"] = "app" }
             deliverMessageEvent(event)
         }
     }
 
     private func broadcastQueuedMessages(_ pending: [Message]) {
+        guard !historyBlocked, !admittingSubmission else { return }
+        // The queue publishes its removal before a synchronous transfer
+        // can fail and put the batch back. Check its result after the save.
+        let taken = (manager?.pendingMidTurnMessages ?? []).filter { message in
+            message.submission != nil && !pending.contains { $0.id == message.id }
+        }
+        if !taken.isEmpty {
+            Task { @MainActor [weak self, historyToken] in
+                guard let self, self.historyToken === historyToken, let manager = self.manager else { return }
+                for message in taken where manager.lastSavedMessageIDs.contains(message.id) &&
+                    !manager.pendingMidTurnMessages.contains(where: { $0.id == message.id }) {
+                    self.broadcastQueuedIds.remove(message.id)
+                    self.broadcastNewMessages([message])
+                }
+            }
+        }
+        guard !afterLegacyAck() else { return }
         for message in pending
         where !broadcastQueuedIds.contains(message.id) && !broadcastFinalIds.contains(message.id) {
             broadcastQueuedIds.insert(message.id)
@@ -582,13 +708,47 @@ final class AppChatSocketServer {
         if manager?.isPrivacyModeEnabled == true {
             heldWhilePrivate.append(event)
         } else {
-            broadcast(event)
+            for client in clients { client.sendHistory(event, token: historyToken) }
         }
     }
 
+    private func invalidateHistory() {
+        historyToken.stop()
+        historyToken = AcceptToken()
+        for client in clients { client.historyTask?.cancel() }
+    }
+
+    private func replacementChanged(_ replacing: Bool) {
+        invalidateHistory()
+        let epochs = try? ChatEpochs.read()
+        historyBlocked = replacing || epochs?.unsettled != false
+        if replacing {
+            submitArchive = AppChatArchiveLookup()
+            firstBeforeReplacement = epochs?.first
+            return
+        }
+        guard let manager else { return }
+        // On a proven abort old clients that reconnect while still
+        // private are owed the same replay when privacy ends.
+        if historyBlocked || epochs?.first != firstBeforeReplacement || !manager.isPrivacyModeEnabled {
+            heldWhilePrivate.removeAll()
+        }
+        resumeTranscriptions()
+        firstBeforeReplacement = nil
+        seedBroadcastIds(manager)
+        for client in clients {
+            if let command = Self.command, command.client === client {
+                command.resetAfterReply = true
+            } else {
+                client.resetHistory()
+            }
+        }
+        clients.removeAll()
+    }
+
     private func privacyModeChanged(_ enabled: Bool) {
-        if !enabled, !heldWhilePrivate.isEmpty {
-            for event in heldWhilePrivate { broadcast(event) }
+        if !historyBlocked, !enabled, manager?.isPrivacyModeEnabled == false, !heldWhilePrivate.isEmpty {
+            for event in heldWhilePrivate { deliverMessageEvent(event) }
             heldWhilePrivate.removeAll()
         }
         broadcastStatus()
@@ -602,6 +762,7 @@ final class AppChatSocketServer {
         var event: [String: Any] = ["type": "status"]
         guard let manager else { return event }
         event["turn_active"] = manager.isTurnActive
+        event["turn_started"] = manager.activeTurnStarted?.timeIntervalSince1970
         event["privacy"] = manager.isPrivacyModeEnabled
         event["status"] = manager.statusMessage
         event["activity"] = Self.composedActivity(
@@ -666,30 +827,40 @@ final class AppChatSocketServer {
     /// queued mid-turn message is re-sent with queued=false once it enters
     /// history proper.
     nonisolated static func renderMessageEvent(_ message: Message, queued: Bool) -> [String: Any]? {
+        let sent = message.sentFiles ?? []
+        let silent = message.role == .assistant && BackgroundReply.isMarker(message.content)
         switch message.role {
         case .assistant:
-            guard !BackgroundReply.isMarker(message.content) else { return nil }
+            guard !silent || !sent.isEmpty else { return nil }
             let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasAttachments = !(message.imageFileNames.isEmpty
                 && message.documentFileNames.isEmpty
                 && message.generatedFilePaths.isEmpty)
-            guard !text.isEmpty || hasAttachments else { return nil }
+            guard !text.isEmpty || hasAttachments || !sent.isEmpty else { return nil }
         case .user:
             // Ambient triggers (email arrivals, reminder fires, background
             // completions) are agent input, not the user speaking.
             guard message.kind == .userText else { return nil }
         }
+        var text = silent ? "" : AppChatSubmit.shownText(message)
+        // The other channel showed these below its files.
+        for caption in sent.compactMap(\.caption) where !caption.isEmpty && !text.contains(caption) {
+            text += (text.isEmpty ? "" : "\n\n") + caption
+        }
         var event: [String: Any] = [
             "type": "message",
             "id": message.id.uuidString,
             "role": message.role.rawValue,
-            "text": message.content,
+            "text": text,
             "ts": message.timestamp.timeIntervalSince1970,
             "queued": queued,
         ]
-        if !message.imageFileNames.isEmpty { event["images"] = message.imageFileNames }
-        if !message.documentFileNames.isEmpty { event["documents"] = message.documentFileNames }
+        let images = message.imageFileNames + sent.filter { $0.mimeType.hasPrefix("image/") }.map(\.storedName)
+        let documents = message.documentFileNames + sent.filter { !$0.mimeType.hasPrefix("image/") }.map(\.storedName)
+        if !images.isEmpty { event["images"] = images }
+        if !documents.isEmpty { event["documents"] = documents }
         if !message.generatedFilePaths.isEmpty { event["generated"] = message.generatedFilePaths }
+        if message.submission == .voice || message.voice == true { event["voice"] = true }
         if let origin = message.originChannel { event["origin"] = origin.kind.rawValue }
         return event
     }
@@ -700,29 +871,81 @@ final class AppChatSocketServer {
             return
         }
         let media = manager.mediaDirectoryPaths
-        let privacy = manager.isPrivacyModeEnabled
-        var history: [[String: Any]] = []
-        if !privacy {
-            history = Array(
-                manager.messages
-                    .compactMap { Self.renderMessageEvent($0, queued: false) }
-                    .suffix(Self.historySnapshotLimit))
-            history += manager.pendingMidTurnMessages
-                .compactMap { Self.renderMessageEvent($0, queued: true) }
+        let history = currentHistory(manager)
+        var hello = AppChatWire.hello(version: adaCLIVersion, images: media.images, documents: media.documents,
+                                      privacy: manager.isPrivacyModeEnabled, active: manager.isTurnActive,
+                                      status: manager.statusMessage, target: history.target, epochs: history.epochs)
+        hello["turn_started"] = manager.activeTurnStarted?.timeIntervalSince1970
+        // Reserve the first position on this client's writer before any
+        // live events. Snapshot rendering and sizing never block the actor.
+        client.sendHello(hello, history: history, token: historyToken)
+    }
+
+    private func currentHistory(_ manager: ConversationManager) -> AppChatHistory {
+        var epochs = (try? ChatEpochs.read()) ?? ChatEpochs(first: 0, last: 0, unsettled: true)
+        if historyBlocked { epochs.unsettled = true }
+        return AppChatHistory(target: try? AppChatTarget.current(), epochs: epochs,
+                              messages: manager.messages, waiting: manager.pendingMidTurnMessages,
+                              archive: manager.appFolder.appendingPathComponent("archive", isDirectory: true))
+    }
+
+    private func historyRequest(_ data: Data, ref: String?, client: ClientHandle, manager: ConversationManager) {
+        typealias Refusal = AppChatWire.Refusal
+        struct Request: Decodable {
+            let ref: String
+            let target: AppChatTarget
+            let epoch: Int
+            let cursor: String?
+            let limit: Int
         }
-        var hello: [String: Any] = [
-            "type": "hello",
-            "protocol": Self.protocolVersion,
-            "version": adaCLIVersion,
-            "images_dir": media.images,
-            "documents_dir": media.documents,
-            "privacy": privacy,
-            "turn_active": manager.isTurnActive,
-            "status": manager.statusMessage,
-            "history": history,
-        ]
-        if privacy { hello["history_withheld"] = true }
-        client.send(hello)
+        guard !manager.isPrivacyModeEnabled else { client.sendChat(Refusal.privacy.event(ref)); return }
+        guard let request = try? JSONDecoder().decode(Request.self, from: data),
+              !request.ref.isEmpty, request.ref.utf8.count <= 1024, request.limit > 0 else {
+            client.sendChat(Refusal.malformed.event(ref))
+            return
+        }
+        let history = currentHistory(manager)
+        guard !history.epochs.unsettled, manager.historyLoadFailure == nil else {
+            client.sendChat(Refusal.unavailable.event(ref))
+            return
+        }
+        guard request.target == history.target,
+              (history.epochs.first...history.epochs.last).contains(request.epoch) else {
+            client.sendChat(Refusal.replaced.event(ref))
+            return
+        }
+        guard client.historyTask == nil, client.pageWrite?.stopped != false else {
+            client.sendChat(Refusal.busy.event(ref))
+            return
+        }
+        let token = historyToken
+        client.historyTask = Task.detached(priority: .utility) { [weak self] in
+            let result: AppChatWire.Event
+            do {
+                result = try history.page(ref: request.ref, cursor: request.cursor, limit: request.limit)
+            } catch let refusal as Refusal {
+                result = refusal.event(ref)
+            } catch {
+                result = Refusal.unavailable.event(ref)
+            }
+            guard let self else { return }
+            await MainActor.run {
+                client.historyTask = nil
+                guard self.clients.contains(where: { $0 === client }) else { return }
+                if manager.isPrivacyModeEnabled {
+                    client.sendChat(Refusal.privacy.event(ref))
+                } else if token.stopped || self.historyBlocked || manager.historyLoadFailure != nil {
+                    client.sendChat(Refusal.unavailable.event(ref))
+                } else if (try? AppChatTarget.current()) != request.target ||
+                            (try? ChatEpochs.read().first) != history.epochs.first {
+                    client.sendChat(Refusal.replaced.event(ref))
+                } else {
+                    let pending = AcceptToken()
+                    client.pageWrite = pending
+                    client.sendHistory(result, token: token, pending: pending)
+                }
+            }
+        }
     }
 
     // MARK: - Inbound requests
@@ -767,12 +990,62 @@ final class AppChatSocketServer {
             client.send(event)
         }
 
+        if type == "transcribe" {
+            let id = object["id"] as? String
+            guard let request = AppChatTranscribe.decode(data) else {
+                client.sendChat(AppChatTranscribe.Result.refused(.malformed, charged: false).event(ref: ref, id: id))
+                return
+            }
+            guard let manager else {
+                client.sendChat(AppChatTranscribe.Result.refused(.unsettled, charged: false).event(ref: ref, id: id))
+                return
+            }
+            transcribe(request, id: id, manager: manager, client: client)
+            return
+        }
+
+        if type == "submit" {
+            let id = object["id"] as? String
+            guard let request = AppChatSubmit.decode(data, object: object) else {
+                client.sendChat(AppChatSubmit.Result.failed(.malformed).event(ref: ref, id: id))
+                return
+            }
+            guard let manager else {
+                client.sendChat(AppChatSubmit.Result.failed(.busy).event(ref: ref, id: id))
+                return
+            }
+            let uuid = request.id
+            let result: AppChatSubmit.Result
+            if let reason = submissionRefusal(request, manager) {
+                result = .failed(reason)
+            } else if let pending = submissions[uuid] {
+                Self.submitCheckpointForTesting?("waiting")
+                result = await pending.value
+            } else if let known = manager.knownSubmission(uuid) {
+                result = known
+            } else {
+                let pending = Task { @MainActor in
+                    defer { self.submissions[uuid] = nil }
+                    return await self.submit(request, manager: manager)
+                }
+                submissions[uuid] = pending
+                Self.submitCheckpointForTesting?("reserved")
+                result = await pending.value
+            }
+            Self.submitCheckpointForTesting?("reply")
+            client.sendChat(result.event(ref: ref, id: id))
+            return
+        }
+
         guard let manager else {
             nack("agent not ready")
             return
         }
 
         switch type {
+        case "history":
+            historyRequest(data, ref: ref, client: client, manager: manager)
+
         case "browser_settings":
             do {
                 let url = try await BrowserSettingsHost.open(manager: manager)
@@ -981,7 +1254,7 @@ final class AppChatSocketServer {
             // starts the turn without awaiting it, so the loop stays
             // responsive for stop/ping mid-turn; the attachment copy streams
             // off the main actor and is bounded by the size cap.
-            switch await manager.sendFromApp(text: text, attachments: urls) {
+            switch await sendLegacy(text, attachments: urls, to: manager) {
             case .accepted:
                 ack()
             case .queuedMidTurn:
@@ -1022,7 +1295,7 @@ final class AppChatSocketServer {
                     audioURL: URL(fileURLWithPath: path))
                 switch result {
                 case .success(let transcription):
-                    switch await manager.sendFromApp(text: transcription, attachments: []) {
+                    switch await self.sendLegacy(transcription, to: manager) {
                     case .accepted:
                         ack(["transcription": transcription])
                     case .queuedMidTurn:
@@ -1055,19 +1328,23 @@ final class AppChatSocketServer {
             // serial write queue before any follow-up notice of the command
             // is released (/stop visibility §4.2).
             Task { @MainActor in
-                await manager.handleTerminalCommand(commandLine) { responses in
-                    var event: [String: Any] = [
-                        "type": "command_result",
-                        "handled": responses != nil,
-                        "lines": responses ?? [],
-                    ]
-                    if let ref { event["ref"] = ref }
-                    client.send(event)
-                } drainBeforeExit: {
-                    // A coordinated /upgrade restarts in place: the queued
-                    // result must reach the socket before the exec (S3-R2-4).
-                    client.waitForPendingWrites(timeout: 2)
+                let command = Command(client)
+                await Self.$command.withValue(command) {
+                    await manager.handleTerminalCommand(commandLine) { responses in
+                        var event: [String: Any] = [
+                            "type": "command_result",
+                            "handled": responses != nil,
+                            "lines": responses ?? [],
+                        ]
+                        if let ref { event["ref"] = ref }
+                        client.send(event)
+                    } drainBeforeExit: {
+                        // A coordinated /upgrade restarts in place: the queued
+                        // result must reach the socket before the exec (S3-R2-4).
+                        client.waitForPendingWrites(timeout: 2)
+                    }
                 }
+                if command.resetAfterReply { client.resetHistory() }
             }
 
         default:
@@ -1088,6 +1365,9 @@ final class ClientHandle: @unchecked Sendable {
     #if os(macOS)
     let readEnded = AppChatSocketServer.AcceptToken()
     #endif
+    @MainActor var historyTask: Task<Void, Never>?
+    @MainActor var pageWrite: AppChatSocketServer.AcceptToken?
+    private let descriptorLock = NSLock()
     private let writeQueue: DispatchQueue
     private var writeFailed = false
     private var closed = false
@@ -1152,10 +1432,49 @@ final class ClientHandle: @unchecked Sendable {
     }
 
     func send(_ event: [String: Any], whileCurrent: @escaping @Sendable () -> Bool) {
+        enqueue(chat: false, whileCurrent: whileCurrent) { event }
+    }
+
+    func sendChat(_ event: [String: Any]) {
+        enqueue { event }
+    }
+
+    func sendHistory(_ event: [String: Any], token: AppChatSocketServer.AcceptToken,
+                     pending: AppChatSocketServer.AcceptToken? = nil) {
+        enqueue(token: token, pending: pending) { event }
+    }
+
+    func sendHello(_ base: [String: Any], history: AppChatHistory, token: AppChatSocketServer.AcceptToken) {
+        enqueue(token: token, withheld: base) { (try? history.hello(base)) ?? base }
+    }
+
+    private func enqueue(chat: Bool = true, token: AppChatSocketServer.AcceptToken? = nil,
+                         pending: AppChatSocketServer.AcceptToken? = nil, withheld: [String: Any]? = nil,
+                         whileCurrent: @escaping @Sendable () -> Bool = { true },
+                         make: @escaping () -> [String: Any]) {
         writeQueue.async { [self] in
+            defer { pending?.stop() }
             guard !writeFailed, !closed else { return }
-            guard JSONSerialization.isValidJSONObject(event),
-                  var data = try? JSONSerialization.data(withJSONObject: event) else {
+            var active = token
+            var data: Data
+            do {
+                if token?.stopped != true {
+                    let event = make()
+                    guard JSONSerialization.isValidJSONObject(event) else { return }
+                    if chat { data = try AppChatWire.encode(event) }
+                    else { data = try JSONSerialization.data(withJSONObject: event) }
+                } else {
+                    data = Data()
+                }
+                if token?.stopped == true {
+                    // A hello is still owed to a management client, but its
+                    // snapshot may have gone private during encoding.
+                    guard var empty = withheld else { return }
+                    active = nil
+                    empty["history_withheld"] = true
+                    data = try AppChatWire.encode(empty)
+                }
+            } catch {
                 print("[AppChatSocket] dropped unencodable event")
                 return
             }
@@ -1169,13 +1488,35 @@ final class ClientHandle: @unchecked Sendable {
             }
             let ok = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
                 var offset = 0
+                var stalled: UInt64?
                 while offset < raw.count {
-                    let n = write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                    let address = raw.baseAddress!.advanced(by: offset)
+                    let n: Int
+                    if let active {
+                        guard let written = active.writeHistory(fd, address, raw.count - offset) else {
+                            // Drop an unsent event. A truncated line cannot
+                            // be followed by another event on this stream.
+                            return offset == 0 && withheld == nil
+                        }
+                        n = written
+                    } else {
+                        n = write(fd, address, raw.count - offset)
+                    }
                     if n < 0 {
                         if errno == EINTR { continue }
-                        return false  // EPIPE etc. (SIGPIPE is ignored process-wide)
+                        // EPIPE etc. (SIGPIPE is ignored process-wide)
+                        guard errno == EAGAIN || errno == EWOULDBLOCK else { return false }
+                        // Give up on a client that has read nothing for ten
+                        // seconds, or its queue would grow for good.
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        if now - (stalled ?? now) > 10_000_000_000 { return false }
+                        stalled = stalled ?? now
+                        var item = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        if poll(&item, 1, 100) < 0 && errno != EINTR { return false }
+                        continue
                     }
                     if n == 0 { return false }
+                    stalled = nil
                     offset += n
                 }
                 return true
@@ -1184,6 +1525,19 @@ final class ClientHandle: @unchecked Sendable {
                 writeFailed = true
                 shutdown(fd, Int32(SHUT_RDWR))  // wake the reader → cleanup
             }
+        }
+    }
+
+    func resetHistory() {
+        sendChat(AppChatWire.reset)
+        shutdownConnection()
+        // A peer that stopped reading can already have a blocked write.
+        // Bound its drain without ever shutting down a reused descriptor.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.descriptorLock.lock()
+            defer { self.descriptorLock.unlock() }
+            if !self.closed { shutdown(self.fd, Int32(SHUT_RDWR)) }
         }
     }
 
@@ -1202,8 +1556,10 @@ final class ClientHandle: @unchecked Sendable {
     func closeConnection() {
         writeQueue.async { [self] in
             guard !closed else { return }
+            descriptorLock.lock()
             closed = true
             close(fd)
+            descriptorLock.unlock()
         }
     }
 }
@@ -1224,4 +1580,158 @@ enum ExecDescriptors {
     /// Called once, by the path that is about to replace the image. Never
     /// released: either the exec follows, or the process ends.
     static func holdForExec() { lock.lock() }
+}
+
+extension AppChatSocketServer {
+    private func submissionRefusal(_ request: AppChatSubmit, _ manager: ConversationManager) -> AppChatSubmit.Failure? {
+        submissionRefusal(target: request.target, epoch: request.epoch, manager: manager)
+    }
+
+    private func submissionRefusal(target requested: AppChatTarget, epoch: Int, manager: ConversationManager) -> AppChatSubmit.Failure? {
+        let target: AppChatTarget
+        do { target = try AppChatTarget.current() }
+        catch MachineDirectory.Failure.stale { return .replaced }
+        catch { return .busy }
+        guard requested == target else { return .replaced }
+        guard !historyBlocked, !manager.replacingChatHistory, !manager.replacementRecoveryHeld,
+              let epochs = try? ChatEpochs.read(), !epochs.unsettled else { return .unsettled }
+        guard (epochs.first...epochs.last).contains(epoch) else { return .replaced }
+        guard self.manager === manager, acceptToken?.stopped == false, manager.startupRecoveryDone,
+              manager.isPolling, !manager.isStartingPolling, manager.runMode != .starting, !manager.isRestoringMind,
+              !manager.admissionPaused, !manager.upgradeWorkerClosing, !HostQuit.shared.accepted else { return .busy }
+        return nil
+    }
+
+    private func submit(_ request: AppChatSubmit, manager: ConversationManager) async -> AppChatSubmit.Result {
+        let id = request.id
+        let folder = manager.appFolder.appendingPathComponent("archive", isDirectory: true)
+        let live = Set(manager.messages.map(\.id))
+        let archived = try? await submitArchive.contains(id, in: folder, live: live)
+        if let reason = submissionRefusal(request, manager) { return .failed(reason) }
+        guard let archived else { return .failed(.history) }
+        if archived { return .already(.conversation) }
+
+        let text = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if request.confirmed_text != true, CallbackPaste.looksLikeCallback(text) { return .failed(.signin) }
+        let paths = request.attachments ?? []
+        guard !text.isEmpty || !paths.isEmpty else { return .failed(.empty) }
+        manager.browserSettingsAppIngress += 1
+        defer { manager.browserSettingsAppIngress -= 1 }
+        let copies: ConversationManager.AppCopies
+        if paths.isEmpty {
+            copies = .init()
+        } else {
+            if let bad = await Self.invalidAttachment(paths) { return .failed(.file, file: bad) }
+            do {
+                copies = try await manager.copyAppAttachments(paths.map { URL(fileURLWithPath: $0) },
+                                                              policy: .appSocket, submitting: true)
+            } catch let problem as ConversationManager.AttachmentFailure {
+                if let reason = submissionRefusal(request, manager) { return .failed(reason) }
+                return problem.disk ? .failed(.disk) : .failed(.file, file: problem.index)
+            } catch { return .failed(.disk) }
+        }
+
+        func l(_ en: String, _ it: String) -> String { MenuEnvironment.defaultLanguage() == "it" ? it : en }
+        let content = text.isEmpty ? l(AppChatSubmit.filesOnly[0], AppChatSubmit.filesOnly[1]) : text
+        var message = Message(id: id, role: .user, content: content,
+                              imageFileNames: copies.images.map(\.fileName), documentFileNames: copies.documents.map(\.fileName),
+                              imageFileSizes: copies.images.map(\.fileSize), documentFileSizes: copies.documents.map(\.fileSize),
+                              originChannel: ConversationManager.appChannelAddress)
+        message.submission = request.voice == true ? .voice : .text
+        if let reason = submissionRefusal(request, manager) {
+            copies.discard()
+            return .failed(reason)
+        }
+        // @Published fires on append, even if the write then fails. Only
+        // publish the lists that survive the synchronous acceptance.
+        admittingSubmission = true
+        let result = manager.acceptSubmission(message)
+        admittingSubmission = false
+        broadcastNewMessages(manager.messages)
+        broadcastQueuedMessages(manager.pendingMidTurnMessages)
+        switch result {
+        case .failed(.unknown, _), .stored, .already: break
+        case .failed: copies.discard()
+        }
+        return result
+    }
+
+    nonisolated private static func invalidAttachment(_ paths: [String]) async -> Int? {
+        for (index, path) in paths.enumerated() {
+            var info = stat()
+            guard path.hasPrefix("/"), !path.utf8.contains(0), stat(path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+                  info.st_size <= off_t(maxAttachmentBytes), access(path, R_OK) == 0 else { return index }
+        }
+        return nil
+    }
+}
+
+extension AppChatSocketServer {
+    private func resumeTranscriptions() {
+        let waiting = waitingForReplacement
+        waitingForReplacement.removeAll()
+        for continuation in waiting { continuation.resume() }
+    }
+
+    private func waitForReplacement(_ manager: ConversationManager) async {
+        while manager.replacingChatHistory && acceptToken?.stopped == false {
+            await withCheckedContinuation { waitingForReplacement.append($0) }
+        }
+    }
+
+    private func transcriptionRefusal(_ request: AppChatTranscribe, _ manager: ConversationManager) -> AppChatTranscribe.Code? {
+        guard let reason = submissionRefusal(target: request.target, epoch: request.epoch, manager: manager) else { return nil }
+        if reason == .replaced {
+            if request.saved() != nil { try? FileManager.default.removeItem(at: request.sidecar) }
+            return .replaced
+        }
+        return .unsettled
+    }
+
+    private func transcribe(_ request: AppChatTranscribe, id: String?, manager: ConversationManager, client: ClientHandle) {
+        if let reason = transcriptionRefusal(request, manager) {
+            client.sendChat(AppChatTranscribe.Result.refused(reason, charged: false).event(ref: request.ref, id: id))
+            return
+        }
+        let pending: Task<AppChatTranscribe.Result, Never>
+        if let running = transcriptions[request.id] {
+            Self.submitCheckpointForTesting?("transcript-joined")
+            pending = running
+        } else {
+            pending = Task { @MainActor in
+                defer { self.transcriptions[request.id] = nil }
+                if let reason = self.transcriptionRefusal(request, manager) { return .refused(reason, charged: false) }
+                if let cached = request.saved() { return .transcript(cached.text) }
+                guard manager.currentVoiceTranscriptionProvider() == .openAI else { return .refused(.provider, charged: false) }
+                let result = await request.recognize()
+                Self.submitCheckpointForTesting?("transcript-returned")
+                // Replacement resets the socket. The app can still recover
+                // the answer from disk if the original conversation survived.
+                await self.waitForReplacement(manager)
+                guard case .transcript(let text) = result else { return result }
+                // It is paid for: keep it even while the assistant closes.
+                // Only a replaced conversation has no use for it.
+                if self.transcriptionRefusal(request, manager) == .replaced { return .refused(.replaced, charged: true) }
+                let saved = AppChatTranscribe.Saved(id: request.id, target: request.target, epoch: request.epoch, text: text)
+                do {
+                    try PrivateStorage.writeAtomically(JSONEncoder().encode(saved), to: request.sidecar, mode: 0o600)
+                } catch { return .refused(.disk, charged: true) }
+                Self.submitCheckpointForTesting?("transcript-saved")
+                return result
+            }
+            transcriptions[request.id] = pending
+        }
+        // Keep reading this connection while the provider runs. Each
+        // waiter owns its own ref, even when the first client disconnects.
+        Task { @MainActor in
+            var result = await pending.value
+            await self.waitForReplacement(manager)
+            if self.transcriptionRefusal(request, manager) == .replaced {
+                result = .refused(.replaced, charged: result.charged)
+            }
+            client.sendChat(result.event(ref: request.ref, id: id))
+            Self.submitCheckpointForTesting?("transcript-replied")
+        }
+    }
 }

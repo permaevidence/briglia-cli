@@ -332,6 +332,16 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             catch { throw ExitCode(1) }
             return
         }
+        if only == Self.submitGroup {
+            if child { try await submitChild() }
+            else { try Self.submitStarts(only: stopAfter) }
+            return
+        }
+        if only == Self.interruptedGroup {
+            if child { try await interruptedChild() }
+            else { try Self.interruptedStarts(only: stopAfter) }
+            return
+        }
         let wanted: [String]
         if let smokeBatch {
             guard !child, only == nil, stopAfter == nil else {

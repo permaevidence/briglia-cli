@@ -148,13 +148,14 @@ extension ConversationManager {
     /// The inbound core's setup branch: the message is saved once, as any
     /// message is, then the fixed reply is appended and sent to the
     /// message's channel. A completed exchange; nothing starts.
-    func acceptInboundInSetupMode(_ item: InboundItem, via transport: InboundTransport) async -> InboundAcceptance {
+    func acceptInboundInSetupMode(_ item: InboundItem, via transport: InboundTransport) -> InboundAcceptance {
         let userMessage = item.message
         messages.append(userMessage)
-        let saved = saveConversation()
+        let saved = saveConversation() || submissionLanded(userMessage, queued: false)
         if !saved {
             if item.requireSavedCarrier {
                 messages.removeAll { $0.id == userMessage.id }
+                if userMessage.submission != nil { return failedSubmission(userMessage) }
                 saveConversation()
                 transport.notDurablyAccepted()
                 return outcomeAfterFailedSave(storedIds: Self.storedMessageIds(at: conversationFileURL), of: userMessage)
@@ -169,7 +170,9 @@ extension ConversationManager {
     /// channel (a phone's answer is never handed to Telegram).
     func answerSetupExchange(to userMessage: Message) {
         let text = SetupModeText.reply(phoneOn: setupTextPhoneOn)
-        messages.append(Message(role: .assistant, content: text))
+        var answer = Message(role: .assistant, content: text)
+        answer.notifyApp = userMessage.submission != nil || (userMessage.originChannel ?? replyAddress) == nil
+        messages.append(answer)
         saveConversation()
         Self.setupRepliesForTesting += 1
         statusMessage = "No AI provider set up (setup mode)"

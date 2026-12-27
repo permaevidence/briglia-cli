@@ -519,7 +519,10 @@ enum UpdateNotice {
 
     /// The startup extra check: only if `lastAttempt` is ≥ 1 h old AND
     /// `lastSuccess` is ≥ 6 h old (so restart loops cannot cause a storm).
-    static func wantsStartupCheck(_ s: UpdateNoticeState, now: Date) -> Bool {
+    /// The result of another version says nothing about this one, so after
+    /// an update the new version checks once instead of waiting for its turn.
+    static func wantsStartupCheck(_ s: UpdateNoticeState, now: Date, installed: Int = adaCLIReleaseSequence) -> Bool {
+        if let seen = s.upgradeObservation, seen.baseline != installed { return true }
         let attemptOld = s.lastAttempt.map { now.timeIntervalSince($0) >= 3600 } ?? true
         let successOld = s.lastSuccess.map { now.timeIntervalSince($0) >= checkInterval } ?? true
         return attemptOld && successOld

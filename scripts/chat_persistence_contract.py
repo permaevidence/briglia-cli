@@ -23,6 +23,8 @@ ORPROVIDER_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/orprovider-persist
 GPT_PATCH_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/gpt-patch-persistence-contract.json'
 ROOM_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/room-persistence-contract.json'
 WATCHERS_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/watchers-persistence-contract.json'
+SUBMIT_MANIFEST = ROOT / 'scripts/fixtures/chat-lifecycle/submit-persistence-contract.json'
+_MESSAGE_ROOM = '66d7d1cde9357a492b89e3137221a6918fdb30e480ebb9580eebd37282d18e5f'
 ROOM_FILES = ['TelegramConcierge/Services/RoomDelivery.swift', 'TelegramConcierge/Services/AssistantRoom.swift']
 _TOOL_MODELS_WATCHERS = '5c41fb60f49af96dd5608b749fcb78351de783541d509db1fcde93e630d310de'
 _TOOL_MODELS_ROOM = '84dbf7a68029b3da7cce2388f410e95a727abf337c67c1a797fb676129040d6b'
@@ -179,6 +181,18 @@ def verify(root=ROOT):
     # P0 remains immutable. P2's additive optional fields have a separate exact
     # candidate manifest, reviewed with the P2 implementation, never a rewritten
     # baseline. Raw no-Responses fixture bytes must still match the old binary.
+    # The optional submit origin is independent of the tool descriptions.
+    # Require the exact new Message file, then check every prior pin.
+    if current[FILES[1]] in (_TOOL_MODELS_WATCHERS, _TOOL_MODELS_ROOM) and current[FILES[0]] != _MESSAGE_ROOM:
+        failure = 'Persisted model contract changed (nil fields count): submit'
+        try:
+            submit = json.loads(SUBMIT_MANIFEST.read_text())
+        except (OSError, ValueError) as error:
+            raise RuntimeError(failure) from error
+        if (not isinstance(submit, dict) or submit.get('source') != SOURCE
+                or submit.get('sha256') != {FILES[0]: current[FILES[0]]}):
+            raise RuntimeError(failure)
+        current = {**current, FILES[0]: _MESSAGE_ROOM}
     if current[FILES[1]] == _TOOL_MODELS_WATCHERS:
         comparison = _watchers_reference(root, current, tool_models, SOURCE)
         manifests = (GPT_PATCH_MANIFEST,)

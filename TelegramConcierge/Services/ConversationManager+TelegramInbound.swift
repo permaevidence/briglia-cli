@@ -621,6 +621,7 @@ extension ConversationManager {
             documents: pendingDocuments,
             referencedImages: pendingReferencedImages,
             referencedDocuments: pendingReferencedDocuments,
+            voice: telegramMessage.voice != nil,
             origin: telegramAddress
         )
         

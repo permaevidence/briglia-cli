@@ -298,55 +298,57 @@ extension ConversationManager {
             browserSettingsCommandIngress -= 1
             kickSettingsApply()
         }
-        switch token {
-        case "/stop":
+        guard let command = ControlCommand.resolve(token, room: roomViewAvailable(telegramUpdateId),
+                                                   phone: PhoneExperiment.isEnabled()) else { return false }
+        switch command {
+        case .stop:
             let update = cancelUpdates(stopped: true)
             // No outbound delivery before the ordinary stop cutoff.
             await stopActiveExecution()
             if let update, !commandPhoneShowsUpdates { try? await sendText(update) }
             return true
-        case "/cachestats":
+        case .cachestats:
             do { try await sendText(ResponsesUsageStore().summary()) }
             catch { try? await sendText("Cache statistics unavailable: cannot safely read the local usage ledger.") }
             return true
-        case "/spend":
+        case .spend:
             await handleSpendCommand(argument: commandArgument(from: text))
             return true
-        case "/more1":
+        case .more1:
             await increaseSpendLimitIfNeeded(by: 1)
             return true
-        case "/more5":
+        case .more5:
             await increaseSpendLimitIfNeeded(by: 5)
             return true
-        case "/more10":
+        case .more10:
             await increaseSpendLimitIfNeeded(by: 10)
             return true
-        case "/hide":
+        case .hide:
             await setPrivacyMode(enabled: true)
             return true
-        case "/show":
+        case .show:
             await setPrivacyMode(enabled: false)
             return true
-        case "/subscription":
+        case .subscription:
             await handleSubscriptionCommand(argument: commandArgument(from: text))
             return true
-        case "/provider":
+        case .provider:
             await handleProviderCommand(argument: commandArgument(from: text))
             return true
-        case "/websearch":
+        case .websearch:
             await handleWebSearchBackendCommand(argument: commandArgument(from: text))
             return true
         // The legacy /llm, /llm_openrouter, /llm_local, /llm_openai switches
         // were REMOVED with /provider's arrival (owner, 2026-08-16): they
         // blindly rewrote llm_provider without restoring the profile's
         // model/effort/vision state, and were never in any menu or help.
-        case "/transcribe_local":
+        case .transcribe_local:
             await switchVoiceTranscriptionProvider(to: .local)
             return true
-        case "/transcribe_openai":
+        case .transcribe_openai:
             await switchVoiceTranscriptionProvider(to: .openAI)
             return true
-        case "/pulisci", "/prune":
+        case .pulisci, .prune:
             let argument = commandArgument(from: text).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard argument.isEmpty || argument == "nosnapshot" else {
                 try? await sendText("Usage: /prune [nosnapshot]")
@@ -354,14 +356,13 @@ extension ConversationManager {
             }
             await manualPruneToolInteractions(noSnapshot: argument == "nosnapshot")
             return true
-        case "/status":
+        case .status:
             await sendTurnStatus()
             return true
-        case "/board", "/bacheca":
+        case .board, .bacheca:
             await handleBoardCommand()
             return true
-        case "/room":
-            guard roomViewAvailable(telegramUpdateId) else { return false }
+        case .room:
             let destination = telegramUpdateId == nil ? nil : telegramAddress
             let argument = text.split(maxSplits: 1, whereSeparator: \.isWhitespace).dropFirst().first
             let page = await RoomView.page(argument.map(String.init) ?? "")
@@ -369,10 +370,10 @@ extension ConversationManager {
             return true
         // Experimental phone channel (stage S6): with the switch off these
         // words are not commands, as before.
-        case "/phones" where PhoneExperiment.isEnabled(), "/telefoni" where PhoneExperiment.isEnabled():
+        case .phones, .telefoni:
             await handlePhonesCommand()
             return true
-        case "/unpair" where PhoneExperiment.isEnabled():
+        case .unpair:
             // Stage S8: from the phone, "erase" is an explicit option
             // (`--erase <name>`), never read from the end of a name.
             if Self.phoneCommandChannel != nil {
@@ -384,7 +385,7 @@ extension ConversationManager {
                 await handleUnpairCommand(commandArgument(from: text), fromTelegram: Self.telegramReplyScope?.isOpen == true)
             }
             return true
-        case "/commands", "/comandi":
+        case .commands, .comandi:
             var list = ChatCommandRegistry.commandsListText()
             list += "\n\n" + ChatCommandRegistry.assistantsCommandLines(isDefault: AssistantProfile.isDefault, several: CoordinationMode.multi, phone: hasConnectedPhone)
             if roomViewAvailable(telegramUpdateId), RoomTool.current != nil { list += "\n/room — Read recent messages between assistants" }
@@ -392,86 +393,84 @@ extension ConversationManager {
             if PhoneExperiment.isEnabled() { list += "\n\n" + Self.phoneCommandLines }
             try? await sendText(list)
             return true
-        case "/continua", "/continue":
+        case .continua, .continue:
             await sendPendingContinuationChunk()
             return true
-        case "/model":
+        case .model:
             await handleModelCommand(argument: commandArgument(from: text))
             return true
-        case "/effort":
+        case .effort:
             await handleEffortCommand(argument: commandArgument(from: text))
             return true
-        case "/subagentmodels":
+        case .subagentmodels:
             await handleSubagentModelsCommand(argument: commandArgument(from: text))
             return true
-        case "/orprovider":
+        case .orprovider:
             await handleOrProviderCommand(argument: commandArgument(from: text))
             return true
-        case "/subagents":
+        case .subagents:
             await handleSubagentsCommand(argument: commandArgument(from: text))
             return true
-        case "/websubagent":
+        case .websubagent:
             await handleWebSubagentCommand(argument: commandArgument(from: text))
             return true
-        case "/freesearch":
+        case .freesearch:
             await handleFreeSearchCommand(argument: commandArgument(from: text))
             return true
         // BGPRUNE{ A-CMD
-        case "/prunebackground":
+        case .prunebackground:
             await backgroundPruneCommand(argument: commandArgument(from: text))
             return true
         // }BGPRUNE
-        case "/gptpatch":
+        case .gptpatch:
             await handleGPTPatchCommand(argument: commandArgument(from: text))
             return true
-        case "/archiveinline":
+        case .archiveinline:
             await handleArchiveInlineCommand(argument: commandArgument(from: text))
             return true
-        case "/keepsummaries":
+        case .keepsummaries:
             await handleKeepSummariesCommand(argument: commandArgument(from: text))
             return true
-        case "/upgrade":
+        case .upgrade:
             Self.markPhoneUpdateReply()
             let arg = text.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { !$0.isWhitespace })
             if await routeUpgrade(String(arg).trimmingCharacters(in: .whitespacesAndNewlines)) { return true }
             await handleUpgradeCommand(telegramUpdateId: telegramUpdateId)
             return true
-        case "/upgradecheck":
+        case .upgradecheck:
             Self.markPhoneUpdateReply()
             await handleUpgradeCheckCommand(argument: commandArgument(from: text))
             return true
-        case "/restart", "/riavvia":
+        case .restart, .riavvia:
             await handleRestartCommand(telegramUpdateId: telegramUpdateId)
             return true
-        case "/deleteuserdata":
+        case .deleteuserdata:
             await handleDeleteUserDataCommand(argument: commandArgument(from: text))
             return true
-        case "/exportmind":
+        case .exportmind:
             await handleExportMindCommand(argument: commandArgument(from: text))
             return true
-        case "/importmind":
+        case .importmind:
             await handleImportMindCommand(argument: commandArgument(from: text))
             return true
-        case "/resumewatcher":
+        case .resumewatcher:
             await handleResumeWatcherCommand(argument: commandArgument(from: text))
             return true
-        case "/setname":
+        case .setname:
             await handleSetNameCommand(argument: commandArgument(from: text))
             return true
-        case "/assistantname", "/nomeassistente":
+        case .assistantname, .nomeassistente:
             await handleAssistantNameCommand(argument: commandArgument(from: text))
             return true
-        case "/newassistant", "/nuovoassistente":
+        case .newassistant, .nuovoassistente:
             await handleNewAssistantCommand(argument: newAssistantCommandArgument(from: text))
             return true
-        case "/rotateaffinity":
+        case .rotateaffinity:
             await handleRotateAffinityCommand()
             return true
-        case "/switchbot":
+        case .switchbot:
             await handleSwitchBotCommand(argument: commandArgument(from: text))
             return true
-        default:
-            return false
         }
     }
 
@@ -2127,5 +2126,33 @@ extension ConversationManager {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let space = trimmed.firstIndex(where: { $0 == " " || $0 == "\n" }) else { return "" }
         return String(trimmed[trimmed.index(after: space)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+enum ControlCommand: String, CaseIterable {
+    case stop, cachestats, spend, more1, more5, more10
+    case hide, show, subscription, provider, websearch, transcribe_local
+    case transcribe_openai, pulisci, prune, status, board, bacheca
+    case room, phones, telefoni, unpair, commands, comandi
+    case continua, `continue`, model, effort, subagentmodels, orprovider
+    case subagents, websubagent, freesearch, prunebackground, gptpatch, archiveinline
+    case keepsummaries, upgrade, upgradecheck, restart, riavvia, deleteuserdata
+    case exportmind, importmind, resumewatcher, setname, assistantname, nomeassistente
+    case newassistant, nuovoassistente, rotateaffinity, switchbot
+
+    static func resolve(_ token: String, room: @autoclosure () -> Bool, phone: @autoclosure () -> Bool) -> Self? {
+        guard token.first == "/", let command = Self(rawValue: String(token.dropFirst())) else { return nil }
+        switch command {
+        case .room where !room(): return nil
+        case .phones, .telefoni, .unpair: return phone() ? command : nil
+        default: return command
+        }
+    }
+
+    // Only the terminal opts into RoomView for captured commands.
+    static func appNames(phone: Bool) -> [String] {
+        allCases.map { "/" + $0.rawValue }.filter {
+            resolve($0, room: false, phone: phone) != nil
+        }.sorted()
     }
 }

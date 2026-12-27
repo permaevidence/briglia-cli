@@ -269,8 +269,14 @@ extension ConversationManager: PhoneLinkCarriers {
         message.role == .user && message.originChannel?.kind == .phone
     }
 
-    static func holdsPhoneCarrier(_ batch: [Message]) -> Bool {
-        batch.contains(where: isPhoneCarrier)
+    // Transfer is shared. Pairing, receipts and reply routing still ask
+    // isPhoneCarrier alone.
+    static func requiresSavedTransfer(_ message: Message) -> Bool {
+        isPhoneCarrier(message) || message.submission != nil
+    }
+
+    static func holdsSavedCarrier(_ batch: [Message]) -> Bool {
+        batch.contains(where: requiresSavedTransfer)
     }
 
     /// Whether a write of the queue from memory keeps what the queue file
@@ -303,12 +309,12 @@ extension ConversationManager: PhoneLinkCarriers {
         return queueIdsKeptByFailedStartupSave.allSatisfy { !onDisk.contains($0) || queued.contains($0) || lastSavedMessageIDs.contains($0) }
     }
 
-    /// The same question for the phone's messages only, asked by
+    /// The same question for messages requiring safe transfer, asked by
     /// `persistPendingMidTurnQueue` before this process has written or
-    /// recovered the queue file: whether every message of a phone that the
+    /// recovered the queue file: whether every such message that the
     /// file holds is in the queue in memory or committed in history. It
     /// reads the manager's own queue file and nothing of the phone link,
-    /// with the switch on or off; a file with no message of a phone (every
+    /// with the switch on or off; a file with no such message (every
     /// Telegram-only install) is always in custody. A file that cannot be
     /// read is not this guard's matter: one that could not be read at
     /// launch is refused by the backstop of `persistPendingMidTurnQueue`,
@@ -318,7 +324,7 @@ extension ConversationManager: PhoneLinkCarriers {
     func earlierQueuePhoneCarriersAreInCustody() -> Bool {
         guard case .readable(let onDisk) = readHeldQueueFile() else { return true }
         let queued = Set(pendingMidTurnMessages.map(\.id))
-        return onDisk.allSatisfy { !Self.isPhoneCarrier($0) || queued.contains($0.id) || lastSavedMessageIDs.contains($0.id) }
+        return onDisk.allSatisfy { !Self.requiresSavedTransfer($0) || queued.contains($0.id) || lastSavedMessageIDs.contains($0.id) }
     }
 
     // MARK: The removal gate

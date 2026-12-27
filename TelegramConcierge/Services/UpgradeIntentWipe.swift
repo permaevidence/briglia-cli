@@ -18,11 +18,21 @@ struct PendingUpgradeWipe: Codable {
     let priorPairings: String?
     // Generation repair can run before a phone commit is even attempted.
     var generationRepairOnly: Bool?
+    var chatEpoch: Int?
 
     enum CodingKeys: String, CodingKey {
+        case chatEpoch = "chat_epoch"
         case generationRepairOnly = "generation_repair_only"
         case oldGeneration = "old_generation", newGeneration = "new_generation"
         case phoneCommit = "phone_commit", noPhoneFiles = "no_phone_files", priorPairings = "prior_pairings"
+    }
+
+    // The phone result is uncertain. Retire the grants, but preserve
+    // the chat without restamping the phone's waiting files, even if
+    // startup has to finish retiring the grants.
+    mutating func keepConversation() {
+        if let epoch = chatEpoch, epoch > 0 { ChatEpochs.aborted(from: epoch - 1) }
+        chatEpoch = nil
     }
 
     static func witness(_ root: URL) -> String? {
@@ -123,6 +133,7 @@ extension UpgradeIntentStore.Files {
         guard intents.flush() else { throw UpgradeRefusal.unreadable }
         do { try directory.remove("check.json") }
         catch { throw UpgradeIntentStore.Repair("check.json") }
+        try ChatEpochs.recordWipe(pending.chatEpoch)
         try directory.remove("pending-wipe")
     }
 }
@@ -152,9 +163,9 @@ extension UpgradeIntentStore {
 
     /// Called only with the replacement exclusion held, synchronously from
     /// preparation through the durable decision. Do not mask a phone abort.
-    func wipe(isDefault: Bool, phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
+    func wipe(isDefault: Bool, chatEpoch: Int? = nil, phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
         guard isDefault else {
-            return AssistantProfile.isExtra ? ExtraBacklogWipe.commit(phone) : phone()
+            return AssistantProfile.isExtra ? ExtraBacklogWipe.commit(phone, chatEpoch: chatEpoch) : phone()
         }
         let changed = ConversationManager.PhoneWipeCommit.refused("Briglia's data folder changed while it was running. Restart Briglia, then try again.")
         guard sameDataRoot else { return changed }
@@ -163,7 +174,9 @@ extension UpgradeIntentStore {
             return try withFiles(create: true, wiping: true) { files in
                 let old = try files.prepareWipe(root: root)
                 var pending = try PendingUpgradeWipe(root: root, old: old.generation)
+                pending.chatEpoch = chatEpoch
                 try files.write(pending, "pending-wipe")
+                ChatEpochs.checkpoint?("before-commit")
                 let decision = sameDataRoot ? phone() : changed
                 result = decision
                 switch decision {
@@ -171,11 +184,13 @@ extension UpgradeIntentStore {
                     pending.phoneCommit = .refused
                     try files.write(pending, "pending-wipe")
                 case .done, .notKnown:
-                    if !pending.noPhoneFiles {
+                    if case .notKnown = decision { pending.keepConversation() }
+                    if !pending.noPhoneFiles || pending.chatEpoch != chatEpoch {
                         pending.phoneCommit = .committed
                         try files.write(pending, "pending-wipe")
                     }
                     try files.write(UpgradeGeneration(generation: pending.newGeneration), "generation")
+                    ChatEpochs.checkpoint?("committed")
                 }
                 try files.resolveWipe(root: root)
                 return decision
@@ -215,24 +230,31 @@ enum ExtraBacklogWipe {
         if pending.phoneCommit == .committed ||
             (pending.phoneCommit == .unknown && !pending.noPhoneFiles && !unchanged) {
             try TelegramBotService.clearBacklog(in: root)
+            try ChatEpochs.recordWipe(pending.chatEpoch)
         }
         try FileManager.default.removeItem(at: marker)
         try PrivateStorage.fsyncDirectory(root.path)
     }
 
-    static func commit(_ phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
+    static func commit(_ phone: () -> ConversationManager.PhoneWipeCommit, chatEpoch: Int? = nil) -> ConversationManager.PhoneWipeCommit {
         var decision: ConversationManager.PhoneWipeCommit?
         do {
             try resolve()
             var pending = try PendingUpgradeWipe(root: StoragePaths.dataRoot, old: 0)
+            pending.chatEpoch = chatEpoch
             try PrivateStorage.writeAtomically(try JSONEncoder().encode(pending), to: marker)
+            ChatEpochs.checkpoint?("before-commit")
             let result = phone()
             decision = result
             switch result {
             case .refused: pending.phoneCommit = .refused
-            case .done, .notKnown: pending.phoneCommit = .committed
+            case .done: pending.phoneCommit = .committed
+            case .notKnown:
+                pending.phoneCommit = .committed
+                pending.keepConversation()
             }
             try PrivateStorage.writeAtomically(try JSONEncoder().encode(pending), to: marker)
+            ChatEpochs.checkpoint?("committed")
             if pending.phoneCommit == .committed { UpgradeJournal.killPoint("extra-wipe-committed") }
             try resolve()
             return result
@@ -248,6 +270,7 @@ enum ExtraBacklogWipe {
 
 extension ConversationManager {
     func commitReplacementWipe() -> PhoneWipeCommit {
-        UpgradeIntentStore.live.wipe(isDefault: AssistantProfile.isDefault) { commitPhoneWipe() }
+        guard let epoch = try? ReplacementEpoch.read() else { return .refused(ChatEpochs.saveWarning) }
+        return UpgradeIntentStore.live.wipe(isDefault: AssistantProfile.isDefault, chatEpoch: epoch) { commitPhoneWipe() }
     }
 }

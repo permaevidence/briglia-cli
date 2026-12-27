@@ -120,7 +120,7 @@ struct AdaCLI: AsyncParsableCommand {
                       MindSelftest.self, RoomMindTransferSelftest.self, SetupAPISelftest.self,
                       MigrationRunCommand.self, MigrationSelftest.self,
                       Migrate.self, MigrateProbe.self, MigrateGate.self,
-                      AppChatSocketSelftest.self,
+                      AppChatSocketSelftest.self, AppChatHistorySelftest.self,
                       CommandMenuSelftest.self, TelegramMenuSelftest.self, ImageToolSelftest.self, MediaRoutingSelftest.self, OpenRouterImageSelftest.self, BotSwitchSelftest.self, TelegramTransportSelftest.self, ParkedOutboundSelftest.self,
                       EmailCalendarSelftest.self, AgentMailKeyCommand.self, AgentMailExecCommand.self, AgentMailCommand.self, PythonExecCommand.self, PythonEnvCommand.self,
                       WebLiveTest.self, QuickSetupSelftest.self, MenuSelftest.self,

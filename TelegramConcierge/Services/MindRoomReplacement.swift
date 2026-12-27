@@ -88,8 +88,11 @@ enum MindRoomReplacement {
         // The marker itself contains the raw backup. Preserve a private
         // copy through unlink, before moving either of the other originals.
         try PrivateStorage.copyFileAtomically(from: marker, to: folder.appendingPathComponent(original), mode: 0o600)
+        ChatEpochs.checkpoint?("before-undo-chat")
         if undo.hadConversation { try move(chat, from: root, to: folder) }
+        ChatEpochs.checkpoint?("after-undo-chat")
         if undo.hadArchive { try move(archive, from: root, to: folder) }
+        ChatEpochs.checkpoint?("after-undo-archive")
     }
 
     /// The manager keeps the originals until its last throwing recovery
@@ -103,7 +106,9 @@ enum MindRoomReplacement {
         do {
             try begin(room)
             try replace()
+            ChatEpochs.checkpoint?("before-room-restore")
             try room.restore(memory.raw ?? MindRoomMemory.empty(for: room))
+            ChatEpochs.checkpoint?("after-room-restore")
             if holdUndo { return .holdingUndo }
             return .applied(try commit())
         } catch {
@@ -118,8 +123,10 @@ enum MindRoomReplacement {
     static func commit() throws -> CommitWarning? {
         guard try Disk.exists(folder, directory: true), try Disk.exists(marker) else { throw Problem.rollback }
         do {
+            ChatEpochs.checkpoint?("before-undo-commit")
             try beforeStepForTesting?(.unlink)
             try Disk.remove(marker)
+            ChatEpochs.checkpoint?("after-undo-commit")
         } catch {
             // A filesystem can report an error despite removing the entry.
             // Only a marker still on disk authorizes rollback.

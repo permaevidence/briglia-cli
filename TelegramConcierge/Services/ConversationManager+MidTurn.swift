@@ -488,7 +488,7 @@ extension ConversationManager {
         let recoveredTrigger = uncommitted.last(where: { !willHold.contains($0.id) })
         let turnWillStart = !stopIntent.isUnknown && activeRunId == nil && activeProcessingTask == nil && recoveredTrigger != nil
         var committed: TurnRecordCommit?
-        if Self.holdsPhoneCarrier(uncommitted.filter { !willHold.contains($0.id) }) {
+        if Self.holdsSavedCarrier(uncommitted.filter { !willHold.contains($0.id) }) {
             let commit = commitTurnRecord(trigger: turnWillStart ? recoveredTrigger : nil, taking: uncommitted)
             guard commit != .refused else {
                 print("[ConversationManager] Phone app: the record of the recovered messages could not be saved; they stay queued")
@@ -513,7 +513,7 @@ extension ConversationManager {
             // that no later write of the queue drops them and the next
             // drain delivers them (id-deduplicated). Other batches: as
             // before.
-            if Self.holdsPhoneCarrier(uncommitted) {
+            if Self.holdsSavedCarrier(uncommitted) {
                 hydrateHeldQueueFromDisk()
                 return
             }
@@ -525,7 +525,8 @@ extension ConversationManager {
             statusMessage = "Generating response..."
             // (S7 correction rounds 3 and 4, Codex R3/R6: the whole recovered
             // batch, its record committed above.)
-            startActiveProcessing(for: trigger, record: committed)
+            startActiveProcessing(for: trigger, record: committed,
+                                  answering: uncommitted.filter { !held.contains($0.id) })
         }
     }
 
@@ -746,12 +747,10 @@ extension ConversationManager {
         }
         print("[ConversationManager] Resuming turn interrupted by shutdown (trigger message \(marker.triggerMessageId.uuidString.prefix(8)))")
         statusMessage = "Generating response..."
-        // (S7 correction round 4: with phone evidence the marker is not
-        // removed first; the resumed turn's record is committed over it and
-        // carries all it records, the trigger included. Round 5, Codex R9:
-        // with no phone evidence it is consumed before the turn starts, as
-        // shipped, so a failed rewrite leaves nothing to resume twice.)
-        if !hasPhoneEvidence { clearActiveTurnMarker() }
+        // A submission also keeps its old marker until the new one is
+        // written. If the rewrite fails the turn will not start, and the
+        // next process still has its recovery evidence.
+        if trigger.submission == nil, !hasPhoneEvidence { clearActiveTurnMarker() }
         startActiveProcessing(for: trigger)
     }
 
@@ -760,6 +759,7 @@ extension ConversationManager {
     /// the record is committed here (the shipped order: Telegram, the
     /// terminal, ambient turns, the resume, a recovered job's wake).
     func startActiveProcessing(for userMessage: Message, record committed: TurnRecordCommit? = nil,
+                               answering batch: [Message] = [],
                                roomBatch: (run: UUID, batch: RoomDelivery)? = nil) {
         guard activeRunId == nil, activeProcessingTask == nil else {
             print("[ConversationManager] Ignoring startActiveProcessing because a run is already active")
@@ -784,13 +784,20 @@ extension ConversationManager {
         // `.covered`.)
         let commit = committed ?? commitTurnRecord(trigger: userMessage)
         guard let record = commit.record else {
-            print("[ConversationManager] Not starting a turn: its record of phone questions could not be saved")
-            phoneLink?.noteMarkerFailure()
+            if userMessage.submission == nil {
+                print("[ConversationManager] Not starting a turn: its record of phone questions could not be saved")
+                phoneLink?.noteMarkerFailure()
+            } else {
+                print("[ConversationManager] Could not save the turn record for a submitted message")
+            }
             return
         }
         let runId = roomBatch?.run ?? UUID()
         activeRunId = runId
         activeTurnTriggerMessage = userMessage
+        if userMessage.submission != nil || batch.contains(where: { $0.submission != nil }) {
+            submissionRun = runId
+        }
         adoptTurnRecord(record, for: runId)
         if !commit.markerOnDisk {
             // (S7 correction round 4: a turn that takes a phone's message has
@@ -1037,6 +1044,9 @@ extension ConversationManager {
                 if let ref = checkpoint.overflowReference { assistantMessage.pruneArchiveReferences.append(ref) }
                 assistantMessage.compactToolLog = checkpoint.overflowLog
             }
+            // The ambient channel may change while the saved reply's
+            // receipts are being acknowledged. Decide at delivery below.
+            assistantMessage.notifyApp = userMessage.originChannel.map { shouldNotifyApp(runId, destination: $0) }
             messages.append(assistantMessage)
             didMutateHistory = true
 
@@ -1069,8 +1079,11 @@ extension ConversationManager {
             } else { recoveryBlocked = true }
 
             await Self.beforeFinalDeliveryForTesting?()
-            guard activeRunId == runId else { return }
             let turnReplyAddress = userMessage.originChannel ?? replyAddress
+            if assistantMessage.notifyApp == nil, let index = messages.lastIndex(where: { $0.id == assistantMessage.id }) {
+                messages[index].notifyApp = activeRunId == runId && shouldNotifyApp(runId, destination: turnReplyAddress)
+            }
+            guard activeRunId == runId else { return }
             if let replyTo = turnReplyAddress, visible != nil {
                 try Task.checkCancellation()
                 // (Experimental phone channel, plan §29 row 30: a
@@ -1095,22 +1108,10 @@ extension ConversationManager {
             // queue. Explicit sends survive an otherwise silent background
             // turn, but a peer alone cannot request a chat attachment.
             guard activeRunId == runId else { return }
-            if let replyTo = turnReplyAddress, !roomWakeWithoutUserHistory {
-                let stillCurrent = try await Self.deliverQueuedTurnMedia(
-                    stillCurrent: { [weak self] in self?.activeRunId == runId },
-                    sendPhoto: { [weak self] data, caption, mimeType in
-                        try await self?.sendPhoto(data, caption: caption, mimeType: mimeType, to: replyTo)
-                    },
-                    sendDocument: { [weak self] data, filename, caption, mimeType in
-                        try await self?.sendDocument(data, filename: filename, caption: caption, mimeType: mimeType, to: replyTo)
-                    }
-                )
-                guard stillCurrent else { return }
+            if !roomWakeWithoutUserHistory {
+                guard try await deliverTurnMedia(runId, to: turnReplyAddress, messageID: assistantMessage.id) else { return }
             } else {
-                let dropped = ToolExecutor.getPendingDocuments().count
-                if dropped > 0 {
-                    print("[ConversationManager] Dropped \(dropped) queued media item(s): no eligible chat destination")
-                }
+                _ = ToolExecutor.getPendingDocuments()
             }
 
             // Descriptions are generated lazily at Watermark prune time, just
@@ -1143,6 +1144,7 @@ extension ConversationManager {
                 if let checkpoint = partialCheckpoint, checkpoint.isEnvelope {
                     assistantMessage = checkpoint.outcome(text: assistantMessage.content)
                 }
+                assistantMessage.notifyApp = shouldNotifyApp(runId, destination: userMessage.originChannel ?? replyAddress)
                 if !messages.contains(where: { $0.id == assistantMessage.id }) { messages.append(assistantMessage) }
                 salvageSaved = saveConversation()
                 print("[ConversationManager] Saved \(partialInteractions.count) partial tool interaction(s) from cancelled turn")
@@ -1205,6 +1207,7 @@ extension ConversationManager {
                 toolInteractions: partialInteractions
             )
             if let checkpoint = partialCheckpoint, checkpoint.isEnvelope { errMessage = checkpoint.outcome(text: errText) }
+            errMessage.notifyApp = shouldNotifyApp(runId, destination: userMessage.originChannel ?? replyAddress)
             if !messages.contains(where: { $0.id == errMessage.id }) { messages.append(errMessage) }
             let salvageSaved = saveConversation()
             // Same narrowed receipt rule on the error salvage (§3.12).
@@ -1592,11 +1595,11 @@ extension ConversationManager {
             let entries = allStopEntries
             let willHold = Set(queued.filter { m in entries.contains { $0.holds(m) } }.map(\.id))
             var committed: TurnRecordCommit?
-            if Self.holdsPhoneCarrier(queued), let trigger = queued.last(where: { !willHold.contains($0.id) }) {
+            if Self.holdsSavedCarrier(queued), let trigger = queued.last(where: { !willHold.contains($0.id) }) {
                 let commit = commitTurnRecord(trigger: trigger, taking: queued)
                 guard commit != .refused else {
                     print("[ConversationManager] Phone app: the follow-up turn's record could not be saved; the batch stays queued")
-                    phoneLink?.noteMarkerFailure()
+                    if queued.contains(where: Self.isPhoneCarrier) { phoneLink?.noteMarkerFailure() }
                     return
                 }
                 committed = commit
@@ -1619,7 +1622,7 @@ extension ConversationManager {
             // file is left as it is, the batch goes back into the queue in
             // memory and no turn starts on it; the next drain delivers it
             // (id-deduplicated). Other batches: as before.
-            if !saved, Self.holdsPhoneCarrier(queued) {
+            if !saved, Self.holdsSavedCarrier(queued) {
                 pendingMidTurnMessages = queued + pendingMidTurnMessages
                 return
             }
@@ -1631,7 +1634,8 @@ extension ConversationManager {
                 // (Experimental phone channel, S7 correction rounds 3 and 4,
                 // Codex R3/R6: the turn answers the whole batch, its record
                 // committed above.)
-                startActiveProcessing(for: trigger, record: committed)
+                startActiveProcessing(for: trigger, record: committed,
+                                      answering: queued.filter { !held.contains($0.id) })
             } else {
                 print("[ConversationManager] Kept \(queued.count) message(s) sent before /stop for the next request (no turn started)")
             }
@@ -1641,5 +1645,43 @@ extension ConversationManager {
         if isPolling {
             drainPendingAmbientTriggers()
         }
+    }
+}
+
+extension ConversationManager {
+    /// Start a copy only when the item reaches the send loop. Even a failed
+    /// send belongs in history. Finish all sends before waiting for disk.
+    func deliverTurnMedia(_ runId: UUID, to replyTo: ChannelAddress?, messageID: UUID?) async throws -> Bool {
+        var copies = [Task<SentFileCopy?, Never>]()
+        let generation = archiveGeneration
+        let notify = shouldNotifyApp(runId, destination: replyTo)
+        let current: Bool
+        do {
+            current = try await Self.deliverQueuedTurnMedia(
+                stillCurrent: { [weak self] in self?.activeRunId == runId },
+                keeping: { file, caption in
+                    guard replyTo?.kind != .app else { return }
+                    let directory = file.mimeType.hasPrefix("image/") ? imagesDirectory : documentsDirectory
+                    copies.append(Task.detached(priority: .utility) {
+                        SentFileCopy.stage(file, caption: caption, in: directory)
+                    })
+                },
+                sendPhoto: { [weak self] data, caption, mimeType in
+                    if let replyTo {
+                        try await self?.sendPhoto(data, caption: caption, mimeType: mimeType, to: replyTo)
+                    }
+                },
+                sendDocument: { [weak self] data, filename, caption, mimeType in
+                    if let replyTo {
+                        try await self?.sendDocument(data, filename: filename, caption: caption, mimeType: mimeType, to: replyTo)
+                    }
+                }
+            )
+        } catch {
+            await finishSentFiles(copies, messageID: messageID, generation: generation, notify: notify)
+            throw error
+        }
+        await finishSentFiles(copies, messageID: messageID, generation: generation, notify: notify)
+        return current
     }
 }

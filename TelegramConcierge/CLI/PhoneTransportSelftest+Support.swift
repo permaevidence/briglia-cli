@@ -13,23 +13,23 @@ final class TransportLog: @unchecked Sendable {
     private let lock = NSLock()
     private var total = 0
     private var failed = 0
-    /// The code of a check after which the run ends at once (for the
-    /// deliberate breaks, which wait for one named check only).
+    /// The code of a check whose failure ends the run at once (for the
+    /// deliberate breaks, which wait for one named check only). While it
+    /// passes the run goes on: several checks can have the same code.
     var stopAfter: String?
 
     func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
         lock.lock()
         total += 1
         if !ok { failed += 1 }
-        let anyFailed = failed > 0
         lock.unlock()
         let extra = ok ? "" : " — " + detail()
         print("\(ok ? "✔" : "✖") \(name)\(extra)")
         fflush(stdout)
-        if let stopAfter, name.hasPrefix(stopAfter + " ") {
+        if !ok, let stopAfter, name.hasPrefix(stopAfter + " ") {
             print("\nstopped after \(stopAfter)")
             fflush(stdout)
-            exit(anyFailed ? 1 : 0)
+            exit(1)
         }
     }
 

@@ -34,8 +34,9 @@ extension MidturnHarness {
         // production configuration (the NG check found it).
         ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
         ConversationManager.phoneLinkClockForTesting = lab.clock
-        // No manager of this battery polls (see `runInboundAdapter`).
-        ConversationManager().shouldResumePollingOnLaunch = false
+        // The post-kill child must not start a throwaway manager before
+        // the one that settles the interrupted wipe.
+        ConversationManager(deferStartup: groups == [PhoneChannelSelftest.afterKillGroup]).shouldResumePollingOnLaunch = false
         // No manager of the S5a groups runs a startup: the phone's texts
         // are taken without one (the routing groups turn this off).
         ConversationManager.phoneIntakeIgnoresStartupForTesting = true
@@ -47,6 +48,7 @@ extension MidturnHarness {
         for name in groups {
             print("— \(name)")
             switch name {
+            case PhoneChannelSelftest.submitGroup: try await lab.mixedSubmission()
             case "manager-inbound": await lab.inbound()
             case "manager-exchange": await lab.exchange()
             case "manager-hostile": await lab.hostile()

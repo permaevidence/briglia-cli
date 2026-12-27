@@ -181,9 +181,11 @@ extension PhoneManagerLab {
         let left = savedHistory()
         let whole = left.contains { $0.content == "KX0 typed on the phone" } && left.contains { $0.content == "KX0 answered" }
         let key = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey)
-        let made = await h.restart()
+        let made = ConversationManager(deferStartup: true)
+        await made.startAfterRoomRecovery()
+        await made._testPrepareScriptedProvider(apiKey: h.apiKey)
         manager = made
-        let loaded = made._testMessages.contains { $0.content == "KX0 typed on the phone" }
+        let loaded = made._testMessages.isEmpty && savedHistory().isEmpty
         guard let service = made.phoneLink else {
             log.check("KX1 the phone link of the process that starts after the kill", false, "generation on disk \(generation as Any) history \(left.count)")
             return
@@ -192,7 +194,7 @@ extension PhoneManagerLab {
         let snapshot = service.snapshot()
         let cleared = !fileText(Self.outboxFile).contains("KX0 in the outgoing log")
         let results = await made.deleteAllMemory()
-        log.check("KX1 a process that is really killed (SIGKILL) at the wipe's commit point, right after the phone link's generation was raised and before the first deletion: the files it leaves hold the raised generation and the whole conversation. The assistant that starts afterwards loads that conversation, its phone link recovers at the raised generation with the pairing and the key as they were and with nothing of before left in the outgoing log (the phones are told to erase at their next session), and /deleteuserdata, asked again, finishes: the conversation is deleted and the generation raised once more",
+        log.check("KX1 a process that is really killed (SIGKILL) at the wipe's commit point, right after the phone link's generation was raised and before the first deletion: the files it leaves hold the raised generation and the whole conversation. The assistant that starts afterwards finishes deleting that conversation before loading history, its phone link recovers at the raised generation with the pairing and the key as they were and with nothing of before left in the outgoing log (the phones are told to erase at their next session), and /deleteuserdata, asked again, keeps the conversation empty and raises the generation once more",
                   generation == 1 && whole && key != nil && loaded && recovered && snapshot.wipeGeneration == 1 && snapshot.devices.count == 1 && cleared
                     && !aborted(results) && savedHistory().isEmpty && made._testMessages.isEmpty && generationOnDisk() == 2
                     && KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) == key,

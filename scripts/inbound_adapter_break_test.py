@@ -35,6 +35,7 @@ NEW = "__inbound-adapter-selftest"
 
 IDLE_ON = """            if item.requireSavedCarrier {
                 messages.removeAll { $0.id == userMessage.id }
+                if userMessage.submission != nil { return failedSubmission(userMessage) }
                 saveConversation()
                 transport.notDurablyAccepted()
 """
@@ -45,6 +46,7 @@ IDLE_OFF = """            transport.notDurablyAccepted()
 """
 BUSY_ON = """                if item.requireSavedCarrier {
                     pendingMidTurnMessages.removeAll { $0.id == userMessage.id }
+                    if userMessage.submission != nil { return failedSubmission(userMessage) }
                     persistPendingMidTurnQueue()
                     transport.notDurablyAccepted()
 """
@@ -90,12 +92,12 @@ BREAKS = [
     ("B12 the queued callback is not called (no 👀)", "IT2a", CORE,
      "            transport.queuedForRunningTurn(userMessage)\n", "", NEW, "telegram"),
     ("B13 the held callback is not called (no hold notice)", "IT5a", CORE,
-     "            await transport.heldUntilHistoryLoads(userMessage)\n", "", NEW, "telegram"),
+     "        case .heldUntilHistoryLoads: await transport.heldUntilHistoryLoads(item.message)\n", "", NEW, "telegram"),
     ("B14 the refusal callback is not called (no refusal notice)", "IT7a", CORE,
-     "            await transport.refusedHeldQueueUnreadable()\n", "", NEW, "telegram"),
+     "        case .refused(.heldQueueUnreadable): await transport.refusedHeldQueueUnreadable()\n", "", NEW, "telegram"),
     ("B15 the queued callback is also called for a held message", "IC8a", CORE,
-     "            await transport.heldUntilHistoryLoads(userMessage)\n",
-     "            await transport.heldUntilHistoryLoads(userMessage)\n            transport.queuedForRunningTurn(userMessage)\n", NEW, "core"),
+     "        case .heldUntilHistoryLoads: await transport.heldUntilHistoryLoads(item.message)\n",
+     "        case .heldUntilHistoryLoads:\n            await transport.heldUntilHistoryLoads(item.message)\n            transport.queuedForRunningTurn(item.message)\n", NEW, "core"),
     # --- the outcomes
     ("B16 idle: 'saved' is reported although the save failed", "IC2a", CORE,
      "        return .startedTurn(saved: saved)", "        return .startedTurn(saved: true)", NEW, "core"),

@@ -162,6 +162,32 @@ enum SIWCSelection {
     /// Whether this assistant's saved ChatGPT selection is on the SIWC route.
     static func selectsSIWC(_ stored: [String: String]) -> Bool { stored[ChatGPTRoute.routeKey] == "siwc" }
 
+    /// An additional assistant without a working ChatGPT choice of its own
+    /// can take the account this computer already shares, without a new
+    /// sign-in. The pickers show it, and the settings owner checks it again
+    /// before it saves. These are the selection keys only, nothing is saved
+    /// here. Whether the sign-in works is `SIWCSettingsOp.reactivation`'s
+    /// question.
+    static func sharedOffer(_ stored: [String: String]) -> [String: String?]? {
+        guard AssistantProfile.isExtra, SubscriptionSharing.scope(stored: stored) == .shared, stored[ChatGPTRoute.routeKey] == nil,
+              stored[ProviderProfiles.activeProfileKey] != ProviderProfiles.Profile.chatgpt.rawValue,
+              RoutePicker.legacyLogin(stored) == nil else { return nil }
+        let store = SIWCStore(directory: SubscriptionSharing.storeDirectory(stored: stored))
+        guard let registrations = try? store.readRegistrations(), let active = registrations.active,
+              let registration = registrations.registration(active),
+              let record = (try? store.readTokens())?.record(active) else { return nil }
+        let choice = Choice(clientId: active, sub: registration.sub, generation: record.generation,
+                            model: ResponsesAdapter.subscriptionDefaultModel, effort: "high", textOnly: false)
+        return activationDelta(choice).filter { selectionKeys.contains($0.key) || legacySelectionKeys.contains($0.key) }
+    }
+
+    /// The settings with that offer in place, or as they are.
+    static func withSharedOffer(_ stored: [String: String]) -> [String: String] {
+        var out = stored
+        for (key, value) in sharedOffer(stored) ?? [:] { out[key] = value }
+        return out
+    }
+
     /// `profiles add --copy-keys` from a default on the SIWC route (§3.8
     /// "Adding an assistant"): the route and the SIWC selection keys, bound
     /// to the shared store's current verified login, including a confirmed

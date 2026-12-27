@@ -91,7 +91,7 @@ BREAKS = [
      "        guard let deferred = setupDeferredInbound else { return ordinary }\n        _ = deferred\n        return ordinary\n        return PendingInboundBuffers(", "recovery"),
     # ---- intake (§1.2)
     ("PB15 the inbound core starts a turn in setup mode", "SM11", INBOUND,
-     "        if runMode != .full {\n            return await acceptInboundInSetupMode(item, via: transport)\n        }\n", "", "intake"),
+     "        if runMode != .full {\n            return acceptInboundInSetupMode(item, via: transport)\n        }\n", "", "intake"),
     ("PB16 the app path starts a turn in setup mode", "SM14", CHANNELS,
      "        if runMode != .full {\n            messages.append(userMessage)", "        if runMode == .starting {\n            messages.append(userMessage)", "intake"),
     ("PB17 /prune runs in setup mode", "SM18", MODEL,

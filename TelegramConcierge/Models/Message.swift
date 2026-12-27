@@ -152,6 +152,29 @@ struct Message: Identifiable, Codable, Equatable {
     // triggers, which fall back to the last active channel.
     var originChannel: ChannelAddress?
 
+    // Older clients and the original app socket also use the app channel.
+    // Only submit promises safe transfer through the queue across restarts.
+    enum Submission: String, Codable { case text, voice }
+    var submission: Submission?
+    // Other transports do not use submit's queue and routing rules.
+    var voice: Bool?
+    // Only the live socket broadcast reads this. Never encode or replay it.
+    // nil holds an ambient reply until its destination is chosen.
+    var notifyApp: Bool? = false
+
+    struct SentFile: Codable, Equatable {
+        let name: String
+        let storedName: String
+        let size: Int
+        let mimeType: String
+        let caption: String?
+    }
+    // Display copies never enter the arrays used for model attachments.
+    var sentFiles: [SentFile]?
+    var sentFilesOnly: Bool {
+        sentFiles != nil && role == .assistant && content.isEmpty && !RoomConversation.hasWork(self)
+    }
+
     enum Role: String, Codable {
         case user
         case assistant
@@ -296,6 +319,7 @@ struct Message: Identifiable, Codable, Equatable {
     // MARK: - Codable (with backward compatibility)
     
     enum CodingKeys: String, CodingKey {
+        case submission, voice, sentFiles
         case roomDelivery
         case silentRoomOutcome
         case responsesReplay, pruneArchiveReferences, activeTurnCompaction
@@ -435,6 +459,9 @@ struct Message: Identifiable, Codable, Equatable {
         // Origin channel (new field, nil for old stored messages → falls back
         // to the last active channel at send time).
         originChannel = try? container.decodeIfPresent(ChannelAddress.self, forKey: .originChannel)
+        submission = try? container.decodeIfPresent(Submission.self, forKey: .submission)
+        voice = try? container.decodeIfPresent(Bool.self, forKey: .voice)
+        sentFiles = try? container.decodeIfPresent([SentFile].self, forKey: .sentFiles)
         if role == .assistant, content == BackgroundReply.marker || content.isEmpty {
             silentRoomOutcome = (try? container.decode(Bool.self, forKey: .silentRoomOutcome)) == true
         }
@@ -506,6 +533,9 @@ struct Message: Identifiable, Codable, Equatable {
             try container.encode(kind, forKey: .kind)
         }
         try container.encodeIfPresent(originChannel, forKey: .originChannel)
+        try container.encodeIfPresent(submission, forKey: .submission)
+        try container.encodeIfPresent(voice, forKey: .voice)
+        try container.encodeIfPresent(sentFiles, forKey: .sentFiles)
         try container.encodeIfPresent(roomDelivery, forKey: .roomDelivery)
         if silentRoomOutcome { try container.encode(true, forKey: .silentRoomOutcome) }
     }
@@ -516,6 +546,7 @@ struct Message: Identifiable, Codable, Equatable {
         lhs.role == rhs.role &&
         lhs.content == rhs.content &&
         lhs.timestamp == rhs.timestamp &&
+        lhs.submission == rhs.submission && lhs.voice == rhs.voice && lhs.sentFiles == rhs.sentFiles &&
         lhs.imageFileNames == rhs.imageFileNames &&
         lhs.documentFileNames == rhs.documentFileNames &&
         lhs.imageFileSizes == rhs.imageFileSizes &&

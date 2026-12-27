@@ -23,6 +23,7 @@ struct RoomRequestProjection {
     }
 
     static func currentMessage(_ message: Message) -> Message? {
+        if message.sentFilesOnly { return nil }
         guard RoomConversation.hasRoom(message) else { return message }
         if message.roomDelivery == nil && !message.toolInteractions.contains(where: RoomConversation.hasPeerRound) {
             return Self(owner: nil).message(message)
@@ -31,7 +32,7 @@ struct RoomRequestProjection {
     }
 
     static func currentHistory(_ messages: [Message]) -> [Message] {
-        guard messages.contains(where: RoomConversation.hasRoom) else { return messages }
+        guard messages.contains(where: { $0.sentFilesOnly || RoomConversation.hasRoom($0) }) else { return messages }
         return current.history(messages)
     }
 
@@ -73,8 +74,10 @@ struct RoomRequestProjection {
     }
 
     func history(_ messages: [Message]) -> [Message] {
-        messages.indices.compactMap { i in
-            message(messages[i], after: RoomConversation.precedingTurnMessage(at: i, in: messages))
+        // A display row cannot separate a room wake from its outcome.
+        let rows = messages.contains(where: \.sentFilesOnly) ? messages.filter { !$0.sentFilesOnly } : messages
+        return rows.indices.compactMap { i in
+            message(rows[i], after: RoomConversation.precedingTurnMessage(at: i, in: rows))
         }
     }
 
@@ -86,7 +89,9 @@ struct RoomRequestProjection {
     // A standalone estimate has no preceding wake. Never let a peer's
     // presence, a send/read or an earlier turn revive a detached final.
     func message(_ original: Message, after previous: Message? = nil) -> Message? {
+        guard !original.sentFilesOnly else { return nil }
         var copy = original
+        copy.sentFiles = nil
         copy.silentRoomOutcome = RoomConversation.silentOutcome(original,
             afterCarrier: previous.map(RoomConversation.carrier) ?? false)
         let hideBody = !admits(original) || (copy.silentRoomOutcome && !hasSource(original, preceding: previous?.roomDelivery))
@@ -199,14 +204,14 @@ enum RoomConversation {
     /// Projected rows with work but no final event must not emit a fake
     /// user message, an empty reply or a chronology header.
     static func skipsBody(_ message: Message) -> Bool {
-        (message.silentRoomOutcome && message.content.isEmpty && message.mediaFileCount == 0) ||
+        message.sentFilesOnly || (message.silentRoomOutcome && message.content.isEmpty && message.mediaFileCount == 0) ||
             (message.roomDelivery == nil && carrier(message))
     }
 
     static func omitted(_ messages: [Message]) -> Set<UUID> {
         var ids = Set<UUID>()
         for var message in identifyingOutcomes(messages) {
-            if carrier(message) {
+            if message.sentFilesOnly || carrier(message) {
                 ids.insert(message.id)
             } else if message.silentRoomOutcome {
                 if message.toolInteractions.contains(where: hasPeerRound) { message.compactToolLog = nil }

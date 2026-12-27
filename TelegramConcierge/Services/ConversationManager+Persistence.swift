@@ -167,7 +167,7 @@ extension ConversationManager {
     /// notices whose messages were carried, and certify crash records whose
     /// typed bindings reached durable history (a certificate is only a cache
     /// of that search; a failed write changes nothing unsafe).
-    private func noteDurableSave() {
+    func noteDurableSave() {
         committedMessages = messages
         resolveRoundDeliveries()
         let durableAcks = pendingCompletionAcks.filter { lastSavedMessageIDs.contains($0.key) }
@@ -454,6 +454,7 @@ extension ConversationManager {
         summaryRestoreAttempts = []
         summaryStubRepairUnsupported = []
         pendingMidTurnMessages.removeAll()
+        unresolvedSubmissions.removeAll()
         inFlightMidTurnBatch = nil
         persistPendingMidTurnQueue()
         lastPromptTokens = nil
@@ -496,15 +497,6 @@ extension ConversationManager {
 
     func deleteAllMemory() async -> [String] {
         var failures: [String] = []
-        func removeAndRecreate(_ dir: URL, label: String) {
-            if let failure = UserDataWipe.remove(dir.path, label: label) { failures.append(failure) }
-            try? PrivateStorage.ensureDirectory(dir)
-        }
-        func deleteSecret(_ key: String, label: String) {
-            do { try KeychainHelper.delete(key: key) }
-            catch { failures.append("\(label): \(error.localizedDescription)") }
-        }
-
         // 0-pre. Settings lifecycle (KEYLESS_WEB_AND_LIVE_MENU plan B.4b):
         //     close settings admission (new commits refused with this
         //     operation's text), settle the queued writers, cancel a writer
@@ -531,7 +523,11 @@ extension ConversationManager {
         guard beginMindRestore() else {
             return ["ABORTED: a turn or memory maintenance became active — nothing was deleted; try again"]
         }
-        defer { endMindRestore() }
+        replacingChatHistory = true
+        defer {
+            replacingChatHistory = replacementRecoveryHeld
+            endMindRestore()
+        }
         // Paused polling can still be returning from a control reply,
         // and a replay can be suspended in a download before a turn exists.
         // Drain both even on solo installs. Only this poll's own wipe is
@@ -686,7 +682,8 @@ extension ConversationManager {
         // A throw after the marker's rename leaves the waiting files of the
         // earlier epoch: they are not restamped here (the safe side; Codex
         // S10 round 2, disclosed).
-        do { try ReplacementEpoch.advance() } catch {
+        do { try ChatEpochs.advance(.preparingWipe(wipeOwner)) } catch {
+            ChatEpochs.aborted(from: mediaEpoch)
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: the replacement marker couldn't be saved (\(error)) — nothing was deleted"]
         }
@@ -694,18 +691,19 @@ extension ConversationManager {
         // generation is raised, durably, before anything is deleted, and
         // this is the last point at which the wipe can still abort. From
         // here on a phone's text of before is refused as stale, whatever
-        // happens to this process: a crash below leaves a wipe that the
-        // phones finish and that `/deleteuserdata` finishes here when it
-        // is asked again. For default, pending-wipe spans this call.
+        // happens to this process. Startup finishes a committed wipe.
+        // For default, pending-wipe spans this call.
         // Without phone files the update generation itself commits it.
         switch commitReplacementWipe() {
         case .done(let note):
             if let note { failures.append(note) }
         case .refused(let why):
+            ChatEpochs.aborted(from: mediaEpoch)
             restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why) — nothing was deleted"]
         case .notKnown(let why, let canRetry):
+            ChatEpochs.aborted(from: mediaEpoch)
             telegramBacklogEpoch &+= 1
             await telegramService.forgetBacklog()
             // No restamp: the phone wipe may have committed (its save failed
@@ -719,21 +717,43 @@ extension ConversationManager {
         telegramBacklogEpoch &+= 1
         await telegramService.forgetBacklog()
         if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }
+        ChatEpochs.checkpoint?("backlog")
+
+        return await finishCommittedWipe(owner: wipeOwner, notes: failures)
+    }
+
+    /// The commit witness stays in place through every step. On a second
+    /// interruption we repeat this same cleanup without asking phones again.
+    func finishCommittedWipe(owner wipeOwner: AssistantRoom.ID?, notes: [String] = [], startup: Bool = false) async -> [String] {
+        var failures = notes
+        func removeAndRecreate(_ dir: URL, label: String) {
+            if let failure = UserDataWipe.remove(dir.path, label: label) { failures.append(failure) }
+            try? PrivateStorage.ensureDirectory(dir)
+        }
+        func deleteSecret(_ key: String, label: String) {
+            do { try KeychainHelper.delete(key: key) }
+            catch { failures.append("\(label): \(error.localizedDescription)") }
+        }
 
         // The wipe has committed. Invalidate the very actor that issued
         // pre-wipe sessions, including any suspended model completion.
         let history = roomHistory ?? RoomHistory(archive: archiveService)
         roomHistory = history
+        var recoveryCleared = true
         do { try history.wipe() }
         catch { failures.append("private room archive could not be erased — retry /deleteuserdata") }
+        ChatEpochs.checkpoint?("room-archive")
         do {
             let room = try MindRoomMemory.local()
             guard room?.owner == wipeOwner else { throw MindRoomMemory.Problem.wrongOwner }
             if let room, try AssistantRoom.Disk.exists(room.disk.root, directory: true) { try room.wipe() }
         } catch {
+            // Another assistant can be using the room. That is reported, it
+            // must not keep this one from starting.
             failures.append("room cleanup incomplete — shared text, private history or waiting messages may remain. Retry /deleteuserdata")
         }
 
+        ChatEpochs.checkpoint?("room")
         // Past the last abort point: only now discard the cancelled
         // subagents' queued results — an abort above must leave them
         // deliverable, or "nothing was deleted" would be a lie
@@ -750,6 +770,7 @@ extension ConversationManager {
             failures.append("\(bashPurge.retained) background command(s) were still stopping after 60 s and were kept; run /deleteuserdata again in a minute to clear them")
         }
 
+        ChatEpochs.checkpoint?("jobs")
         // 0f. Clear every inbound/outbound buffer that could re-persist or
         //     resurface old content: captionless-media attachment buffers
         //     (the poll loop mirrors them back to disk), forward/reply
@@ -775,6 +796,7 @@ extension ConversationManager {
         setPendingContinuation(nil)
         parkedOutbound.removeAll()
         retireVisibilityNoticesForWipe()
+        ChatEpochs.checkpoint?("buffers")
         // Update notice (§5.6): under its lock, bump the notice generation
         // (a check or send in progress cannot write back), then delete the
         // derived state. An explicit /upgradecheck off survives.
@@ -811,6 +833,7 @@ extension ConversationManager {
         // recovery held in memory, so no later retry can resurrect old work.
         activeTurnCheckpoints.removeAll(); checkpointWriteFailure = nil
         pendingCompactionCalibration = nil; recoveryBlocked = false
+        ChatEpochs.checkpoint?("board")
 
         // 1. Clear conversation and images; verify the empty conversation
         //    actually reached disk (clearConversation's own save is silent),
@@ -823,11 +846,15 @@ extension ConversationManager {
             historyLoadFailure = nil
             Task { await MaintenanceAlertCenter.shared.reportSuccess(.conversationHistory) }
         }
+        midTurnQueueFileLeadsMemory = false
         setHeldQueueProblem(nil)  // explicit discard: the user asked for it
         clearConversation()
-        if !saveConversation() { failures.append("conversation file: write failed") }
+        let saved = saveConversation()
+        if !saved { failures.append("conversation file: write failed") }
+        ChatEpochs.checkpoint?("conversation")
         removeAndRecreate(imagesDirectory, label: "images directory")
         removeAndRecreate(toolAttachmentsDirectory, label: "tool attachments directory")
+        ChatEpochs.checkpoint?("images")
         for (url, label) in [(turnSalvageFileURL, "turn salvage file"),
                              (pendingAttachmentsFileURL, "pending attachments file"),
                              (pendingMidTurnFileURL, "mid-turn queue file"),
@@ -837,6 +864,7 @@ extension ConversationManager {
             if let f = UserDataWipe.remove(url.path, label: label) { failures.append(f) }
         }
 
+        ChatEpochs.checkpoint?("queue")
         // Shared ChatGPT login (§25.6): never-multi unchanged; with several
         // assistants only the last sharer signs the machine store out.
         // (Phone polish §1.4: the route ChatGPT was active on, read first.)
@@ -856,8 +884,10 @@ extension ConversationManager {
             lastWipeNotes.append(line)
         }
 
+        ChatEpochs.checkpoint?("subscription")
         if let failure = UserDataWipe.remove(PruneArchiveStore.root.path, label: "conversation snapshots") { failures.append(failure) }
 
+        ChatEpochs.checkpoint?("snapshots")
         // 2. Clear all archived chunks (a finished-but-uncommitted
         //    background archive of the old history is discarded first).
         await invalidateArchiveJobForReplacedHistory()
@@ -867,30 +897,38 @@ extension ConversationManager {
         }
         // }BGPRUNE
         failures += await archiveService.clearAllArchives()
+        ChatEpochs.checkpoint?("archive-index")
 
         // 3. Clear all reminders (also clears the trigger spool, fire
         //    outbox, watcher scripts/state, and pinned-session refs).
         await ReminderService.shared.clearAllReminders()
+        ChatEpochs.checkpoint?("reminders")
 
         // 4. Clear user context from the secret store
         deleteSecret(KeychainHelper.userContextKey, label: "user context")
         deleteSecret(KeychainHelper.structuredUserContextKey, label: "structured user context")
+        ChatEpochs.checkpoint?("context")
 
         // 5. Clear documents directory
         removeAndRecreate(documentsDirectory, label: "documents directory")
+        ChatEpochs.checkpoint?("documents")
 
         // 6. Clear file descriptions and text-only vision proxy cache.
         await FileDescriptionService.shared.clearAll()
         await VisionPreprocessorCache.shared.clearAll()
+        ChatEpochs.checkpoint?("cache")
 
         // 7. Clear files ledger (history of every file the agent has touched).
         await FilesLedger.shared.clearAll()
+        ChatEpochs.checkpoint?("ledger")
 
         // 8. Clear persistent todo list.
         await TodoStore.shared.clearAll()
+        ChatEpochs.checkpoint?("todos")
 
         // 9. Clear all subagent session histories (full transcripts + spend).
         await SubagentSessionRegistry.shared.removeAll()
+        ChatEpochs.checkpoint?("sessions")
 
         // 10. Clear the stored user name. Ada.app's button historically
         // treated the name as a setting and kept it; the /deleteuserdata
@@ -898,6 +936,7 @@ extension ConversationManager {
         // so the name goes too. (The assistant's own name stays — that's
         // configuration, not user data.)
         deleteSecret(KeychainHelper.userNameKey, label: "stored user name")
+        ChatEpochs.checkpoint?("name")
 
         // Email credentials (user decision, 2026-08-22): a handoff wipe must
         // sever email ACCESS too — AgentMail key + inbox address (and any
@@ -926,10 +965,12 @@ extension ConversationManager {
         }
         frozenEmailContext = nil
         frozenCalendarContext = nil
+        ChatEpochs.checkpoint?("email")
 
         // 11. Web-pipeline log (search queries) + temp tool-output dir
         //     (truncated outputs and bash spill files).
         failures.append(contentsOf: UserDataWipe.wipeSharedArtifacts())
+        ChatEpochs.checkpoint?("logs")
 
         // 12. Checked deletion of every remaining user-data state file the
         //     Mind exporter classifies as user data (+ git checkpoint refs
@@ -945,6 +986,7 @@ extension ConversationManager {
                      "documents_last_opened.json", "todos.json", "git_checkpoints.json",
                      "agentmail_poll_state.json"] {
             if let f = UserDataWipe.remove(appFolder.appendingPathComponent(name).path, label: name) {
+                if name == "reminders.json" || name == "reminder-notices.json" { recoveryCleared = false }
                 failures.append(f)
             }
         }
@@ -968,6 +1010,7 @@ extension ConversationManager {
         // Waiting settings changes (plan B.5): deleted (secret-bearing).
         do { try SettingsPendingStore.remove() }
         catch { failures.append("Could not delete the waiting settings changes (\(SettingsPendingStore.url.path))") }
+        ChatEpochs.checkpoint?("state")
         // Mid-turn early wake state (crash records, /stop marker, snapshot
         // settlement evidence) — harness state about the wiped history.
         for (url, label) in [(DetachedJobStore.fileURL, "background-job crash records"),
@@ -978,6 +1021,7 @@ extension ConversationManager {
         stoppedJobIds.removeAll(); stopEntries.removeAll(); stoppedSubagentHandles.removeAll()
         stopIntent = .none; pendingCompletionAcks.removeAll(); pendingSubagentAcks.removeAll(); recoveredWakeTrigger = nil
         midTurnGeneration.removeAll(); roundDeliveryReservations.removeAll(); roundDeliveryRecordRetries.removeAll()
+        ChatEpochs.checkpoint?("stop")
         for (dir, label) in [
             (appFolder.appendingPathComponent("archive", isDirectory: true), "archive directory"),
             (appFolder.appendingPathComponent("subagent_sessions", isDirectory: true), "subagent sessions directory"),
@@ -988,8 +1032,12 @@ extension ConversationManager {
             (appFolder.appendingPathComponent("trigger-events", isDirectory: true), "trigger spool directory"),
             (appFolder.appendingPathComponent("fire-outbox", isDirectory: true), "fire outbox directory"),
         ] {
-            if let f = UserDataWipe.remove(dir.path, label: label) { failures.append(f) }
+            if let f = UserDataWipe.remove(dir.path, label: label) {
+                failures.append(f)
+                recoveryCleared = false
+            }
         }
+        ChatEpochs.checkpoint?("archive")
         // reminder-scripts/ is removed at directory level — that catches
         // orphaned or corrupt scripts and seen-state that clearAllReminders
         // (which walks its loaded rows) can miss — then recreated with its
@@ -1006,12 +1054,32 @@ extension ConversationManager {
         //     clear the outbox and spool once more so it can't dispatch.
         FireOutbox.removeAll()
         TriggerSpool.removeAll()
+        ChatEpochs.checkpoint?("spool")
 
         // 14. Rehydrate every service from the now-empty disk — the same
         //     reload a Mind restore uses. This resets in-memory caches
         //     (archive index, reminder list, ledger, calendar, sessions)
         //     without requiring the recommended /restart to be honest.
-        await reloadAfterMindRestore()
+        // An unremoved archive may contain unpublished parts even with
+        // an empty index. Check before reload recreates the directory.
+        let archiveGone = (try? AssistantRoom.Disk.exists(appFolder.appendingPathComponent("archive"), directory: true)) == false
+        let removed = [pendingMidTurnFileURL, activeTurnMarkerFileURL, StopMarkerStore.fileURL,
+                       turnSalvageFileURL, pendingAmbientFileURL, pendingAttachmentsFileURL,
+                       pendingContinuationFileURL, DetachedJobStore.fileURL].allSatisfy {
+            (try? AssistantRoom.Disk.exists($0)) == false
+        }
+        if saved && archiveGone && removed && recoveryCleared {
+            await reloadAfterMindRestore(startup: startup)
+            ChatEpochs.checkpoint?("before-settle")
+            do { try ChatEpochs.committed() }
+            catch {
+                holdReplacementRecovery()
+                failures.append(ChatEpochs.saveWarning)
+            }
+        } else {
+            holdReplacementRecovery()
+            failures.append(ChatEpochs.saveWarning)
+        }
 
         print(failures.isEmpty
               ? "[ConversationManager] All memory deleted"
@@ -1350,7 +1418,11 @@ extension ConversationManager {
         // Experimental phone channel (plan §4.7 item 10), as for the wipe.
         if phoneReplacementRefusal() != nil { return .refusedGate }
         guard beginMindRestore() else { return .refusedGate }
-        defer { endMindRestore() }
+        replacingChatHistory = true
+        defer {
+            replacingChatHistory = replacementRecoveryHeld
+            endMindRestore()
+        }
 
         let privateCopy = FileManager.default.temporaryDirectory
             .appendingPathComponent("mind-import-\(UUID().uuidString).mind")
@@ -1411,10 +1483,11 @@ extension ConversationManager {
         let mediaEpoch = try? ReplacementEpoch.read()
         mindImportNote = nil
         do {
-            try ReplacementEpoch.advance()
+            try ChatEpochs.advance(.preparingImport)
             try SettingsPendingStore.remove()
         } catch {
             await MindExportService.shared.discardStagedMind(staged)
+            ChatEpochs.aborted(from: mediaEpoch)
             restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply("could not record the memory replacement: \(error)", affinityAdvanced: false)
         }
@@ -1428,10 +1501,12 @@ extension ConversationManager {
             try SessionAffinity.replaceMainConversationId()
         } catch let failure as SessionAffinity.WriteFailure {
             await MindExportService.shared.discardStagedMind(staged)
+            ChatEpochs.aborted(from: mediaEpoch)
             restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply(failure.description, affinityAdvanced: failure.phase == .afterRename)
         } catch {
             await MindExportService.shared.discardStagedMind(staged)
+            ChatEpochs.aborted(from: mediaEpoch)
             restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply("\(error)", affinityAdvanced: false)
         }
@@ -1441,6 +1516,7 @@ extension ConversationManager {
             try ParallelSessionStore.discard()
         } catch {
             await MindExportService.shared.discardStagedMind(staged)
+            ChatEpochs.aborted(from: mediaEpoch)
             restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply("could not discard the free-search session file: \(error)", affinityAdvanced: true)
         }
@@ -1453,11 +1529,14 @@ extension ConversationManager {
         let uncertainWrite = history?.unconfirmedWrite
         history?.suspendForReplacement()
         await discardPreImportBackgroundOutputs()
+        var originals: [FileHandle] = []
+        defer { withExtendedLifetime(originals) {} }
         var holdsRoomUndo = false
         var warnings: [String] = []
         mindHistorySwapInProgress = true
         defer { mindHistorySwapInProgress = false }
         do {
+            try ChatEpochs.beginApply(holding: &originals)
             try discardTurnRecoveryForReplacement()
             // Private runtimes (security plan v24 §7.8.1 step 10): an import
             // invalidates any AgentMail/Node/Python commit in flight.
@@ -1480,26 +1559,57 @@ extension ConversationManager {
                 }
             }
         } catch {
-            // Files may already be partly replaced: a turn held at the choke
-            // point must not run on them, and an archive job of the old
-            // history must not commit (round-13 answer 3).
+            // A plain apply may have installed a different conversation
+            // before a later file failed. Decide only after room rollback.
             archiveGeneration &+= 1
             await MindExportService.shared.discardStagedMind(staged)
+            let detail = error.localizedDescription
             do {
                 if holdsRoomUndo {
                     history?.suspendForReplacement()
                     try MindRoomReplacement.recover()
                 }
                 try MindRoomReplacement.requireReady()
-                try history?.resumeAfterRollback(confirmed: confirmedBreak, uncertain: uncertainWrite)
             } catch {
+                try? ChatEpochs.recordImport()
+                try? discardImportQueue()
+                holdReplacementRecovery()
                 noteHistoryUnreadable(MindRoomMemory.Problem.rollback)
                 return .failedApply(MindRoomMemory.Problem.rollback.localizedDescription)
             }
-            return .failedApply(error.localizedDescription)
+            if let before = try? ChatEpochs.stored(), before.keptImport {
+                ChatEpochs.aborted(from: mediaEpoch)
+                restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
+                do { try history?.resumeAfterRollback(confirmed: confirmedBreak, uncertain: uncertainWrite) }
+                catch {
+                    noteHistoryUnreadable(MindRoomMemory.Problem.rollback)
+                    return .failedApply(MindRoomMemory.Problem.rollback.localizedDescription)
+                }
+                return .failedApply(detail)
+            }
+            let issues = await finishMindImport(holdsRoomUndo: false, partial: true)
+            return .failedApply(([detail] + issues).joined(separator: " "))
+        }
+        warnings += await finishMindImport(holdsRoomUndo: holdsRoomUndo, partial: false)
+        if !warnings.isEmpty {
+            return .committedWithWarning(pausedWatchers: pausedWatchers, warning: warnings.joined(separator: " "))
+        }
+        return .success(pausedWatchers: pausedWatchers)
+    }
+
+    private func finishMindImport(holdsRoomUndo: Bool, partial: Bool) async -> [String] {
+        var warnings: [String] = []
+        do {
+            try ChatEpochs.recordImport()
+            try discardImportQueue()
+            if partial { try resetEarlyWakeStateForReplacedHistory() }
+        } catch {
+            try? discardImportQueue()
+            holdReplacementRecovery()
+            return [ChatEpochs.saveWarning]
         }
         if !holdsRoomUndo {
-            do { try history?.resumeAfterReplacement() }
+            do { try roomHistory?.resumeAfterReplacement() }
             catch { warnings.append("The restored room archive could not be opened. Check storage and restart Briglia.") }
         }
         await reloadAfterMindRestore()
@@ -1517,13 +1627,12 @@ extension ConversationManager {
         // folders the import replaced. (They are never read again either
         // way: their epoch is behind. A list that stays is said, not hidden.)
         mindImportNote = discardPhoneMediaAfterReplacement()
-        if !warnings.isEmpty {
-            return .committedWithWarning(pausedWatchers: pausedWatchers, warning: warnings.joined(separator: " "))
+        do { try ChatEpochs.committed() }
+        catch {
+            holdReplacementRecovery()
+            warnings.append(ChatEpochs.saveWarning)
         }
-        // No post-apply watcher mutation: the reloaded reminders.json IS
-        // the staged file prepareStagedReminders already rebased and
-        // quarantined (with checked persistence) before the barrier ran.
-        return .success(pausedWatchers: pausedWatchers)
+        return warnings
     }
 
     // Test seams for the Mind-import barrier/discard selftests. Real triage
@@ -1576,9 +1685,10 @@ extension ConversationManager {
 
     /// Mind import and /deleteuserdata take `MemoryReplacementLock`'s
     /// exclusive side in every mode (plan B.8); with several assistants the
-    /// refusal below already did. Bounded wait; nil = held.
-    func acquireReplacementLockEveryMode(waitSeconds: Double? = nil) async -> String? {
-        if memoryReplacementLock != nil || Self.multiAssistantGateApplies { return nil }
+    /// refusal below already did. Bounded wait; nil = held. At startup
+    /// nothing took it before, however many assistants there are.
+    func acquireReplacementLockEveryMode(waitSeconds: Double? = nil, startup: Bool = false) async -> String? {
+        if memoryReplacementLock != nil || (!startup && Self.multiAssistantGateApplies) { return nil }
         let deadline = ProcessInfo.processInfo.systemUptime + (waitSeconds ?? Self.admissionDrainSecondsForTesting ?? 35)
         while true {
             switch MemoryReplacementLock.tryExclusive() {
@@ -1695,11 +1805,12 @@ extension ConversationManager {
     }
 
     func endMindRestore() {
-        isRestoringMind = false
+        isRestoringMind = replacementRecoveryHeld
         UpgradeWork.shared.changed()
         // Intake restarts for other Briglia processes too (S3-R14-1).
         memoryReplacementLock?.release()
         memoryReplacementLock = nil
+        guard !replacementRecoveryHeld else { return }
         DirectoryIdentity.refresh()
         resumeUpgradeIntent()
         // Intake restarts (owner decision 2026-10-29): archive recovery that a
@@ -1725,7 +1836,7 @@ extension ConversationManager {
     /// invalidation, before the conversation is reloaded (Codex S3-R13-1).
     nonisolated(unsafe) static var reloadBeforeLoadConversationForTesting: (() async -> Void)?
 
-    func reloadAfterMindRestore() async {
+    func reloadAfterMindRestore(startup: Bool = false) async {
         await invalidateArchiveJobForReplacedHistory()
         if let hook = Self.reloadBeforeLoadConversationForTesting { await hook() }
         // BGPRUNE{ A-GEN2
@@ -1733,7 +1844,7 @@ extension ConversationManager {
             backgroundPruneHistoryReplaced()
         }
         // }BGPRUNE
-        loadConversation(clearWhenMissing: true)
+        if !startup { loadConversation(clearWhenMissing: true) }
         // The continuation buffer belongs to the replaced conversation; a
         // /continue after restore must not replay the old reply's tail.
         setPendingContinuation(nil)
@@ -1778,7 +1889,7 @@ extension ConversationManager {
         frozenEmailContext = nil
         frozenCalendarContext = nil
         // (Phone polish §1.2: the email provider starts only outside setup mode.)
-        if EmailCalendarProvider.current == .agentmail, runMode != .setup {
+        if !startup, EmailCalendarProvider.current == .agentmail, runMode != .setup {
             await AgentMailService.shared.setNewEmailHandler { [weak self] newEmails in
                 // nil self = manager gone (shutdown race) → NOT durable:
                 // fail-safe false holds the checkpoint so the mail redelivers

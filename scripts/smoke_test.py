@@ -16,7 +16,7 @@ scripts/fixtures/smoke-shards.json maps to shard K of the platform;
 failure. `--report FILE` writes a JSON report (sections with start/end
 markers, every check label and outcome, permitted skips, a completion
 marker) that the `smoke-coverage` CI job checks; `--timings` prints one
-`[smoke-section] NAME SECONDS` line per section.
+`[smoke-section] NAME SECONDS cpu SECONDS` line per section.
 
 Checks, in order:
   1. `briglia --version` prints the version string
@@ -1235,6 +1235,13 @@ def _section_phone_deleteuserdata():
           and "All 2 phone channel checks passed" in result.stdout,
           ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
+    # The same restart with queues, archives, stop markers and Mind imports.
+    result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--only", "manager-interrupted"],
+                          capture_output=True, text=True, timeout=1200)
+    check("interrupted chat replacements", result.returncode == 0
+          and "interrupted replacement checks passed" in result.stdout,
+          (result.stdout + result.stderr)[-1800:])
+
 
 @section("assistant-change-interrupted")
 def _section_assistant_change_interrupted():
@@ -2111,6 +2118,15 @@ def _section_chat_socket():
                             capture_output=True, text=True, timeout=300)
     check("chat-socket-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
+    fixture = os.path.join(REPO_ROOT, "scripts", "fixtures", "app-chat-contract.jsonl")
+    history = run_selftest([ADA, "__app-chat-history-selftest", "--fixture", fixture],
+                           capture_output=True, text=True, timeout=300)
+    check("app-chat-history-selftest", history.returncode == 0,
+          (history.stdout + history.stderr)[-1500:])
+    submit = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--only", "manager-submit"],
+                          capture_output=True, text=True, timeout=600)
+    check("app-chat-submit", submit.returncode == 0 and "submit checks passed" in submit.stdout,
+          (submit.stdout + submit.stderr)[-2500:])
     with tempfile.TemporaryDirectory() as home:
         env = isolated_env(home)
         env["BRIGLIA_IGNORE_LEGACY_SETUP_FLAG"] = "1"
@@ -4499,21 +4515,28 @@ def _select_sections(args):
     return [n for n in names if n in wanted]
 
 
+def _cpu_seconds():
+    """Processor time so far, of this script and of every child it has waited for."""
+    import resource
+    return sum(u.ru_utime + u.ru_stime for u in map(resource.getrusage, (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
+
+
 def _run_part(kind, name, fn, timings):
     global _current
-    rec = {"kind": kind, "name": name, "started": True, "ended": False, "seconds": None,
+    rec = {"kind": kind, "name": name, "started": True, "ended": False, "seconds": None, "cpu_seconds": None,
            "checks": [], "skips": []}
     _parts.append(rec)
     _current = rec
-    t0 = time.time()
+    t0, cpu0 = time.time(), _cpu_seconds()
     try:
         fn()
     finally:
         _current = None
     rec["seconds"] = round(time.time() - t0, 1)
+    rec["cpu_seconds"] = round(_cpu_seconds() - cpu0, 1)  # far below `seconds`: the section mostly waits
     rec["ended"] = True
     if timings:
-        print(f"[smoke-section] {name} {rec['seconds']:.1f}", flush=True)
+        print(f"[smoke-section] {name} {rec['seconds']:.1f} cpu {rec['cpu_seconds']:.1f}", flush=True)
 
 
 def _env_int(name):
@@ -4528,6 +4551,11 @@ def _write_report(path, args, binary_sha256, complete):
             map_sha = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         map_sha = None
+    try:  # written by scripts/ci_program.py when the program wasn't built here
+        with open(os.path.join(os.path.dirname(os.path.dirname(args.binary)), "ci-program.json"), encoding="utf-8") as f:
+            program_from = json.load(f)
+    except OSError:
+        program_from = None
     report = {
         "schema": 1,
         "producer": os.environ.get("GITHUB_JOB") or "local",
@@ -4538,6 +4566,7 @@ def _write_report(path, args, binary_sha256, complete):
         "shard": f"{args.shard[0]}/{args.shard[1]}" if args.shard else None,
         "mode": args.mode,
         "binary_sha256": binary_sha256,
+        "program_from": program_from,
         "shard_map_sha256": map_sha,
         "parts": _parts,
         "passed": passed,

@@ -33,7 +33,9 @@ class ConversationManager: ObservableObject {
     let telegramService = TelegramBotService()
     let openRouterService = OpenRouterService()
     let toolExecutor = ToolExecutor()
-    let archiveService = ConversationArchiveService()
+    // Loading the archive creates its directory. An interrupted import
+    // must compare the originals before even an absent directory changes.
+    lazy var archiveService = ConversationArchiveService()
     // Keep the same actor across the replacement gate so suspended work
     // can be invalidated before the archive changes.
     var roomHistory: RoomHistory?
@@ -63,6 +65,10 @@ class ConversationManager: ObservableObject {
     /// Blocks even direct history writes across the actor hops between
     /// installing a Mind and loading the new conversation.
     var mindHistorySwapInProgress = false
+    // Unlike the wider restore gate, this excludes exports and settings edits.
+    @Published var replacingChatHistory = false
+    var replacementRecoveryHeld = false
+    var releaseCarriersAfterLoad = false
     var archiveRecoveryTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     var activeProcessingTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     var subscriptionLoginTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
@@ -73,9 +79,15 @@ class ConversationManager: ObservableObject {
     var turnResponseForTesting: (@MainActor () async throws -> ToolAwareResponse)?
 
     private(set) var hostActivity = HostStatus.Activity()
+    private(set) var activeTurnStarted: Date?
+    var submissionRun: UUID?
     var activeRunId: UUID? {
         didSet {
-            if oldValue != activeRunId { roomSendGate.changedRun(activeRunId) }
+            if oldValue != activeRunId {
+                activeTurnStarted = activeRunId.map { _ in Date() }
+                submissionRun = nil
+                roomSendGate.changedRun(activeRunId)
+            }
             // startActiveProcessing takes ownership before the restore gate.
             // /stop and stopPolling can release it before the run's guarded
             // defer, or leave it to that defer for a checkpoint owner.
@@ -562,6 +574,9 @@ class ConversationManager: ObservableObject {
     /// The mid-turn queue entries a setup-mode start loaded (kept in the
     /// queue and its file; recovered by `enterFullMode`).
     var setupLoadedMidTurnIds: Set<UUID> = []
+    // A failed write whose files could not be read back. These IDs require
+    // a disk lookup on retry and never count as proof of acceptance.
+    var unresolvedSubmissions = Set<UUID>()
     /// Consecutive poll-loop looks that found the settings ready (§1.3).
     var setupReadyLooks = 0
     var fullModeEntryTask: Task<Void, Never>?
@@ -1013,7 +1028,12 @@ class ConversationManager: ObservableObject {
     /// tick after launch closes any such stale episode.
     var staleChannelEpisodeSwept = false
 
-    init() {
+    init(deferStartup: Bool = false) {
+        if !deferStartup { loadStartupState() }
+    }
+
+    func loadStartupState() {
+        guard !replacementRecoveryHeld else { return }
         // Resolve an interrupted wipe before link recovery can change the
         // phone evidence. Failure disables intent work only.
         UpgradeIntentStore.live.reconcileBeforePhoneRecovery()
@@ -1026,6 +1046,7 @@ class ConversationManager: ObservableObject {
         }
         isPrivacyModeEnabled = Prefs.store.bool(forKey: privacyModeDefaultsKey)
         loadConversation()
+        if releaseCarriersAfterLoad { releaseImportedPhoneCarriers() }
         // Mid-turn early wake (§3.9.3, §3.10.4): the stop intent is loaded
         // FIRST — nothing is classified or delivered before it. The loaded
         // history is durable by definition (loadConversation sets the

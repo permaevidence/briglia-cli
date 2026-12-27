@@ -37,7 +37,7 @@
    ]
   },
   "T2": {
-   "text": "Smoke test (both): per shard `smoke_test.py .build/debug/briglia --mode release --platform <os> --shard k/N --timings --report smoke-shard-<os>-<k>.json`, PYTHONUNBUFFERED=1 added to the recorded env (Linux keeps BRIGLIA_SELFTEST_REAL_PIP), followed by an `if: ${{ !cancelled() }}` upload `smoke-<os>-<k>-a<attempt>` (retention 7 days) whose artifact id is a job output.",
+   "text": "Smoke test (both): per shard `smoke_test.py .build/debug/briglia --mode release --platform <os> --shard k/N --timings --report smoke-shard-<os>-<k>.json`, PYTHONUNBUFFERED=1 added to the recorded env (Linux keeps BRIGLIA_SELFTEST_REAL_PIP), followed by an `if: ${{ !cancelled() }}` upload `smoke-<os>-<k>-a<attempt>` (retention 7 days) whose artifact id is a job output. On macOS, parts 2 to 5 run comparisons first, so their smoke step also has `if: ${{ !cancelled() }}`.",
    "pairs": [
     [
      "linux:Smoke test",
@@ -66,6 +66,14 @@
     [
      "macos:Smoke test",
      "macos-smoke-3"
+    ],
+    [
+     "macos:Smoke test",
+     "macos-smoke-4"
+    ],
+    [
+     "macos:Smoke test",
+     "macos-smoke-5"
     ]
    ]
   },
@@ -109,7 +117,7 @@
    "pairs": [
     [
      "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
-     "macos-gates-1"
+     "macos-smoke-3"
     ]
    ]
   },
@@ -235,7 +243,7 @@
     ],
     [
      "macos:Preserve pinned lifecycle reference",
-     "macos-gates-1"
+     "macos-smoke-3"
     ],
     [
      "macos:Preserve pinned lifecycle reference",
@@ -243,7 +251,7 @@
     ],
     [
      "macos:Preserve pinned-release reference",
-     "macos-gates-1"
+     "macos-smoke-2"
     ],
     [
      "macos:Preserve pinned-release reference",
@@ -261,7 +269,7 @@
    ]
   },
   "T15": {
-   "text": "New steps with no recorded ancestor: smoke-coverage's checking step (template, 7 producer ids), the nightly summary and its upload, the flake hunt. Plan v7.11 §34.5 (private toolchain): the nightly real-pack jobs on the three platforms and the upstream check.",
+   "text": "New steps with no recorded ancestor: smoke-coverage's checking step (template, 9 producer ids), the nightly summary and its upload, the flake hunt. Plan v7.11 §34.5 (private toolchain): the nightly real-pack jobs on the three platforms and the upstream check. The hand-over of part 1's test program to the other macOS parts (off unless CI_SHARED_PROGRAM is 'true').",
    "pairs": [
     [
      "new:flake-hunt",
@@ -294,6 +302,31 @@
     [
      "new:toolchain-toolchain-upstream",
      "toolchain-upstream"
+    ],
+    [
+     "new:shared-program",
+     "macos-smoke-1"
+    ]
+   ]
+  },
+  "T16": {
+   "text": "macOS Build in the parts that run comparisons first: `if: ${{ !cancelled() }}`, so that a failed comparison never hides the results of the part's sections, and `scripts/ci_program.py get` instead of `swift build`. That is exactly `swift build` unless the repository variable CI_SHARED_PROGRAM is 'true'; then it takes the program part 1 built in the same run, or builds if there is none.",
+   "pairs": [
+    [
+     "macos:Build",
+     "macos-smoke-2"
+    ],
+    [
+     "macos:Build",
+     "macos-smoke-3"
+    ],
+    [
+     "macos:Build",
+     "macos-smoke-4"
+    ],
+    [
+     "macos:Build",
+     "macos-smoke-5"
     ]
    ]
   }
@@ -313,12 +346,12 @@
     "macos-smoke-1",
     "macos-smoke-2",
     "macos-smoke-3",
-    "macos-gates-1",
-    "macos-gates-2",
+    "macos-smoke-4",
+    "macos-smoke-5",
     "smoke-coverage"
    ],
    "params": {
-    "EXPECTED": "{\"linux-checks\", \"linux-smoke-1\", \"linux-smoke-2\", \"linux-smoke-3\", \"linux-smoke-4\", \"linux-gates-wire\", \"linux-gates-lifecycle\", \"linux-gates-active\", \"linux-gates-profile\", \"macos-smoke-1\", \"macos-smoke-2\", \"macos-smoke-3\", \"macos-gates-1\", \"macos-gates-2\", \"smoke-coverage\"}",
+    "EXPECTED": "{\"linux-checks\", \"linux-smoke-1\", \"linux-smoke-2\", \"linux-smoke-3\", \"linux-smoke-4\", \"linux-gates-wire\", \"linux-gates-lifecycle\", \"linux-gates-active\", \"linux-gates-profile\", \"macos-smoke-1\", \"macos-smoke-2\", \"macos-smoke-3\", \"macos-smoke-4\", \"macos-smoke-5\", \"smoke-coverage\"}",
     "COUNT": "15"
    },
    "steps": [
@@ -339,10 +372,12 @@
     "linux-smoke-4",
     "macos-smoke-1",
     "macos-smoke-2",
-    "macos-smoke-3"
+    "macos-smoke-3",
+    "macos-smoke-4",
+    "macos-smoke-5"
    ],
    "params": {
-    "PRODUCERS": "linux-smoke-1,linux-smoke-2,linux-smoke-3,linux-smoke-4,macos-smoke-1,macos-smoke-2,macos-smoke-3"
+    "PRODUCERS": "linux-smoke-1,linux-smoke-2,linux-smoke-3,linux-smoke-4,macos-smoke-1,macos-smoke-2,macos-smoke-3,macos-smoke-4,macos-smoke-5"
    },
    "steps": [
     {
@@ -708,7 +743,7 @@
   "macos-smoke-1": {
    "workflow": "ci",
    "header": {
-    "name": "macOS smoke 1/3 (with build checks and security)",
+    "name": "macOS smoke 1/5 (with build checks and security)",
     "runs-on": "macos-15",
     "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
     "outputs": {
@@ -720,6 +755,7 @@
     "macos:setup:checkout",
     "macos:inventory",
     "macos:Build",
+    "new:shared-program",
     "macos:Background prune selftest",
     "macos:Wire comparator negative tests#image_schema",
     "macos:Configured subscription shipped-client compatibility",
@@ -734,9 +770,13 @@
   "macos-smoke-2": {
    "workflow": "ci",
    "header": {
-    "name": "macOS smoke 2/3",
+    "name": "macOS smoke 2/5 (with wire, Responses)",
     "runs-on": "macos-15",
     "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "permissions": {
+     "actions": "read",
+     "contents": "read"
+    },
     "outputs": {
      "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
      "report_attempt": "${{ github.run_attempt }}"
@@ -744,6 +784,9 @@
    },
    "layout": [
     "macos:setup:checkout",
+    "macos:Chat Completions pinned-release differential gate",
+    "macos:Preserve pinned-release reference",
+    "macos:Responses real-owner lifecycle",
     "macos:Build",
     "macos:Smoke test"
    ]
@@ -751,9 +794,13 @@
   "macos-smoke-3": {
    "workflow": "ci",
    "header": {
-    "name": "macOS smoke 3/3",
+    "name": "macOS smoke 3/5 (with lifecycle, snapshots)",
     "runs-on": "macos-15",
     "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "permissions": {
+     "actions": "read",
+     "contents": "read"
+    },
     "outputs": {
      "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
      "report_attempt": "${{ github.run_attempt }}"
@@ -761,38 +808,55 @@
    },
    "layout": [
     "macos:setup:checkout",
+    "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
+    "macos:Preserve pinned lifecycle reference",
+    "macos:Snapshot owner transactions and Mind transfer",
     "macos:Build",
     "macos:Smoke test"
    ]
   },
-  "macos-gates-1": {
+  "macos-smoke-4": {
    "workflow": "ci",
    "header": {
-    "name": "macOS gates (wire, lifecycle, Responses)",
+    "name": "macOS smoke 4/5 (with active-turn compaction)",
     "runs-on": "macos-15",
-    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
-   },
-   "layout": [
-    "macos:setup:checkout",
-    "macos:Chat Completions pinned-release differential gate",
-    "macos:Preserve pinned-release reference",
-    "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
-    "macos:Preserve pinned lifecycle reference",
-    "macos:Responses real-owner lifecycle"
-   ]
-  },
-  "macos-gates-2": {
-   "workflow": "ci",
-   "header": {
-    "name": "macOS gates (active-turn, snapshots, user profile)",
-    "runs-on": "macos-15",
-    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "permissions": {
+     "actions": "read",
+     "contents": "read"
+    },
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
    },
    "layout": [
     "macos:setup:checkout",
     "macos:Active-turn compaction owners and negative controls",
-    "macos:Snapshot owner transactions and Mind transfer",
-    "macos:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)"
+    "macos:Build",
+    "macos:Smoke test"
+   ]
+  },
+  "macos-smoke-5": {
+   "workflow": "ci",
+   "header": {
+    "name": "macOS smoke 5/5 (with user profile vs v0.2.48)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "permissions": {
+     "actions": "read",
+     "contents": "read"
+    },
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)",
+    "macos:Build",
+    "macos:Smoke test"
    ]
   },
   "smoke-coverage": {
@@ -808,7 +872,9 @@
      "linux-smoke-4",
      "macos-smoke-1",
      "macos-smoke-2",
-     "macos-smoke-3"
+     "macos-smoke-3",
+     "macos-smoke-4",
+     "macos-smoke-5"
     ],
     "permissions": {
      "actions": "read",
@@ -839,8 +905,8 @@
      "macos-smoke-1",
      "macos-smoke-2",
      "macos-smoke-3",
-     "macos-gates-1",
-     "macos-gates-2",
+     "macos-smoke-4",
+     "macos-smoke-5",
      "smoke-coverage"
     ]
    },
@@ -1891,7 +1957,7 @@
   },
   "macos:Active-turn compaction owners and negative controls": {
    "jobs": {
-    "macos-gates-2": {
+    "macos-smoke-4": {
      "transform": "identity"
     }
    },
@@ -1915,10 +1981,56 @@
      "transform": "identity"
     },
     "macos-smoke-2": {
-     "transform": "identity"
+     "transform": "T16",
+     "steps": [
+      {
+       "name": "Build",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/ci_program.py get",
+       "env": {
+        "SHARED_PROGRAM_TOKEN": "${{ vars.CI_SHARED_PROGRAM == 'true' && github.token || '' }}"
+       }
+      }
+     ]
     },
     "macos-smoke-3": {
-     "transform": "identity"
+     "transform": "T16",
+     "steps": [
+      {
+       "name": "Build",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/ci_program.py get",
+       "env": {
+        "SHARED_PROGRAM_TOKEN": "${{ vars.CI_SHARED_PROGRAM == 'true' && github.token || '' }}"
+       }
+      }
+     ]
+    },
+    "macos-smoke-4": {
+     "transform": "T16",
+     "steps": [
+      {
+       "name": "Build",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/ci_program.py get",
+       "env": {
+        "SHARED_PROGRAM_TOKEN": "${{ vars.CI_SHARED_PROGRAM == 'true' && github.token || '' }}"
+       }
+      }
+     ]
+    },
+    "macos-smoke-5": {
+     "transform": "T16",
+     "steps": [
+      {
+       "name": "Build",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/ci_program.py get",
+       "env": {
+        "SHARED_PROGRAM_TOKEN": "${{ vars.CI_SHARED_PROGRAM == 'true' && github.token || '' }}"
+       }
+      }
+     ]
     },
     "playwright-live-macos": {
      "transform": "identity"
@@ -1942,7 +2054,7 @@
   },
   "macos:Chat Completions lifecycle r3 and shipped-client differential gate": {
    "jobs": {
-    "macos-gates-1": {
+    "macos-smoke-3": {
      "transform": "T6",
      "steps": [
       {
@@ -1970,7 +2082,7 @@
   },
   "macos:Chat Completions pinned-release differential gate": {
    "jobs": {
-    "macos-gates-1": {
+    "macos-smoke-2": {
      "transform": "identity"
     },
     "wire-frozen-macos": {
@@ -2026,7 +2138,7 @@
   },
   "macos:Preserve pinned lifecycle reference": {
    "jobs": {
-    "macos-gates-1": {
+    "macos-smoke-3": {
      "transform": "T13",
      "steps": [
       {
@@ -2066,7 +2178,7 @@
   },
   "macos:Preserve pinned-release reference": {
    "jobs": {
-    "macos-gates-1": {
+    "macos-smoke-2": {
      "transform": "T13",
      "steps": [
       {
@@ -2112,7 +2224,7 @@
   },
   "macos:Responses real-owner lifecycle": {
    "jobs": {
-    "macos-gates-1": {
+    "macos-smoke-2": {
      "transform": "identity"
     }
    },
@@ -2167,7 +2279,7 @@
      "steps": [
       {
        "name": "Smoke test",
-       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 1/3 --timings --report smoke-shard-macos-1.json",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 1/5 --timings --report smoke-shard-macos-1.json",
        "env": {
         "PYTHONUNBUFFERED": "1"
        }
@@ -2190,7 +2302,8 @@
      "steps": [
       {
        "name": "Smoke test",
-       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 2/3 --timings --report smoke-shard-macos-2.json",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 2/5 --timings --report smoke-shard-macos-2.json",
        "env": {
         "PYTHONUNBUFFERED": "1"
        }
@@ -2213,7 +2326,8 @@
      "steps": [
       {
        "name": "Smoke test",
-       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 3/3 --timings --report smoke-shard-macos-3.json",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 3/5 --timings --report smoke-shard-macos-3.json",
        "env": {
         "PYTHONUNBUFFERED": "1"
        }
@@ -2226,6 +2340,54 @@
        "with": {
         "name": "smoke-macos-3-a${{ github.run_attempt }}",
         "path": "smoke-shard-macos-3.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "macos-smoke-4": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 4/5 --timings --report smoke-shard-macos-4.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-macos-4-a${{ github.run_attempt }}",
+        "path": "smoke-shard-macos-4.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "macos-smoke-5": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "if": "${{ !cancelled() }}",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 5/5 --timings --report smoke-shard-macos-5.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-macos-5-a${{ github.run_attempt }}",
+        "path": "smoke-shard-macos-5.json",
         "retention-days": 7
        }
       }
@@ -2263,7 +2425,7 @@
   },
   "macos:Snapshot owner transactions and Mind transfer": {
    "jobs": {
-    "macos-gates-2": {
+    "macos-smoke-3": {
      "transform": "identity"
     }
    },
@@ -2273,7 +2435,7 @@
   },
   "macos:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)": {
    "jobs": {
-    "macos-gates-2": {
+    "macos-smoke-5": {
      "transform": "identity"
     }
    },
@@ -2336,10 +2498,10 @@
     "macos-smoke-3": {
      "transform": "identity"
     },
-    "macos-gates-1": {
+    "macos-smoke-4": {
      "transform": "identity"
     },
-    "macos-gates-2": {
+    "macos-smoke-5": {
      "transform": "identity"
     },
     "wire-frozen-macos": {
@@ -2951,6 +3113,37 @@
    "fast_runs": [
     "python3 scripts/toolchain_hint_migration_test.py"
    ]
+  },
+  "new:shared-program": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Pack the test program for the other macOS parts",
+       "if": "vars.CI_SHARED_PROGRAM == 'true'",
+       "run": "python3 scripts/ci_program.py pack --out briglia-ci-test-program-macos.tar.gz"
+      },
+      {
+       "name": "Hand over the test program (debug build, never a release)",
+       "if": "vars.CI_SHARED_PROGRAM == 'true'",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "briglia-ci-test-program-macos-a${{ github.run_attempt }}",
+        "path": "briglia-ci-test-program-macos.tar.gz",
+        "if-no-files-found": "ignore",
+        "retention-days": 1,
+        "compression-level": 0
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "new": true,
+   "setup": true
   }
  }
 }

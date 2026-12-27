@@ -278,6 +278,55 @@ extension HostContractRoutePicker {
         }
 
         try await savedKeyCases(log, backed, writer, host)
+        try await oldLoginCases(log, fixture, unchangedLogin)
+    }
+
+    /// An assistant that once used the old ChatGPT login and then took
+    /// OpenRouter: the login's generation is still in the runtime slot, and
+    /// no saved copy matches it any more.
+    static func oldLoginCases(_ log: HostCheckLog, _ fixture: Store, _ unchangedLogin: () -> Bool) async throws {
+        let slot = KeychainHelper.openAICompatibleApiKeyKey
+        let endpoint = KeychainHelper.openAICompatibleBaseURLKey
+        let goKey = "rp-go-key-4271"
+        var chosen = fixture
+        chosen[ProviderProfiles.activeProfileKey] = "openrouter"
+        chosen[KeychainHelper.llmProviderKey] = LLMProvider.openRouter.rawValue
+        chosen[slot] = UUID().uuidString
+        chosen[endpoint] = SubscriptionEndpoint.inference
+        chosen[ProviderProfiles.opencodeApiKeyKey] = goKey
+        chosen[ProviderProfiles.opencodeModelKey] = "gpt-5.6-luna"
+        let never = chosen.filter { !SIWCSelection.selectionKeys.contains($0.key) }
+        for (name, values) in [("chosen", chosen), ("never", never)] {
+            for (provider, model) in [("opencode", "gpt-5.6-luna"), ("openai", "lab-api-model")] {
+                try install(values)
+                let picker = status()
+                log.check("RP93 \(name) \(provider) a leftover of the old login hides no other provider",
+                          picker["active"] as? String == "openrouter" && !row(picker, "openrouter").isEmpty
+                          && !row(picker, "opencode").isEmpty && !row(picker, "openai").isEmpty
+                          && (name == "never" || !row(picker, "chatgpt").isEmpty))
+                // Without the row there is nothing to prepare. That is a failed check, not the end of the group.
+                let change = try? await prepare(request("rp-old-login-\(name)-\(provider)", provider, model, "default", from: picker))
+                var reply: SettingsCommitResult?
+                if let change { reply = await SettingsClient.forward(change) }
+                let saved = try KeychainHelper.strictSnapshot()
+                log.check("RP94 \(name) \(provider) can be chosen over the leftover, sign-ins stay as they were",
+                          reply?.state == .applied && saved[ProviderProfiles.activeProfileKey] == provider
+                          && saved[slot] == values[provider == "opencode" ? ProviderProfiles.opencodeApiKeyKey : ProviderProfiles.openaiApiKeyKey]
+                          && saved[endpoint] != SubscriptionEndpoint.inference && unchangedLogin())
+            }
+        }
+        // Anything else in the slot may be the only copy of a key.
+        for (name, address, active) in [("address", "https://outgoing.invalid/v1", "openrouter"),
+                                        ("profile", SubscriptionEndpoint.inference, "opencode")] {
+            var unsafe = chosen
+            unsafe[endpoint] = address
+            unsafe[ProviderProfiles.activeProfileKey] = active
+            if active == "opencode" { unsafe[KeychainHelper.llmProviderKey] = "openai_compatible" }
+            try install(unsafe)
+            let picker = status()
+            log.check("RP95 \(name) an unsaved key elsewhere stays protected",
+                      !row(picker, "openrouter").isEmpty && row(picker, "chatgpt").isEmpty && row(picker, "openai").isEmpty)
+        }
     }
 
     static func savedKeyCases(_ log: HostCheckLog, _ backed: Store, _ writer: SettingsWriter,

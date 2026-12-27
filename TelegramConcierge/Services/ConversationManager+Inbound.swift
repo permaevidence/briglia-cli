@@ -150,6 +150,7 @@ extension ConversationManager {
     nonisolated(unsafe) static var archiveRecoveriesScheduledForTesting = 0
 
     func startPolling() async {
+        guard !replacementRecoveryHeld else { return }
         // Prevent duplicate polling tasks. The flag must be claimed BEFORE
         // the configure() await: launch fires two near-simultaneous callers
         // (the resume-on-launch task and the terminal session), and a guard
@@ -221,6 +222,10 @@ extension ConversationManager {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         if let hook = Self.startupBeforeRecoveryForTesting { await hook() }
+        // No turn may be copying files yet.
+        if activeRunId == nil {
+            for directory in [imagesDirectory, documentsDirectory] { SentFileCopy.removeUnfinished(in: directory) }
+        }
         // Phone polish §1.2: in setup mode the recovery data is LOADED (so
         // that no setup-mode writer can replace it) and its execution waits
         // for `enterFullMode`, which runs the same passes in the same order.
@@ -597,6 +602,18 @@ extension ConversationManager {
     /// `InboundAcceptance` says what became of the item. Telegram enters
     /// through `dispatchUserTurn` (ConversationManager+TelegramInbound.swift).
     func acceptInbound(_ item: InboundItem, via transport: InboundTransport) async -> InboundAcceptance {
+        let outcome = acceptInbound(item, transport: transport)
+        switch outcome {
+        case .heldUntilHistoryLoads: await transport.heldUntilHistoryLoads(item.message)
+        case .refused(.heldQueueUnreadable): await transport.refusedHeldQueueUnreadable()
+        default: break
+        }
+        return outcome
+    }
+
+    // Only the notices above can suspend. A submit checks its destination
+    // and enters this synchronous part in one main-actor turn.
+    func acceptInbound(_ item: InboundItem, transport: InboundTransport) -> InboundAcceptance {
         let userMessage = item.message
         // An item under the carrier rule keeps its id across resends, and a
         // copy whose save was uncertain can come back from disk at a
@@ -616,12 +633,12 @@ extension ConversationManager {
         if historyLoadFailure != nil {
             guard holdInboundWhileHistoryUnreadable(userMessage) else {
                 transport.notDurablyAccepted()
+                if userMessage.submission != nil { return failedSubmission(userMessage) }
                 // The hold rolled itself back; whether the queue file still
                 // has the item is read back only for a transport without
                 // re-delivery.
                 return item.requireSavedCarrier ? outcomeAfterFailedQueueWrite(of: userMessage) : .saveUncertain
             }
-            await transport.heldUntilHistoryLoads(userMessage)
             return .heldUntilHistoryLoads
         }
         // Unreadable held-message file with readable history (1a round 6):
@@ -631,7 +648,6 @@ extension ConversationManager {
         // explanation per process.
         if heldQueueFileProblem != nil {
             transport.notDurablyAccepted()
-            await transport.refusedHeldQueueUnreadable()
             return .refused(.heldQueueUnreadable)
         }
         // Phone polish §1.2: no usable AI provider (setup mode, and while
@@ -639,10 +655,10 @@ extension ConversationManager {
         // touched: the message is saved once, like any message, and gets
         // the fixed reply; nothing starts.
         if runMode != .full {
-            return await acceptInboundInSetupMode(item, via: transport)
+            return acceptInboundInSetupMode(item, via: transport)
         }
         if activeRunId != nil || activeProcessingTask != nil {
-            // Experimental phone channel (the carrier rule's only user):
+            // Under the carrier rule:
             // the queue file is not written from memory while it holds a
             // message that memory does not hold and history has not
             // committed (what an earlier process queued, before the
@@ -653,7 +669,7 @@ extension ConversationManager {
                 return .saveUncertain
             }
             pendingMidTurnMessages.append(userMessage)
-            let persisted = persistPendingMidTurnQueue()
+            let persisted = persistPendingMidTurnQueue() || submissionLanded(userMessage, queued: true)
             if !persisted {
                 // A transport without re-delivery (`requireSavedCarrier`):
                 // the addition is taken back out, in memory and — because a
@@ -664,6 +680,7 @@ extension ConversationManager {
                 // says the file may still hold the item.
                 if item.requireSavedCarrier {
                     pendingMidTurnMessages.removeAll { $0.id == userMessage.id }
+                    if userMessage.submission != nil { return failedSubmission(userMessage) }
                     persistPendingMidTurnQueue()
                     transport.notDurablyAccepted()
                     return outcomeAfterFailedQueueWrite(of: userMessage)
@@ -690,17 +707,17 @@ extension ConversationManager {
         // disk, the message in it. If that cannot be written, nothing is
         // stored: `not_saved`, and the phone sends it again.)
         var committed: TurnRecordCommit?
-        if Self.isPhoneCarrier(userMessage) {
+        if Self.requiresSavedTransfer(userMessage) {
             let commit = commitTurnRecord(trigger: userMessage)
             if commit == .refused {
-                phoneLink?.noteMarkerFailure()
+                if Self.isPhoneCarrier(userMessage) { phoneLink?.noteMarkerFailure() }
                 transport.notDurablyAccepted()
                 return .notSaved
             }
             committed = commit
         }
         messages.append(userMessage)
-        let saved = saveConversation()
+        let saved = saveConversation() || submissionLanded(userMessage, queued: false)
         if !saved {
             // `requireSavedCarrier`: no turn starts on an unsaved message.
             // It is taken back out of memory and, with a second save, out
@@ -708,6 +725,7 @@ extension ConversationManager {
             // outcome is decided by reading the file back.
             if item.requireSavedCarrier {
                 messages.removeAll { $0.id == userMessage.id }
+                if userMessage.submission != nil { return failedSubmission(userMessage) }
                 saveConversation()
                 transport.notDurablyAccepted()
                 return outcomeAfterFailedSave(storedIds: Self.storedMessageIds(at: conversationFileURL), of: userMessage)
@@ -802,12 +820,12 @@ extension ConversationManager {
         if pendingMidTurnMessages.contains(where: { $0.id == message.id }) { return true }
         let before = pendingMidTurnMessages
         pendingMidTurnMessages.append(message)
-        guard persistPendingMidTurnQueue() else {
+        guard persistPendingMidTurnQueue() || submissionLanded(message, queued: true) else {
             // Atomic write: the file still holds `before` unless the
             // failure came after the rename — rewrite it to be sure. Every
             // earlier entry stays in memory and on disk.
             pendingMidTurnMessages = before
-            _ = persistPendingMidTurnQueue()
+            if message.submission == nil { _ = persistPendingMidTurnQueue() }
             return false
         }
         print("[ConversationManager] Held inbound message (history unreadable) — \(pendingMidTurnMessages.count) waiting for history to load")
@@ -949,7 +967,7 @@ extension ConversationManager {
         // not delivered on a history save that failed; it goes back into
         // the queue, as in the typed drain (its file is rewritten with it
         // by the deferred mirror above). Other batches: as before.
-        if !saved, Self.holdsPhoneCarrier(drained) {
+        if !saved, Self.holdsSavedCarrier(drained) {
             pendingMidTurnMessages = drained + pendingMidTurnMessages
             return false
         }

@@ -20,7 +20,8 @@ extension PhoneChannelSelftest {
 
     @MainActor
     private static func pump(_ world: ChannelWorld, _ done: @escaping @MainActor () async -> Bool) async -> Bool {
-        for _ in 0..<80 {
+        let end = Date().addingTimeInterval(30)
+        while Date() < end {
             world.service.tickForTesting()
             await transportPause(0.05)
             if await done() { return true }

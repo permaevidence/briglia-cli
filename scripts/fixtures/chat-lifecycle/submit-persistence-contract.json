@@ -1,0 +1,7 @@
+{
+  "note": "Message encodes submission only for submit, voice only for other recorded messages and sentFiles only for outgoing display copies. notifyApp is transient. All previous file and declaration pins still apply.",
+  "sha256": {
+    "TelegramConcierge/Models/Message.swift": "9de31287fa221ef4f6d80123664fa454c31568d103c079149b4a590e259dd90d"
+  },
+  "source": "4dd86133de03b484bed62fb81ce59935b89a7de8"
+}

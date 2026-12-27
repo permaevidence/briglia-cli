@@ -14,9 +14,10 @@ a failure of this script.
 
 The scratch executable is the selftest, the simulator and the fake relay
 under one root command, so the `sim` group starts children of the scratch
-binary. `PrivateStorage` (the CLI's owner-only atomic writer, which needs the
-rest of the CLI) is replaced by a small stand-in with the same three calls;
-no break is about it.
+binary. What the transport uses from files that need the rest of the CLI has
+a small stand-in here (SHIM): `PrivateStorage`, the owner-only atomic writer,
+the settings store, `PhonePermission` and `PhoneRequestValidity`. No break is
+about them.
 
 Everything runs on the loopback interface. The repository is never modified.
 
@@ -52,12 +53,8 @@ SUPPORT = C + "PhoneTransportSelftest+Support.swift"
 BLOB = S + "BlobTransport.swift"
 BLOSSOM = S + "BlossomClient.swift"
 TRANSPORT = [ENDPOINT, LINE, SET, SERVER, SIM, BLOB, BLOSSOM]
-HOST = [COMMAND] + [C + name for name in (
-    "PhoneTransportSelftest.swift", "PhoneTransportSelftest+Support.swift", "PhoneTransportSelftest+Socket.swift",
-    "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
-    "PhoneTransportSelftest+TLSFixtures.swift", "PhoneTransportSelftest+Frames.swift", "PhoneTransportSelftest+Liveness.swift",
-    "PhoneTransportSelftest+Cleanup.swift", "PhoneTransportSelftest+Uncertain.swift",
-    "PhoneTransportSelftest+Entries.swift", "PhoneTransportSelftest+Shutdown.swift")]
+# Every file of the selftest, so that a new one is part of the build too.
+HOST = [COMMAND] + sorted(C + path.name for path in (ROOT / C).glob("PhoneTransportSelftest*.swift"))
 
 LAUNCH = """        guard let wrap = wrapped(ticket.transmission) else {
             retire(key)
@@ -629,7 +626,7 @@ struct PhoneTransportCheck: AsyncParsableCommand {
 }
 """
 
-# Stands in for the CLI's PrivateStorage in the scratch package only.
+# Stands in for parts of the CLI in the scratch package only.
 SHIM = """import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -645,6 +642,30 @@ enum KeychainHelper {
     static func loadIgnoringCapture(key: String) -> String? { nil }
 }
 
+/// The CLI's own two also look at the assistants' files, which can be busy.
+/// Here there are none: a look is always an answer.
+struct PhonePermission: Sendable {
+    let handoff: @Sendable (() -> Void) -> Bool
+
+    init(check: @escaping @Sendable () -> Bool) {
+        handoff = { commit in
+            guard check() else { return false }
+            commit()
+            return true
+        }
+    }
+
+    func allows() -> Bool { handoff({}) }
+}
+
+final class PhoneRequestValidity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revoked = false
+
+    func revoke() { lock.withLock { revoked = true } }
+    var isValid: Bool { lock.withLock { !revoked } }
+}
+
 enum PrivateStorage {
     struct Failed: Error {}
 
@@ -654,9 +675,11 @@ enum PrivateStorage {
         let fd = open(scratch.path, O_WRONLY | O_CREAT | O_EXCL, explicitMode ?? 0o600)
         guard fd >= 0 else { throw Failed() }
         let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        // As the real one: exactly this mode, whatever the umask took off at `open`.
+        let exact = fchmod(fd, explicitMode ?? 0o600) == 0
         fsync(fd)
         close(fd)
-        guard written == data.count, rename(scratch.path, url.path) == 0 else {
+        guard written == data.count, exact, rename(scratch.path, url.path) == 0 else {
             unlink(scratch.path)
             throw Failed()
         }
@@ -730,7 +753,7 @@ def build(tree):
 
 
 def selftest(binary, tree, group, stop_after=None):
-    # A break waits for one named check: the run ends right after it.
+    # A break waits for one named check: the run ends as soon as it fails.
     extra = ["--stop-after", stop_after] if stop_after else []
     return run([str(binary), "__phone-transport-selftest", "--only", group] + extra, tree, timeout=900)
 

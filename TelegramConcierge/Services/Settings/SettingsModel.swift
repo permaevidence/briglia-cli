@@ -71,7 +71,7 @@ enum ReplacementEpoch {
     static func advance(at url: URL = ReplacementEpoch.url) throws -> Int {
         let next = try read(at: url) + 1
         try PrivateStorage.ensureDirectory(url.deletingLastPathComponent())
-        try PrivateStorage.writeAtomically(Data("\(next)\n".utf8), to: url, mode: 0o600)
+        try PrivateStorage.writeAtomicallyPhased(Data("\(next)\n".utf8), to: url, mode: 0o600)
         return next
     }
 }

@@ -26,6 +26,14 @@ enum TestPrefsDomains {
         testPrefixes.contains { name.hasPrefix($0) }
     }
 
+    /// Only macOS has cfprefsd, which writes the shell later. Foundation on
+    /// Linux changes the file itself before `purge` returns.
+    #if os(macOS)
+    private static let shellComesLater = true
+    #else
+    private static let shellComesLater = false
+    #endif
+
     private static let lock = NSLock()
     private static var purged: [String] = []
 
@@ -118,6 +126,10 @@ enum TestPrefsDomains {
     /// many seconds after the sweep and unlinks an empty shell each time one
     /// (re)appears: on the macOS CI runner image cfprefsd rewrote a child
     /// domain's shell ~8 s AFTER the sweep had already removed it.
+    ///
+    /// Outside macOS nothing is written later, so an absent file counts as
+    /// done there and `settle` has nothing to wait for. A file that still
+    /// holds data is waited for and reported on every platform.
     @discardableResult
     static func finalSweep(timeout: TimeInterval = 30, settle: TimeInterval = 0) -> [String] {
         // Self-healing first: a shell that cfprefsd wrote AFTER an earlier
@@ -136,7 +148,10 @@ enum TestPrefsDomains {
         while !pending.isEmpty, Date() < deadline {
             for name in Array(pending) {
                 let existing = candidatePaths(name).filter { fm.fileExists(atPath: $0) }
-                guard !existing.isEmpty else { continue }          // shell not written yet — keep waiting
+                guard !existing.isEmpty else {
+                    if !shellComesLater { pending.remove(name) }    // otherwise not written yet — keep waiting
+                    continue
+                }
                 if existing.allSatisfy(isEmptyShell) {
                     existing.forEach { _ = unlink($0) }
                     pending.remove(name)
@@ -154,7 +169,7 @@ enum TestPrefsDomains {
                 holdingData.append(name)
             }
         }
-        if settle > 0 {
+        if settle > 0, shellComesLater {
             let settleEnd = Date().addingTimeInterval(settle)
             while Date() < settleEnd {
                 for name in names {

@@ -40,6 +40,9 @@ enum RoutePicker {
         var basis = OpenRouterPinMap.sha256("route_picker_v1:unavailable")
         var official: SIWCSettingsOp?
         var legacy: SettingsSubscriptionExpectation?
+        /// The shared ChatGPT account, for an additional assistant that has
+        /// not chosen it yet. Only choosing it writes these keys.
+        fileprivate var offer: [String: String?]?
         // Private commit precondition only. Never part of json or basis.
         fileprivate var backingKey: String?
 
@@ -103,6 +106,17 @@ enum RoutePicker {
             matches($0.apiKey) && sameEndpoint(endpoint, $0.baseURL)
         }) == true { return ProviderServers.listKey }
         return nil
+    }
+
+    /// The old ChatGPT login puts its generation into the slot, never a key.
+    /// It stays there when another provider takes over, and after a sign-out
+    /// or a new sign-in no saved copy matches it. Nothing is lost with it.
+    private static func holdsOldLogin(_ base: [String: String]) -> Bool {
+        guard sameEndpoint(base[KeychainHelper.openAICompatibleBaseURLKey], SubscriptionEndpoint.inference) else { return false }
+        switch ProviderServers.activeProfileRaw(base).flatMap(Profile.init(rawValue:)) {
+        case nil, .openrouter, .local, .chatgpt: return true
+        case .opencode, .openai, .custom: return false
+        }
     }
 
     /// Run legacy inference in a disposable overlay. Pre-bind only the
@@ -343,10 +357,14 @@ enum RoutePicker {
         return login
     }
 
-    private static func choicesSnapshot(_ stored: [String: String], original: [String: String],
+    private static func choicesSnapshot(_ settings: [String: String], original: [String: String],
                                         servers: [ProviderServers.Server], tables: Levels) -> Snapshot {
+        let offer = SIWCSelection.sharedOffer(settings)
+        var stored = settings
+        for (key, value) in offer ?? [:] { stored[key] = value }
         return SettingsCapture.evaluate(store: stored) {
             var result = Snapshot()
+            result.offer = offer
             var routing: Object = [:]
             let active = ProviderServers.activeServerID(stored).map { "server:" + $0 } ?? ProviderServers.activeProfileRaw(stored)
             for profile in [Profile.openrouter, .chatgpt, .opencode, .openai] {
@@ -439,7 +457,7 @@ enum RoutePicker {
             // rotating a key alone cannot change the basis (RP4).
             result.backingKey = backingKey(original, in: stored)
             if let slot = original[KeychainHelper.openAICompatibleApiKeyKey], !slot.isEmpty,
-               result.backingKey == nil {
+               result.backingKey == nil, !holdsOldLogin(original) {
                 let local = Set(servers.filter { !$0.keyed }.map { "server:" + $0.id })
                 result.rows = result.rows.compactMap { row in
                     if row.id == Profile.openrouter.rawValue || local.contains(row.id) { return row }
@@ -516,6 +534,7 @@ enum RoutePicker {
             // slots. Guard their values privately like any transaction.
             try KeychainHelper.transaction { $0 = stored }
         }
+        if provider == Profile.chatgpt.rawValue, let offer = current.offer { try KeychainHelper.saveBatch(offer) }
         // An effort edit on the running model must not copy a different
         // remembered model, credential, vision flag or endpoint into use.
         if editingCurrent, provider != Profile.openrouter.rawValue,

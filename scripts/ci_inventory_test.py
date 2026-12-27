@@ -13,7 +13,7 @@ through scripts/fixtures/ci-tiers.json:
   * a tier map: one entry per recorded step (and per nested sub-command that
     moves on its own), with its tiers (R, N or X), jobs, fast-list membership,
     and its reason (n_reason a/b/c for N, x_reason A1..A7 for X);
-  * a closed list of reviewed transformations T1..T15: each changed step is the
+  * a closed list of reviewed transformations T1..T16: each changed step is the
     exact `after` text of one transformation listed for that (entry, job) pair;
     every other step is the recorded text, byte for byte;
   * per job, the exact frozen header (name, runs-on, container, if,
@@ -33,7 +33,8 @@ through scripts/fixtures/ci-tiers.json:
     fails without them and its report shows the section ran);
   * the fast list tools/prepromote.sh runs (every row a real release command);
   * the smoke coverage, nightly summary and discovery selection unit tests
-    (scripts/smoke_coverage_test.py, scripts/nightly_summary_test.py, scripts/discovery_smoke_test.py);
+    (scripts/smoke_coverage_test.py, scripts/ci_program_test.py,
+    scripts/nightly_summary_test.py, scripts/discovery_smoke_test.py);
   * deliberate breaks: mutated copies of the workflows, the fixtures and the
     shard map must each fail for the reason they break.
 
@@ -524,7 +525,7 @@ def job_setup_steps(fixture):
 # sub-commands that move separately) to its tiers (R = ci.yml release jobs,
 # N = nightly.yml jobs, X = retired with a reason A1..A7), and freezes, per
 # job, the exact ordered step list. A step is either the recorded text
-# (identity) or the exact `after` text of a transformation T1..T15 listed for
+# (identity) or the exact `after` text of a transformation T1..T16 listed for
 # that (entry, job) pair. Nothing else is accepted: both workflows must equal
 # the rendering of the fixture step for step, key for key.
 
@@ -546,11 +547,12 @@ IF_RELEASE = "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispat
 IF_RELEASE_ALWAYS = "always() && (vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch')"
 IF_NIGHTLY = "vars.CI_AUTORUN == 'true'"
 IF_NIGHTLY_ALWAYS = "always() && vars.CI_AUTORUN == 'true'"
-TRANSFORM_IDS = {f"T{i}" for i in range(1, 16)} - {"T8"}
+TRANSFORM_IDS = {f"T{i}" for i in range(1, 17)} - {"T8"}
 X_REASONS = {f"A{i}" for i in range(1, 8)}
 N_REASONS = {"a", "b", "c"}
 RESULTS = ("success", "failure", "cancelled", "skipped")
 BUILD_RUNS = ("swift build", "swift build -j 2",
+              "python3 scripts/ci_program.py get",  # check_shared_program says where
               # plan v7.11 §34.5: the nightly toolchain jobs build in the Swift container and run on the host
               'docker run --rm -v "$PWD:/src" -w /src swift:6.1-jammy bash -c "git config --global --add safe.directory /src && swift build --static-swift-stdlib -j 2 && chown -R $(id -u):$(id -g) .build"')
 JOB_KEYS = {"name", "runs-on", "container", "if", "continue-on-error", "needs", "permissions", "outputs", "steps"}
@@ -680,7 +682,7 @@ def check_tier_map(fixture, tiers):
                 if not isinstance(spec.get("steps"), list) or not spec["steps"]:
                     errs.append(f"tier map: {key} in {jid}: transform {t} needs exact after steps")
             else:
-                errs.append(f"tier map: {key} in {jid}: transform {t!r} is not identity or T1..T15")
+                errs.append(f"tier map: {key} in {jid}: transform {t!r} is not identity or T1..T16")
             if jid in jobs and key not in jobs[jid].get("layout", []):
                 errs.append(f"tier map: {key} runs in {jid} but the job layout does not place it")
     # closed transformation list: every listed pair exists
@@ -793,6 +795,7 @@ def check_workflows(texts, fixture, tiers, recorded, truth_cache=None):
     if all(isinstance(d.get("jobs"), dict) for d in docs.values()) and set(docs) == {"ci", "nightly"}:
         errs += check_conditions(docs, tiers)
         errs += check_prerequisites(docs)
+        errs += check_shared_program(docs)
         if isinstance(docs["ci"]["jobs"].get(AGG_ID), dict):
             errs += check_aggregator(docs["ci"]["jobs"], tiers, truth_cache)
         else:
@@ -828,11 +831,13 @@ def check_conditions(docs, tiers):
 
 
 # Plan v7.11 §34.5: a public CI artifact is only ever one of these report or
-# record files, never a pack payload, a pack store or any other folder.
+# record files, never a pack payload, a pack store or any other folder. The one
+# exception, off by default, has rules of its own: check_shared_program.
 UPLOAD_ALLOWED = re.compile(r"^(smoke-shard-(linux|macos)-[1-9]\.json|chat-(wire|lifecycle)-reference\.json"
                             r"|nightly-[a-z0-9-]+\.json|nightly-result\.json"
                             r"|isolation-record-(macos-arm64|linux-x64|linux-arm64)\.json"
-                            r"|toolchain-real-(macos-arm64|linux-x64|linux-arm64)\.json)$")
+                            r"|toolchain-real-(macos-arm64|linux-x64|linux-arm64)\.json"
+                            r"|briglia-ci-test-program-macos\.tar\.gz)$")
 
 
 def check_prerequisites(docs):
@@ -859,6 +864,53 @@ def check_prerequisites(docs):
                                          or f"--matrix {path}" in (p.get("run") or "")) for p in steps[:i]):
                         errs.append(f"{jid}: upload {s.get('name')!r} is not after the step producing {path!r}")
     return errs
+
+
+# The hand-over of part 1's test program (scripts/ci_program.py).
+SHARED_ON = "vars.CI_SHARED_PROGRAM == 'true'"
+SHARED_TOKEN = "${{ " + SHARED_ON + " && github.token || '' }}"
+RELEASE_SIGNED_PATH = os.path.join(ROOT, ".github", "workflows", "release-signed.yml")
+
+
+def check_shared_program(docs):
+    """Only part 1 may hand its program over, only when switched on, for one
+    day; only the other macOS parts may take it; and no job uses a cache."""
+    errs = []
+    for wf, doc in docs.items():
+        for jid, job in doc["jobs"].items():
+            part = re.fullmatch(r"macos-smoke-([1-9])", jid) if wf == "ci" else None
+            first, other = bool(part) and part.group(1) == "1", bool(part) and part.group(1) != "1"
+            for s in job.get("steps", []):
+                run, given = str(s.get("run") or ""), s.get("with") or {}
+                uploads = str(s.get("uses") or "").startswith("actions/upload-artifact@") and _mentions(s, "briglia-ci-test-program")
+                packs = "ci_program.py pack" in run
+                if (uploads or packs) and not (first and s.get("if") == SHARED_ON):
+                    errs.append(f"{jid}: {s.get('name')!r} may hand over the test program only in macos-smoke-1 and only if {SHARED_ON}")
+                if uploads and given.get("retention-days") != 1:
+                    errs.append(f"{jid}: the test program must not be kept for more than a day")
+                if "ci_program.py get" in run and not other:
+                    errs.append(f"{jid}: only the other macOS parts may take the shared test program")
+                if _mentions(s, "SHARED_PROGRAM_TOKEN") or "ci_program.py get" in run:
+                    if (s.get("env") or {}).get("SHARED_PROGRAM_TOKEN") != SHARED_TOKEN or run != "python3 scripts/ci_program.py get":
+                        errs.append(f"{jid}: {s.get('name')!r} must get its token only if {SHARED_ON}")
+            if "actions/cache" in canon(job):
+                errs.append(f"{jid}: a cache could hand something to a later run")
+    return errs
+
+
+# What release-signed.yml would need to take anything from a CI run or a cache.
+FOREIGN_TO_A_RELEASE = ("ci_program", "ci-test-program", "CI_SHARED_PROGRAM", "SHARED_PROGRAM_TOKEN", "actions/cache",
+                        "run-id:", "/actions/artifacts", "gh run download")
+
+
+def check_release_signed(text):
+    return [f"release-signed.yml: {word!r}: a signed release builds its own programs and takes none from elsewhere"
+            for word in FOREIGN_TO_A_RELEASE if word in text]
+
+
+def release_signed_text():
+    with open(RELEASE_SIGNED_PATH, encoding="utf-8") as f:
+        return f.read()
 
 
 def _mentions(step, needle):
@@ -967,7 +1019,7 @@ def check_shard_map(smap, names):
     excluded = (smap.get("excluded_sections") or {}).get("release", [])
     if len(set(names)) != len(names):
         errs.append("smoke source: duplicate section names")
-    want_counts = {"linux": 4, "macos": 3}
+    want_counts = {"linux": 4, "macos": 5}
     for plat in ("linux", "macos"):
         shards = smap.get(plat)
         if not isinstance(shards, list) or len(shards) != want_counts[plat] \
@@ -1218,6 +1270,7 @@ def check_all(texts, fixture, tiers, smap, smoke_text, cache=None):
     if errs:
         return errs
     errs += check_workflows(texts, fixture, tiers, recorded, cache)
+    errs += check_release_signed(release_signed_text())
     names = source_sections(smoke_text)
     errs += check_shard_map(smap, names)
     errs += check_section_isolation(smoke_text)
@@ -1301,6 +1354,7 @@ PLAYWRIGHT = "      - name: Install Playwright (browser test of the quick-setup 
 SEC0 = "      - name: Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)\n"
 INV_LINE = "      - name: CI inventory (every pre-split step still runs, unchanged)\n        run: python3 scripts/ci_inventory_test.py\n"
 CHECKOUT = "      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0\n        with:\n          fetch-depth: 0\n"
+HAND_OVER = "      - name: Hand over the test program (debug build, never a release)\n"
 SWAP_STEP = "      - name: Add host swap (Linux compiler memory headroom)\n        run: python3 scripts/ci_host_swap.py\n"
 REL_IF_LINE = f"    if: {IF_RELEASE}\n"
 
@@ -1403,7 +1457,7 @@ def breaks():
          lambda t: append_to_job(t, "linux-gates-active", "      - name: Extra\n        run: python3 scripts/extra.py\n"),
          I, None, None, None, "linux-gates-active: steps differ"),
         ("B07 a release job conditional on something else",
-         lambda t: sub_once(t, REL_IF_LINE, "    if: github.event_name != 'pull_request'\n", job="macos-gates-2"),
+         lambda t: sub_once(t, REL_IF_LINE, "    if: github.event_name != 'pull_request'\n", job="macos-smoke-5"),
          I, None, None, None, "release job condition must be exactly"),
         ("B08 continue-on-error on a release step",
          lambda t: _insert_after(t, "linux-gates-lifecycle", SNAPSHOT, "        continue-on-error: true\n"),
@@ -1419,8 +1473,8 @@ def breaks():
         ("B12 the cm-split step re-added without an entry",
          lambda t: append_to_job(t, "linux-checks", SPLIT_STEP), I, None, None, None, "linux-checks: steps differ"),
         ("B13 a transformed step altered by one character (T6 unknown-image arm)",
-         lambda t: sub_once(t, "              exit $? ;;\n", "              exit 0 ;;\n", job="macos-gates-1"),
-         I, None, None, None, "macos-gates-1: steps differ"),
+         lambda t: sub_once(t, "              exit $? ;;\n", "              exit 0 ;;\n", job="macos-smoke-3"),
+         I, None, None, None, "macos-smoke-3: steps differ"),
         ("B14 a transformed step altered by one character (T11 records then reds)",
          I, lambda t: sub_once(t, "              exit 1 ;;\n", "              exit 0 ;;\n", job="macos-lifecycle-frozen"),
          None, None, None, "macos-lifecycle-frozen: steps differ"),
@@ -1433,7 +1487,7 @@ def breaks():
         ("B21 change one character of a command",
          lambda t: sub_once(t, "run: python3 scripts/user_context_wire_test.py\n", "run: python3 scripts/user_context_wire_test.pz\n",
                             job="linux-gates-profile"), I, None, None, None, "linux-gates-profile: steps differ"),
-        ("B22 a Linux step moved to a macOS job", lambda t: _move(t, "linux-gates-wire", "macos-gates-2", RESPONSES), I,
+        ("B22 a Linux step moved to a macOS job", lambda t: _move(t, "linux-gates-wire", "macos-smoke-5", RESPONSES), I,
          None, None, None, "steps differ"),
         ("B23 step if: false", lambda t: _insert_after(t, "linux-gates-active", ACTIVE, "        if: ${{ false }}\n"), I,
          None, None, None, "linux-gates-active: steps differ"),
@@ -1470,15 +1524,39 @@ def breaks():
         ("B38 Linux Build back to unbounded swift build",
          lambda t: sub_once(t, "        run: swift build -j 2\n", "        run: swift build\n", job="linux-smoke-3"), I, None, None, None,
          "linux-smoke-3: steps differ"),
-        ("B39 a test job named CI complete", lambda t: sub_once(t, "    name: macOS smoke 2/3\n", "    name: CI complete\n", job="macos-smoke-2"),
+        ("B39 a test job named CI complete", lambda t: sub_once(t, "    name: macOS smoke 2/5 (with wire, Responses)\n", "    name: CI complete\n", job="macos-smoke-2"),
          I, None, None, None, "frozen header"),
+        ("B43 the shared test program without its switch",
+         lambda t: sub_once(t, "        if: vars.CI_SHARED_PROGRAM == 'true'\n        uses:", "        uses:", job="macos-smoke-1"),
+         I, None, None, None, "may hand over the test program only in macos-smoke-1"),
+        ("B44 the shared test program kept for a week",
+         lambda t: sub_once(t, "          retention-days: 1\n", "          retention-days: 7\n", job="macos-smoke-1"),
+         I, None, None, None, "must not be kept for more than a day"),
+        ("B45 another job hands over a test program",
+         lambda t: append_to_job(t, "linux-smoke-1", step_text(t, "macos-smoke-1", HAND_OVER)),
+         I, None, None, None, "linux-smoke-1: 'Hand over the test program (debug build, never a release)' may hand over"),
+        ("B46 the shared test program under another file name",
+         lambda t: sub_once(t, "          path: briglia-ci-test-program-macos.tar.gz\n", "          path: .build/debug\n", job="macos-smoke-1"),
+         I, None, None, None, "path '.build/debug' is not an allowed report/record file"),
+        ("B47 part 1 takes a program instead of building",
+         lambda t: sub_once(t, "        run: swift build\n", "        run: python3 scripts/ci_program.py get\n", job="macos-smoke-1"),
+         I, None, None, None, "macos-smoke-1: only the other macOS parts may take"),
+        ("B48 the token given although the switch is off",
+         lambda t: sub_once(t, SHARED_TOKEN, "${{ github.token }}", job="macos-smoke-3"),
+         I, None, None, None, "must get its token only if"),
+        ("B49 a build cache",
+         lambda t: _insert_after(t, "macos-smoke-4", CHECKOUT, "      - uses: actions/cache@v4\n        with:\n          path: .build\n"),
+         I, None, None, None, "a cache could hand something to a later run"),
+        ("B42 a part's sections hidden behind a failed comparison",
+         lambda t: sub_once(t, "      - name: Smoke test\n        if: ${{ !cancelled() }}\n", "      - name: Smoke test\n", job="macos-smoke-4"),
+         I, None, None, None, "macos-smoke-4: steps differ"),
         ("B40 nightly job condition changed", I, lambda t: sub_once(t, f"    if: {IF_NIGHTLY}\n", "    if: always()\n", job="flake-hunt-macos"),
          None, None, None, "nightly job condition must be exactly"),
         ("B41 the nightly summary no longer runs after failures",
          I, lambda t: sub_once(t, f"    if: {IF_NIGHTLY_ALWAYS}\n", f"    if: {IF_NIGHTLY}\n", job=SUMMARY_ID), None, None, None,
          "nightly job condition must be exactly"),
         # aggregator and coverage templates
-        ("B50 aggregator: a test job dropped from needs", lambda t: sub_once(t, "      - macos-gates-2\n", "", job=AGG_ID), I, None, None, None,
+        ("B50 aggregator: a test job dropped from needs", lambda t: sub_once(t, "      - macos-smoke-5\n", "", job=AGG_ID), I, None, None, None,
          "needs must be exactly"),
         ("B51 aggregator: if always() removed", lambda t: sub_once(t, f"    if: {IF_RELEASE_ALWAYS}\n", f"    if: {IF_RELEASE}\n", job=AGG_ID),
          I, None, None, None, "release job condition must be exactly"),
@@ -1496,7 +1574,7 @@ def breaks():
          lambda t: _insert_after(t, AGG_ID, "    runs-on: ubuntu-latest\n", "    continue-on-error: true\n"), I, None, None, None,
          "must not continue on error"),
         ("B57 smoke-coverage: a producer dropped from its check",
-         lambda t: sub_once(t, ",macos-smoke-3\n", "\n", job=COVERAGE_ID), I, None, None, None, "smoke-coverage: steps differ"),
+         lambda t: sub_once(t, ",macos-smoke-5\n", "\n", job=COVERAGE_ID), I, None, None, None, "smoke-coverage: steps differ"),
         ("B58 smoke-coverage: checking step given an if",
          _cov_step_if, I, None, None, None, "checking steps must not carry their own if"),
         ("B59 aggregator weakened in the fixture template AND the workflow (only the oracle can see it)",
@@ -1525,13 +1603,13 @@ def breaks():
                                               "run": "python3 scripts/not_a_check.py"})),
          None, "is not a command of"),
         # parser
-        ("P1 parser: duplicate key", lambda t: _insert_after(t, "macos-gates-2", "    runs-on: macos-15\n", "    runs-on: macos-15\n"),
+        ("P1 parser: duplicate key", lambda t: _insert_after(t, "macos-smoke-5", "    runs-on: macos-15\n", "    runs-on: macos-15\n"),
          I, None, None, None, "duplicate key"),
-        ("P2 parser: anchor and alias", lambda t: sub_once(t, "    runs-on: macos-15\n", "    runs-on: &rn macos-15\n", job="macos-gates-1"),
+        ("P2 parser: anchor and alias", lambda t: sub_once(t, "    runs-on: macos-15\n", "    runs-on: &rn macos-15\n", job="macos-smoke-4"),
          I, None, None, None, "indicator '&'"),
-        ("P3 parser: merge key", lambda t: _insert_after(t, "macos-gates-2", "    runs-on: macos-15\n", "    <<: *base\n"), I, None, None, None,
+        ("P3 parser: merge key", lambda t: _insert_after(t, "macos-smoke-5", "    runs-on: macos-15\n", "    <<: *base\n"), I, None, None, None,
          "unrecognised line"),
-        ("P4 parser: flow mapping", lambda t: sub_once(t, "        with:\n          fetch-depth: 0\n", "        with: {fetch-depth: 0}\n", job="macos-gates-2"),
+        ("P4 parser: flow mapping", lambda t: sub_once(t, "        with:\n          fetch-depth: 0\n", "        with: {fetch-depth: 0}\n", job="macos-smoke-5"),
          I, None, None, None, "indicator '{'"),
         ("P5 parser: tab indentation", I, lambda t: sub_once(t, "    runs-on: macos-15\n", "\truns-on: macos-15\n", job="flake-hunt-macos"),
          None, None, None, "tab character"),
@@ -1573,6 +1651,11 @@ def run_breaks(texts, fixture, tiers, smap, smoke_text, cache):
         else:
             missed.append(name)
             print(f"  BREAK {name}: NOT CAUGHT")
+    # One line at a time in release-signed.yml; the rest of that file has its own tests.
+    for word in FOREIGN_TO_A_RELEASE:
+        count += 1
+        if check_release_signed(release_signed_text() + f"          {word}\n") == []:
+            missed.append(f"release-signed.yml mentions {word}")
     return count, missed
 
 
@@ -2062,7 +2145,7 @@ def main(argv):
     for e in sel:
         print(f"  {e}")
     unit = []
-    for script in ("smoke_coverage_test.py", "nightly_summary_test.py", "discovery_smoke_test.py"):
+    for script in ("smoke_coverage_test.py", "ci_program_test.py", "nightly_summary_test.py", "discovery_smoke_test.py"):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", script)], capture_output=True, text=True, timeout=600)
         last = (p.stdout.strip().splitlines() or ["(no output)"])[-1]
         print(f"checker unit tests {script}: {last}")

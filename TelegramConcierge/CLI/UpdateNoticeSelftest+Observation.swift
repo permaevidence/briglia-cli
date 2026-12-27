@@ -138,6 +138,10 @@ extension UpdateNoticeSelftest {
         s.lastSuccess = t0
         t.check("1 startup check skipped when lastAttempt < 1 h", !UpdateNotice.wantsStartupCheck(s, now: t0.addingTimeInterval(1800)))
         t.check("1 startup check skipped when lastSuccess < 6 h", !UpdateNotice.wantsStartupCheck(s, now: t0.addingTimeInterval(2 * hour)))
+        s.upgradeObservation = UpgradeObservation(checkedAt: Int(t0.timeIntervalSince1970), check: "ok", baseline: 130)
+        t.check("1 a new version checks once after its start, however recent the old version's check is",
+                UpdateNotice.wantsStartupCheck(s, now: t0.addingTimeInterval(60), installed: 131))
+        t.check("1 the same version does not", !UpdateNotice.wantsStartupCheck(s, now: t0.addingTimeInterval(60), installed: 130))
         var failing = fresh
         UpdateNotice.scheduleNextCheck(&failing, now: t0, jitter: 99_999)
         t.check("1 jitter clamped to ±30 min", failing.nextCheckAt == t0.addingTimeInterval(6 * hour + 1800))

@@ -2,7 +2,7 @@
 """Positive and negative tests of scripts/smoke_coverage.py (no network).
 
 A fake fetcher serves artifact metadata, run artifact listings and zipped
-reports for the seven smoke producers. The cases cover the per-producer
+reports for the nine smoke producers. The cases cover the per-producer
 provenance rule (CI_PUBLIC_ONLY_PLAN §6.4, §9.5) and the coverage rules.
 Usage: python3 scripts/smoke_coverage_test.py
 """
@@ -20,7 +20,7 @@ import smoke_coverage as sc  # noqa: E402
 REPO = "permaevidence/briglia-cli"
 RUN = 4242
 SHA = "a" * 40
-PRODUCERS = [f"linux-smoke-{k}" for k in range(1, 5)] + [f"macos-smoke-{k}" for k in range(1, 4)]
+PRODUCERS = [f"linux-smoke-{k}" for k in range(1, 5)] + [f"macos-smoke-{k}" for k in range(1, 6)]
 
 
 def synthetic_map(sections):
@@ -29,7 +29,7 @@ def synthetic_map(sections):
             "permitted_skips": {"node-render-linux": {"mode": "release", "platform": "linux", "section": "menu",
                                                       "labels": ["siwc menu render test", "phone menu render test"]}}}
     smap["linux"] = [rel[i::4] for i in range(4)]
-    smap["macos"] = [rel[i::3] for i in range(3)]
+    smap["macos"] = [rel[i::5] for i in range(5)]
     return smap
 
 
@@ -120,13 +120,13 @@ def main():
         results.append((name, ok, errs))
 
     f, needs = world(sections, smap)
-    expect("all seven shards green, attempt 1", run_case(sections, smap, f, needs), True)
+    expect("all nine shards green, attempt 1", run_case(sections, smap, f, needs), True)
 
     # provenance (round 2 item 1)
     f, needs = world(sections, smap, attempts={"linux-smoke-2": 2}, current=2)
-    expect("recovered shard (attempt 2) plus six retained attempt-1 reports", run_case(sections, smap, f, needs, 2), True)
+    expect("recovered shard (attempt 2) plus eight retained attempt-1 reports", run_case(sections, smap, f, needs, 2), True)
     f, needs = world(sections, smap, current=2)
-    expect("coverage-only rerun: all seven reports from attempt 1", run_case(sections, smap, f, needs, 2), True)
+    expect("coverage-only rerun: all nine reports from attempt 1", run_case(sections, smap, f, needs, 2), True)
     f, needs = world(sections, smap, current=2)
     needs["linux-smoke-2"]["outputs"]["report_attempt"] = "2"  # rerun shard, output still at the a1 artifact
     expect("rerun shard whose needs output still points at its attempt-1 artifact",
@@ -197,6 +197,33 @@ def main():
     f.add(aid, f"smoke-macos-{owner[-1]}-a1", rep); f.listings[(RUN, f"smoke-macos-{owner[-1]}-a1")] = [aid]
     expect("the Linux node-render skip on macOS", run_case(sections, smap, f, needs), False, "skip not permitted")
 
+    # the program part 1 handed over (scripts/ci_program.py, off by default)
+    def shared(attempts=None, current=1, producer="macos-smoke-3", binary="0" * 64, **change):
+        """Every other macOS part took the program of attempt 1; one of them differs by `change`."""
+        f, needs = world(sections, smap, attempts, current)
+        for p in ([producer] if producer not in PRODUCERS[5:] else PRODUCERS[5:]):
+            a = (attempts or {}).get(p, 1)
+            rep = make_report(p, smap, sections, a)
+            rep["program_from"] = {"commit": SHA, "run_id": RUN, "attempt": 1, "program_sha256": "0" * 64}
+            if p == producer:
+                rep["binary_sha256"] = binary
+                rep["program_from"].update(change)
+            aid, (plat, _, k) = int(needs[p]["outputs"]["report_artifact_id"]), p.split("-")
+            f.add(aid, f"smoke-{plat}-{k}-a{a}", rep); f.listings[(RUN, f"smoke-{plat}-{k}-a{a}")] = [aid]
+        return run_case(sections, smap, f, needs, current)
+
+    not_this = "is not the shared program of this run"
+    expect("four macOS parts took part 1's program", shared(), True)
+    expect("a rerun part took the program of attempt 1", shared({"macos-smoke-3": 2}, 2), True)
+    expect("part 1 ran again after the others took its program", shared({"macos-smoke-1": 2}, 2), True)
+    expect("a taken program of another run", shared(run_id=RUN + 1), False, not_this)
+    expect("a taken program of another commit", shared(commit="b" * 40), False, not_this)
+    expect("a taken program of a later attempt", shared(attempt=2), False, not_this)
+    expect("the tested program is not the taken one", shared(program_sha256="1" * 64), False, not_this)
+    expect("a taken program part 1 never tested", shared(binary="1" * 64, program_sha256="1" * 64), False, "part 1 did not test")
+    expect("part 1 says it took a program", shared(producer="macos-smoke-1"), False, not_this)
+    expect("a Linux part says it took a program", shared(producer="linux-smoke-2"), False, not_this)
+
     # zip contents
     f, needs = world(sections, smap)
     aid = int(needs["macos-smoke-3"]["outputs"]["report_artifact_id"])
@@ -222,8 +249,8 @@ def main():
     expect("needs with an extra key", run_case(sections, smap, f, needs), False, "needs keys")
     f, needs = world(sections, smap)
     expect("producer list without one macOS shard",
-           run_case(sections, smap, f, {k: v for k, v in needs.items() if k != "macos-smoke-3"},
-                    producers=PRODUCERS[:-1]), False, "the map has 3 shards")
+           run_case(sections, smap, f, {k: v for k, v in needs.items() if k != "macos-smoke-5"},
+                    producers=PRODUCERS[:-1]), False, "the map has 5 shards")
 
     bad_count = 0
     for name, ok, errs in results:

@@ -319,5 +319,83 @@ extension HostContractRoutePicker {
                           && (try? Data(contentsOf: HostStoredState.settingsFile)) == defaultBytes)
             }
         }
+        try await offers(log, official, login, file, env)
+    }
+
+    /// An additional assistant on another provider, while this computer is
+    /// signed in: it never chose ChatGPT, or only the old one that is gone.
+    static func offers(_ log: HostCheckLog, _ official: Store, _ login: SubscriptionAuthStore,
+                       _ file: URL, _ env: [String: String]) async throws {
+        let shared = SIWCStore.resolved()
+        guard let active = try shared.readRegistrations()?.active, let sub = try shared.readRegistrations()?.registration(active)?.sub,
+              let record = try shared.readTokens()?.record(active) else { throw SettingsCommitError.refused("missing shared sign-in") }
+        let auth = [shared.tokenFile, shared.registrationsFile, login.file, HostStoredState.settingsFile]
+        let before = try auth.map { try Data(contentsOf: $0) }
+        func untouched() -> Bool { zip(auth, before).allSatisfy { (try? Data(contentsOf: $0.0)) == $0.1 } }
+        func write(_ values: Store) throws { _ = try PrivateStorage.writeAtomically(try JSONEncoder().encode(values), to: file, mode: 0o600) }
+        func read() throws -> Store { try JSONDecoder().decode(Store.self, from: Data(contentsOf: file)) }
+        func list() -> Object { API.setupAPI("status", environment: env)?["route_picker"] as? Object ?? [:] }
+        func chatgpt(_ picker: Object) -> [Object] { rows(picker).filter { $0["id"] as? String == "chatgpt" } }
+
+        let chosen = Set(SIWCSelection.selectionKeys + SIWCSelection.legacySelectionKeys + [SubscriptionSharing.scopeKey])
+        var fresh = official.filter { !chosen.contains($0.key) }
+        fresh[ProviderProfiles.activeProfileKey] = "openrouter"
+        fresh[KeychainHelper.llmProviderKey] = LLMProvider.openRouter.rawValue
+        fresh[KeychainHelper.openAICompatibleApiKeyKey] = nil
+        fresh[KeychainHelper.openAICompatibleBaseURLKey] = nil
+        var older = fresh
+        older[KeychainHelper.openAICompatibleApiKeyKey] = UUID().uuidString
+        older[KeychainHelper.openAICompatibleBaseURLKey] = SubscriptionEndpoint.inference
+        older[ProviderProfiles.subscriptionModelKey] = retired
+        older[ProviderProfiles.subscriptionGenerationKey] = older[KeychainHelper.openAICompatibleApiKeyKey]
+        var offered: Object = [:]
+        for (name, values) in [("fresh", fresh), ("older", older)] {
+            try write(values)
+            let bytes = try Data(contentsOf: file)
+            offered = list()
+            log.check("RP96 \(name) additional assistant sees the shared ChatGPT account once, nothing is saved by looking",
+                      chatgpt(offered).count == 1 && row(offered, "chatgpt")["model"] as? String == target
+                      && row(offered, "chatgpt")["effort"] as? String == "high" && offered["active"] as? String == "openrouter"
+                      && !row(offered, "openai").isEmpty && !row(offered, "opencode").isEmpty
+                      && (try? Data(contentsOf: file)) == bytes && untouched())
+            let other = API.setupAPI("apply", request("rp-offer-other-\(name)", "openai", "lab-api-model", "default", from: offered), environment: env)
+            let elsewhere = try read()
+            log.check("RP97 \(name) choosing another provider writes no ChatGPT choice",
+                      other?["ok"] as? Bool == true && elsewhere[ProviderProfiles.activeProfileKey] == "openai"
+                      && SIWCSelection.selectionKeys.allSatisfy { elsewhere[$0] == nil } && untouched())
+            try write(values)
+            let reply = API.setupAPI("apply", request("rp-offer-use-\(name)", "chatgpt", target, "medium", from: list()), environment: env)
+            let saved = try read()
+            // A key that equals the first assistant's is kept only there.
+            let keys = try ProviderAccounts.extra(saved, main: KeychainHelper.strictSnapshot()).store
+            let expected = SIWCSelection.activationDelta(.init(clientId: active, sub: sub, generation: record.generation,
+                                                               model: target, effort: "medium", textOnly: false))
+            log.check("RP98 \(name) choosing it saves what a sign-in would, with no new sign-in and no change for the others",
+                      reply?["ok"] as? Bool == true && expected.allSatisfy { saved[$0.key] == $0.value }
+                      && [ProviderProfiles.opencodeApiKeyKey, ProviderProfiles.openaiApiKeyKey, KeychainHelper.openRouterApiKeyKey]
+                          .allSatisfy { keys[$0] != nil && keys[$0] == values[$0] } && untouched())
+            let now = list()
+            log.check("RP99 \(name) afterwards ChatGPT is in use and still there once",
+                      now["active"] as? String == "chatgpt" && chatgpt(now).count == 1)
+        }
+
+        var own = fresh
+        own[SubscriptionSharing.scopeKey] = "own"
+        for (name, values) in [("own", own), ("ended", fresh)] {
+            try write(values)
+            if name == "ended" { try SIWCSelftest.rewriteBound(shared, active) { $0.requiresLogin = true } }
+            let bytes = try Data(contentsOf: file)
+            let picker = list()
+            let late = API.setupAPI("apply", request("rp-offer-late-\(name)", "chatgpt", target, "medium", from: offered), environment: env)
+            log.check("RP100 \(name) no shared ChatGPT account to offer, and an earlier list is refused",
+                      chatgpt(picker).isEmpty && !row(picker, "openrouter").isEmpty && API.code(late) == "stale"
+                      && (try? Data(contentsOf: file)) == bytes)
+            _ = try PrivateStorage.writeAtomically(before[0], to: shared.tokenFile, mode: 0o600)
+        }
+
+        let settings = try KeychainHelper.strictSnapshot()
+        try install(fresh)
+        log.check("RP101 the first assistant chooses ChatGPT by signing in, not from this list", chatgpt(status()).isEmpty)
+        try install(settings)
     }
 }

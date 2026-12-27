@@ -19,7 +19,7 @@ import Glibc
 final class TerminalSession {
     // First accessed after acquisition or adoption. A losing startup
     // never starts a manager, phone recovery or intent work.
-    private lazy var manager = ConversationManager()
+    private lazy var manager = ConversationManager(deferStartup: true)
 
     /// `sweepLeftoversAtEntry: true` for the entry commands (`chat`,
     /// `daemon`): this image may be the product of an in-place `execv`
@@ -176,7 +176,6 @@ final class TerminalSession {
             HostExitRecord.write(.startFailed, detail: "room memory recovery")
             throw ExitCode(1)
         }
-        MindRoomMemory.recoverRoomIfPresent()
         // Private-by-default storage: every start strips group/other bits
         // from everything under the roots (projects/ and toolchain/
         // excluded), so files created by older versions or by hand end up
@@ -192,6 +191,7 @@ final class TerminalSession {
         // managing program that takes this assistant over later (never
         // written by a start under a host).
         LastPath.recordAtStart()
+        await manager.startAfterRoomRecovery()
         // The landing folder (~/Documents/Briglia) is created and checked on
         // a thread of its own: macOS can hold the first touch of ~/Documents
         // until the user answers its prompt, and this start never waits.

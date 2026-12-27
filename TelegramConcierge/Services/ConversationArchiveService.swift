@@ -1059,8 +1059,13 @@ actor ConversationArchiveService {
         leases.removeAll()
         retainedForViews.removeAll()
         mainTurnVisibleChunkIds = nil
-        // A Mind without an index must not inherit attributed summaries.
-        if summariesMayIncludePeerReports { chunkIndex = .empty() }
+        // Missing files in a replacement mean empty stores. Otherwise a
+        // later publication could put the previous conversation back on disk.
+        chunkIndex = .empty()
+        pendingIndex = .empty()
+        pendingMetaIndex = .empty()
+        pendingExtractions = []
+        cachedLiveContext = nil
         loadIndex()
         loadPendingIndex()
         loadPendingMetaIndex()
@@ -3188,6 +3193,9 @@ actor ConversationArchiveService {
             measuredTokens: nil,
             kind: message.kind
         )
+        sanitized.submission = message.submission
+        sanitized.voice = message.voice
+        sanitized.sentFiles = message.sentFiles
         sanitized.pruneArchiveReferences = message.pruneArchiveReferences
         if let ref = message.activeTurnCompaction?.latestSnapshotReference,
            !sanitized.pruneArchiveReferences.contains(ref) { sanitized.pruneArchiveReferences.append(ref) }

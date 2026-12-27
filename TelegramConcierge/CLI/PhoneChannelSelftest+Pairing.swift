@@ -29,9 +29,12 @@ extension PhoneChannelSelftest {
         return world
     }
 
+    /// Long enough for a second try: after a recovery the assistant and a
+    /// phone ask each other again only after 5 seconds.
     @MainActor
     private static func pumpUntil(_ world: ChannelWorld, _ done: @escaping @MainActor () async -> Bool) async -> Bool {
-        for _ in 0..<80 {
+        let end = Date().addingTimeInterval(30)
+        while Date() < end {
             world.service.tickForTesting()
             await transportPause(0.05)
             if await done() { return true }
@@ -356,12 +359,13 @@ extension PhoneChannelSelftest {
         try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "MR7 a reply that is kept")
         let kept = world.service.snapshot().heldSends
         _ = try? await world.phones[0].simulator.say("MR7 typed while a reply is kept")
-        _ = await transportEventually(4) { world.store.order == ["MR7 typed while a reply is kept"] }
+        // A recovery while the text is inside the assistant ends the copy.
+        _ = await transportEventually { world.service.snapshot().mirrored == 1 }
         let done = await pumpUntil(world) { world.shown(1).count == 2 && world.shown(0).count == 1 }
         log.check("MR7 while a reply is kept (the outgoing log could not be written) the copy of a typed text goes behind it: the other phone shows the reply first, then the copy",
                   kept >= 1 && done && world.shown(1) == ["MR7 a reply that is kept", "MR7 typed while a reply is kept"]
                     && world.shown(0) == ["MR7 a reply that is kept"],
-                  "kept \(kept) \(world.shown(0)) \(world.shown(1))")
+                  "kept \(kept) copied \(world.service.snapshot().mirrored) \(world.shown(0)) \(world.shown(1))")
         await world.stop()
     }
 

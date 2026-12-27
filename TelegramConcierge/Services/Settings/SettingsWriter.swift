@@ -1194,7 +1194,7 @@ final class SettingsWriter {
                 }
                 if provider == "chatgpt" {
                     let directory = SubscriptionSharing.storeDirectory(stored: current).standardizedFileURL.path
-                    guard SIWCSelection.selectsSIWC(current) == (change.siwc != nil),
+                    guard SIWCSelection.selectsSIWC(SIWCSelection.withSharedOffer(current)) == (change.siwc != nil),
                           change.subscriptionExpectations.allSatisfy({
                               URL(fileURLWithPath: $0.store).standardizedFileURL.path == directory
                           }) else { return .refused(ChatGPTRoute.chooseAgainMessage, code: "conflict") }
@@ -1308,7 +1308,7 @@ final class SettingsWriter {
                 case .reactivate:
                     // This is a precondition only. The entire edit is one
                     // secrets write, with no registration or token write.
-                    guard SIWCSettingsOp.reactivation(stored: current) == op else {
+                    guard SIWCSettingsOp.reactivation(stored: SIWCSelection.withSharedOffer(current)) == op else {
                         return .refused(ChatGPTRoute.chooseAgainMessage, code: "conflict")
                     }
                 case .activate, .sharedSwitch:

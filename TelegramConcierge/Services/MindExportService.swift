@@ -300,6 +300,7 @@ actor MindExportService {
             "todos.json"
         ] {
             try restoreFile(named: fileName, from: tempDir, to: appFolder)
+            ChatEpochs.checkpoint?("after-" + fileName)
         }
 
         // 3. Restore app-support folders. Older backups without
@@ -316,6 +317,7 @@ actor MindExportService {
             "research"
         ] {
             try restoreDirectory(named: folderName, from: tempDir, to: appFolder)
+            ChatEpochs.checkpoint?("after-" + folderName)
         }
 
         // (Selftests only: an apply that fails once the folders are
@@ -324,9 +326,12 @@ actor MindExportService {
 
         // 4. Restore home-backed memory stores.
         try restoreDirectory(named: "subagent_sessions", from: tempDir, to: homeFolder)
+        ChatEpochs.checkpoint?("after-subagent_sessions")
 
         // 5. Apply the config decoded during validation (persona + file descriptions).
+        ChatEpochs.checkpoint?("before-config")
         try restoreMindConfig(config)
+        ChatEpochs.checkpoint?("after-config")
 
         // 6. Everything restored in scope is owner-only, checked.
         try validateRestoredPermissions()
@@ -412,9 +417,15 @@ actor MindExportService {
     }
 
     private func restoreFile(named fileName: String, from tempDir: URL, to destinationDir: URL) throws {
+        ChatEpochs.checkpoint?("before-" + fileName)
         let source = tempDir.appendingPathComponent(fileName)
         let destination = destinationDir.appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: destination)
+        if fileName == "conversation.json" {
+            if try AssistantRoom.Disk.exists(destination) { try FileManager.default.removeItem(at: destination) }
+            ChatEpochs.checkpoint?("removed-conversation")
+        } else {
+            try? FileManager.default.removeItem(at: destination)
+        }
         guard FileManager.default.fileExists(atPath: source.path) else { return }
         try PrivateStorage.ensureDirectory(destinationDir)
         // Policy-aware: an older backup carries 0644 files; they land 0600.
@@ -422,9 +433,15 @@ actor MindExportService {
     }
 
     private func restoreDirectory(named folderName: String, from tempDir: URL, to destinationDir: URL) throws {
+        ChatEpochs.checkpoint?("before-" + folderName)
         let source = tempDir.appendingPathComponent(folderName, isDirectory: true)
         let destination = destinationDir.appendingPathComponent(folderName, isDirectory: true)
-        try? FileManager.default.removeItem(at: destination)
+        if folderName == "archive" {
+            if try AssistantRoom.Disk.exists(destination, directory: true) { try FileManager.default.removeItem(at: destination) }
+            ChatEpochs.checkpoint?("removed-archive")
+        } else {
+            try? FileManager.default.removeItem(at: destination)
+        }
         try PrivateStorage.ensureDirectory(destinationDir)
         if FileManager.default.fileExists(atPath: source.path) {
             if folderName == "projects" {

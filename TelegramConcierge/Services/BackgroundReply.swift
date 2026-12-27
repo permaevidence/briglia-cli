@@ -57,6 +57,7 @@ extension ConversationManager {
     func noteJoinedUser(_ batch: [Message]) {
         if let run = activeRunId, let latest = batch.last(where: Self.isDirectChatMessage) {
             joinedUser = (run, latest.id, false)
+            if batch.contains(where: { $0.submission != nil }) { submissionRun = run }
         }
     }
 }
