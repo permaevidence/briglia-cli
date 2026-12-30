@@ -53,6 +53,7 @@ struct MenuSelftest: AsyncParsableCommand {
         await t.liveEmail()
         await t.lateEmailEffects()
         await t.linuxComputer()
+        await t.openedByTheApp()
         await t.finishGuards()
         await t.staleOperations()
         await t.routerRotation()
@@ -1146,6 +1147,58 @@ final class MenuSelftestContext {
         check("turning off auto-suspend fixes the row", ok(r) && w.gnomeFixed && done(wf, "computer"))
         let r2 = await act(wf, ["action": "keepawake", "how": "mask"])
         check("never-sleep without sudo/systemctl explains itself", !ok(r2))
+    }
+
+    // MARK: 6b. The page the Briglia app opened
+
+    func openedByTheApp() async {
+        let w = world()
+        w.fda = true                      // Terminal's own access: not what is asked for
+        w.snap.underApp = true
+        w.snap.terminalApp = "Briglia"
+        var access = false
+        var e = env(w, linux: false, browserLikely: true)
+        e.appAccess = { access }
+        let wf = MenuWorkflow(env: e, runner: SetupJobRunner(secrets: [:]))
+        wf.now = { w.clock }
+        await wf.start()
+        await wf.settle()
+        let c = wf.status()["computer"] as? [String: Any]
+        check("opened by the app: Telegram is optional", step(wf, "telegram")["required"] as? Bool == false)
+        check("opened by the app: the name is optional", step(wf, "name")["required"] as? Bool == false && !done(wf, "name"))
+        // A custom server is what makes the OpenAI key a required step in Terminal.
+        for app in [true, false] {
+            let v = world()
+            v.snap.otherProvider = "My server"
+            v.snap.underApp = app
+            let page = await make(v)
+            check(app ? "opened by the app: the OpenAI key is optional" : "typed in Terminal: the OpenAI key and the name are required",
+                  step(page, "openai")["required"] as? Bool == !app && step(page, "name")["required"] as? Bool == !app && !done(page, "openai"))
+        }
+        w.clock = w.clock.addingTimeInterval(2)
+        check("opened by the app: Terminal's access does not count for the app's", !done(wf, "computer"))
+        check("opened by the app: the step names Briglia", c?["terminal_app"] as? String == "Briglia" && c?["for_app"] as? Bool == true)
+        let r = await act(wf, ["action": "finish", "what": "start"])
+        check("opened by the app: no start in this Terminal window", !ok(r) && msg(r) == "Turn Briglia on in the Briglia app." && wf.closing == nil,
+              msg(r))
+        check("opened by the app: the page knows it", wf.status()["from_app"] as? Bool == true)
+        access = true
+        w.clock = w.clock.addingTimeInterval(2)
+        check("opened by the app: its access is noticed", done(wf, "computer"))
+        let plain = await make(world())
+        check("typed in Terminal: Telegram is required and Start is there",
+              step(plain, "telegram")["required"] as? Bool == true && plain.status()["from_app"] as? Bool == false)
+
+        let file = tempRoot.appendingPathComponent("adoption-\(UUID().uuidString).json")
+        func read(_ text: String?) -> Bool? {
+            if let text { try? Data(text.utf8).write(to: file) } else { try? FileManager.default.removeItem(at: file) }
+            return MenuAppAccess.full(environment: [MenuAppAccess.recordKey: file.path])
+        }
+        check("the app's record: full, less, none, damaged, missing",
+              read(#"{"permissionsPassed":"full"}"#) == true && read(#"{"permissionsPassed":"less"}"#) == false
+                && read("{}") == false && read("{") == false && read(nil) == false)
+        check("without the app's record the page is an ordinary one",
+              MenuAppAccess.full(environment: [:]) == nil && MenuAppAccess.full(environment: [MenuAppAccess.recordKey: "adoption.json"]) == nil)
     }
 
     // MARK: 7. Finish guards

@@ -160,7 +160,9 @@ extension ConversationManager {
     }
 
     func activeTestOversizedHistory(server: CaptureServer, wire: ProviderWireProtocol) async throws {
-        for mode in ["manual", "automatic", "midloop"] {
+        // One turn as big as the whole context is still ONE summary request.
+        // Bounded parts come only after the model refused that request.
+        for mode in ["manual", "automatic", "midloop"] { for refused in [false, true] {
             try await activeTestSeed(); server.clear()
             let round = ToolInteraction(assistantMessage: AssistantToolCallMessage(content: "legacy work", toolCalls: [
                 ToolCall(id: "giant-legacy", type: "function", function: FunctionCall(name: "read_file", arguments: "{}"))
@@ -170,7 +172,10 @@ extension ConversationManager {
             if mode == "manual" { messages.removeLast() } // trailing affected assistant must remain in summary input
             guard saveConversation() else { throw CompactionTestInputs.Failure("giant seed") }
             lastPromptTokens = 310000
-            server.script([try CompactionTestInputs.body(protocol: wire, text: "Legacy finding GIANT_EXACT retained.")])
+            let summary = try CompactionTestInputs.body(protocol: wire, text: "Legacy finding GIANT_EXACT retained.")
+            if refused {
+                server.script(["{\"error\":{\"message\":\"Input is too long\",\"code\":\"context_length_exceeded\"}}", summary], statuses: [400, 200])
+            } else { server.script([summary]) }
             if mode == "manual" { await manualPruneToolInteractions() }
             else if mode == "automatic" {
                 _ = try await pruneToolInteractionsIfNeeded(currentUserMessageId: messages.last!.id, calendarContext: nil,
@@ -182,9 +187,14 @@ extension ConversationManager {
                     currentUserMessageId: messages.last!.id, turnStartDate: Date(), tools: [], deferredMCPSummaries: [])
             }
             try CompactionTestInputs.check(messages[1].toolInteractions.isEmpty, "oversized latest historical round pruned in " + mode)
-            try CompactionTestInputs.check(server.completeRequests.count == 1 && String(decoding: server.completeRequests[0].body, as: UTF8.self).contains("ACTIVE TURN COMPACTION"),
-                "oversized historical summary uses bounded builder in " + mode)
-        }
+            let sent = server.completeRequests.map { String(decoding: $0.body, as: UTF8.self) }
+            try CompactionTestInputs.check(sent.first?.contains("PRUNE SUMMARY REQUEST") == true && sent.first?.contains("ACTIVE TURN COMPACTION") == false,
+                "a big historical turn is summarized with the ordinary request in " + mode)
+            try CompactionTestInputs.check(sent.count == (refused ? 2 : 1) && (!refused || sent[1].contains("ACTIVE TURN COMPACTION")),
+                (refused ? "a refused request is followed by the bounded builder in " : "no second request in ") + mode)
+            try CompactionTestInputs.check(messages.compactMap(\.prunedContextSummary).joined().contains("GIANT_EXACT retained"),
+                "the summary is kept (refused: \(refused)) in " + mode)
+        } }
     }
 }
 

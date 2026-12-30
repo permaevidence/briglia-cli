@@ -18,6 +18,9 @@ struct UpgradeObservation: Codable, Equatable {
     var installable: Bool { eligible && !needsHost }
     var expires: Int?
     var failure: String?
+    /// A later check got no answer. What this one found is still offered, for `keptFor` after it.
+    var failedAt: Int?
+    static let keptFor = 86400
 
     var newer: Bool { (latest?.sequence ?? 0) > baseline }
     var noBuild: Bool { check == "ok" && newer && !eligible }
@@ -26,7 +29,8 @@ struct UpgradeObservation: Codable, Equatable {
     }
 
     func fresh(now: Int) -> Bool {
-        check == "ok" && checkedAt <= now && checkedAt >= now - 3600 && (expires ?? 0) > now
+        // After a failed check the request looks again, with its own retries.
+        check == "ok" && failedAt == nil && checkedAt <= now && checkedAt >= now - 3600 && (expires ?? 0) > now
     }
 
     static func verified(_ manifest: ReleaseSigning.Manifest, now: Int, floor: Int?,
@@ -62,15 +66,37 @@ struct UpgradeObservation: Codable, Equatable {
         return result
     }
 
+    /// The last word of several checks; of two in the same second, the first
+    /// named. One that got no answer doesn't take back the release an earlier
+    /// one found.
+    static func last(of choices: [Self], now: Int) -> Self? {
+        let domain = UpdateNoticeService.noticeDomain(.effective)
+        let mine = choices.filter { $0.domain == domain && $0.platform == UpgradeService.platformKey
+            && $0.baseline == adaCLIReleaseSequence }
+        let failures = mine.compactMap { choice -> Self? in
+            guard choice.check == "ok" else { return choice }
+            return choice.failedAt.map { Self(checkedAt: $0, check: "failed", failure: "offline") }
+        }
+        let good = mine.filter { $0.check == "ok" }.max { $0.checkedAt < $1.checkedAt }
+        guard let failed = failures.max(by: { $0.checkedAt < $1.checkedAt }) else { return good }
+        guard var good else { return failed }
+        good.failedAt = nil
+        if good.checkedAt >= failed.checkedAt { return good }
+        // An answer that was refused counts until a good one comes, also when later checks get none.
+        guard !failures.contains(where: { $0.failure != "offline" && $0.checkedAt > good.checkedAt }),
+              good.newer, good.checkedAt >= now - keptFor else { return failed }
+        good.failedAt = failed.checkedAt
+        return good
+    }
+
     static func current(_ view: UpgradeIntentStore.Snapshot?, now: Int) -> Self {
         let (setting, notice) = UpdateNoticeStore.snapshot()
         var choices = [view?.observation, setting.enabled ? notice?.upgradeObservation : nil].compactMap { $0 }
         if setting.enabled, notice?.lastCheckProblem != nil, let attempt = notice?.lastAttempt {
-            choices.append(Self(checkedAt: Int(attempt.timeIntervalSince1970), check: "failed"))
+            choices.append(Self(checkedAt: Int(attempt.timeIntervalSince1970), check: "failed",
+                                failure: notice?.lastCheckOffline == true ? "offline" : nil))
         }
-        let domain = UpdateNoticeService.noticeDomain(.effective)
-        guard let observed = choices.filter({ $0.domain == domain && $0.platform == UpgradeService.platformKey
-            && $0.baseline == adaCLIReleaseSequence }).max(by: { $0.checkedAt < $1.checkedAt }) else {
+        guard let observed = last(of: choices, now: now) else {
             return Self(checkedAt: 0, check: setting.enabled ? "none" : "off")
         }
         guard observed.check == "ok" else { return Self(checkedAt: observed.checkedAt, check: "failed") }
@@ -151,7 +177,14 @@ extension ConversationManager {
             break
         }
         guard !upgradeWorkerClosing else { throw UpgradeRefusal.busy }
-        let fetch = Task { try await self.fetchUpgradeObservation() }
+        // One that quickly got no answer is tried once more. The Mac app waits 20 seconds for the result.
+        let fetch = Task { () -> UpgradeObservation in
+            let began = ContinuousClock.now
+            let first = try await self.fetchUpgradeObservation()
+            guard first.check == "failed", first.failure == "offline", ContinuousClock.now - began < .seconds(5) else { return first }
+            await self.waitForUpgrade(3)
+            return try await self.fetchUpgradeObservation()
+        }
         upgradeShutdown.checks[check] = fetch
         let result = try await withTaskCancellationHandler {
             try await fetch.value
@@ -168,11 +201,24 @@ extension ConversationManager {
         do {
             try store.transaction(now: upgradeClock()) { files, view in
                 guard generation == view.epoch.generation else { throw UpgradeRefusal.stale }
-                try files.write(result, "check.json")
+                try files.write(UpgradeObservation.last(of: [result, view.observation].compactMap { $0 }, now: result.checkedAt) ?? result, "check.json")
             }
         } catch UpgradeRefusal.busy { Self.phoneUpgradeCode("busy"); return oneOff }
+        checkSoonAfterFailure(result)
         sendPhoneStateChanged()
         return result.message
+    }
+
+    /// The automatic check looks again soon, so a failed "Check now" doesn't stand for hours. A refused answer
+    /// takes the place of what the automatic check had found.
+    private func checkSoonAfterFailure(_ result: UpgradeObservation) {
+        guard result.check == "failed" else { return }
+        let now = Date(timeIntervalSince1970: TimeInterval(result.checkedAt))
+        _ = try? UpdateNoticeStore.transaction(.live, now: now) { setting, s in
+            guard setting.enabled else { return (false, ()) }
+            if result.failure == "offline" { UpdateNotice.checkSoon(&s, now: now) } else { s.upgradeObservation = result }
+            return (true, ())
+        }
     }
 
     func activateUpgradeWorker(_ lease: InstanceLease, kind: String? = nil) {
@@ -240,7 +286,7 @@ extension ConversationManager {
             // write nor a restart can cause another selection after this.
             try files.save(record)
             if expected.initialCheck == nil, (view.observation?.checkedAt ?? 0) <= result.checkedAt {
-                try files.write(result, "check.json")
+                try files.write(UpgradeObservation.last(of: [result, view.observation].compactMap { $0 }, now: result.checkedAt) ?? result, "check.json")
             }
             return authority == .unknown
         }

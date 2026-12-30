@@ -107,11 +107,11 @@ extension MidturnHarness {
         server.router = previous
         let main = capture.main(since: mark.requests)
         let texts = main.map(Self.ppText)
-        // Turn one's rounds exceed the input ceiling, so the initial prune
-        // summarizes them on the bounded path (generatePrunedContextSummary
-        // → summarizeActivePrefix: its estimates and fragment requests).
+        // The initial prune summarizes turn one's rounds
+        // (generatePrunedContextSummary: its estimates and its one request).
         let pruneIndex = texts.firstIndex { $0.contains("[PRUNE SUMMARY") || $0.contains("ACTIVE TURN COMPACTION") }
-        let firstRound = main.firstIndex { ((try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["tools"] as? [Any])?.isEmpty == false }
+        // An ordinary summary request carries the tool list too: it is no round.
+        let firstRound = main.firstIndex { !Self.ppText($0).contains("[PRUNE SUMMARY") && ((try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["tools"] as? [Any])?.isEmpty == false }
         check("\(tag)0 the initial prune ran before the turn's first round and the profile changed during it",
               written.value && pruneIndex != nil && firstRound.map { $0 > pruneIndex! } == true && router.mainRequests > firstMain,
               "written \(written.value), prune \(pruneIndex.map(String.init) ?? "none")")

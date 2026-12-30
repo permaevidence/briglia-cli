@@ -768,6 +768,20 @@ actor TelegramBotService {
             chatId: chatId, messageId: messageId, text: finalText))
     }
 
+    private struct TelegramRemoveButtonsRequest: Encodable {
+        let chatId: Int
+        let messageId: Int
+        enum CodingKeys: String, CodingKey {
+            case chatId = "chat_id", messageId = "message_id"
+        }
+    }
+
+    /// Takes a message's buttons away and leaves its text as it is (no
+    /// reply_markup in the request: none is left).
+    func removeButtons(chatId: Int, messageId: Int) async throws {
+        try await postJSON(method: "editMessageReplyMarkup", body: TelegramRemoveButtonsRequest(chatId: chatId, messageId: messageId))
+    }
+
     private struct TelegramSetReactionRequest: Encodable {
         struct Reaction: Encodable {
             let type = "emoji"

@@ -81,7 +81,11 @@ extension TelegramBotService: ChatChannel {
         guard let numericId = Int(chatId) else {
             throw TelegramError.apiError("Invalid Telegram chat id: \(chatId)")
         }
-        try await sendMessage(chatId: numericId, text: text)
+        if let cut = TelegramCommandMenu.continuation(for: text) {
+            try await sendMessage(chatId: numericId, text: cut.text, keyboard: cut.keyboard)
+        } else {
+            try await sendMessage(chatId: numericId, text: text)
+        }
     }
 
     func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {

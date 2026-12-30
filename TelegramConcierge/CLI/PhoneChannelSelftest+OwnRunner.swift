@@ -1022,8 +1022,10 @@ private final class SlowBrain: @unchecked Sendable {
         // first one gets another number for its last Start. A choice that
         // looks at the list just while it is written looks again. One
         // choice seldom meets such a moment, so there are fifteen, the last
-        // five with hardly a pause between two changes. Only those may be
-        // refused, and then nothing is changed.
+        // five with hardly a pause between two changes. After three seconds
+        // of looking a choice is refused, and then nothing is changed. On a
+        // Linux server that happens to about one in twenty of the first ten
+        // (measured with 0.2.88 too), so most of those have to be taken.
         let changes = Task { @MainActor in
             while !Task.isCancelled {
                 guard let pause = changePause else { await transportPause(0.02); continue }
@@ -1061,7 +1063,7 @@ private final class SlowBrain: @unchecked Sendable {
                 if sent.result.code == .applied {
                     right = true
                     wanted = wanted == efforts.now ? efforts.other : efforts.now
-                } else if sent.result.code == .busy, pause < 0.1 {
+                } else if sent.result.code == .busy {
                     let kept = try await ai(work.phone, work.identity, computer)
                     right = kept.providers.first { $0.id == kept.active }?.effort != wanted
                     refused += 1
@@ -1074,6 +1076,7 @@ private final class SlowBrain: @unchecked Sendable {
             // of them it has to change at least once for each.
             let changed = listChanges - earlier
             if changed < rounds { faults.append("only \(changed) changes of the list at \(pause)") }
+            if pause > 0.1, refused * 2 >= rounds { faults.append("\(refused) of \(rounds) refused at \(pause)") }
             let slowest = String(format: "%.1f", times.max() ?? 0), slow = times.filter { $0 > 5 }.count
             print("  a change of the list every \(pause) s: \(times.count) choices, \(changed) changes, \(refused) refused, the slowest \(slowest) s, \(slow) over 5 s")
         }

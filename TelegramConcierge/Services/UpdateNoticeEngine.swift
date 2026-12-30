@@ -11,6 +11,8 @@ import Foundation
 enum UpdateNotice {
     static let checkInterval: TimeInterval = 6 * 3600
     static let checkJitter: TimeInterval = 30 * 60
+    /// A failed check is tried again after 5, 15 and 60 minutes, then every hour until one works.
+    static let failedCheckRetries: [TimeInterval] = [5 * 60, 15 * 60, 3600]
     static let startupDelay: TimeInterval = 5 * 60
     static let freshness: TimeInterval = 48 * 3600
     static let attentionAfter: TimeInterval = 24 * 3600
@@ -53,8 +55,7 @@ enum UpdateNotice {
 
     @discardableResult
     static func observe(_ s: inout UpdateNoticeState, _ o: Observation, env: Env) -> ObservationEffect {
-        s.lastSuccess = env.now
-        s.lastCheckProblem = nil
+        checkWorked(&s, now: env.now)
         let fresh = ObservedRelease(
             sequence: o.sequence, version: o.version, contentId: o.contentId, manifestDigest: o.manifestDigest,
             expires: o.expires, firstSeenAt: env.now, lastConfirmedAt: env.now,
@@ -101,8 +102,7 @@ enum UpdateNotice {
     /// A verified manifest the anti-rollback decision refused (below this
     /// install's trust floor): handled like a lower observation (§5.3).
     static func observeBelowTrustFloor(_ s: inout UpdateNoticeState, domain: String, sequence: Int, env: Env) {
-        s.lastSuccess = env.now
-        s.lastCheckProblem = nil
+        checkWorked(&s, now: env.now)
         s.withDomain(domain, now: env.now) { d in
             if d.lowerSince == nil { d.lowerSince = env.now }
             d.lastLowerSequence = sequence
@@ -515,6 +515,31 @@ enum UpdateNotice {
     static func scheduleNextCheck(_ s: inout UpdateNoticeState, now: Date, jitter: TimeInterval) {
         s.lastAttempt = now
         s.nextCheckAt = now.addingTimeInterval(checkInterval + max(-checkJitter, min(checkJitter, jitter)))
+    }
+
+    static func checkWorked(_ s: inout UpdateNoticeState, now: Date) {
+        s.lastSuccess = now
+        s.lastCheckProblem = nil
+        s.lastCheckOffline = nil
+        s.failedChecks = nil
+    }
+
+    /// `offline`: no answer came. Otherwise an answer came and was refused.
+    static func checkFailed(_ s: inout UpdateNoticeState, _ problem: String, offline: Bool, now: Date) {
+        s.lastCheckProblem = String(problem.prefix(200))
+        s.lastCheckOffline = offline
+        // Kept beside later checks without an answer: they say nothing against it.
+        if !offline { s.upgradeObservation = UpgradeObservation(checkedAt: Int(now.timeIntervalSince1970), check: "failed", failure: "manifest_invalid") }
+        let failed = max(0, s.failedChecks ?? 0)
+        s.failedChecks = min(failed + 1, failedCheckRetries.count)
+        s.nextCheckAt = now.addingTimeInterval(failedCheckRetries[min(failed, failedCheckRetries.count - 1)])
+    }
+
+    /// A check somebody asked for got no answer: the next one of its own
+    /// comes soon, never later than it was due.
+    static func checkSoon(_ s: inout UpdateNoticeState, now: Date) {
+        let soon = now.addingTimeInterval(failedCheckRetries[0])
+        s.nextCheckAt = s.nextCheckAt.map { min($0, soon) } ?? soon
     }
 
     /// The startup extra check: only if `lastAttempt` is ≥ 1 h old AND

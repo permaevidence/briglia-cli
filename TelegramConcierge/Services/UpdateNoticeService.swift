@@ -165,15 +165,19 @@ final class UpdateNoticeService {
         do {
             manifest = try await deps.fetch()
         } catch {
-            let problem = String(error.localizedDescription.prefix(200))
-            _ = try? UpdateNoticeStore.transaction(deps.paths, now: deps.now()) { setting, s in
-                guard setting.enabled, setting.generation == generation else { return (false, ()) }
-                s.lastCheckProblem = problem
-                return (true, ())
-            }
+            checkFailed(error.localizedDescription, offline: !(error is ReleaseVerifyError), generation: generation)
             return
         }
         apply(manifest, generation: generation)
+    }
+
+    private func checkFailed(_ problem: String, offline: Bool, generation: UInt64) {
+        let now = deps.now()
+        _ = try? UpdateNoticeStore.transaction(deps.paths, now: now) { setting, s in
+            guard setting.enabled, setting.generation == generation else { return (false, ()) }
+            UpdateNotice.checkFailed(&s, problem, offline: offline, now: now)
+            return (true, ())
+        }
     }
 
     /// Applies one verified manifest as an observation (state-only).
@@ -183,12 +187,7 @@ final class UpdateNoticeService {
         // Not known: this manifest is not applied (no observation), and the
         // check reports why.
         if let why = trust.unreadableReason {
-            let problem = String("the release-trust record cannot be read (\(why)); this check was not applied".prefix(200))
-            _ = try? UpdateNoticeStore.transaction(deps.paths, now: deps.now()) { setting, s in
-                guard setting.enabled, setting.generation == generation else { return (false, ()) }
-                s.lastCheckProblem = problem
-                return (true, ())
-            }
+            checkFailed("the release-trust record cannot be read (\(why)); this check was not applied", offline: false, generation: generation)
             return
         }
         let floor = max(deps.installed, trust.sequence ?? 0)
@@ -206,7 +205,7 @@ final class UpdateNoticeService {
                    domain == Self.noticeDomain(.effective), deps.platform == UpgradeService.platformKey {
                     s.upgradeObservation = UpgradeObservation.verified(manifest, now: Int(env.now.timeIntervalSince1970), floor: floor)
                     if UpgradeService.minimumHostAPI(manifest) == nil {
-                        s.lastCheckProblem = "manifest_invalid"
+                        UpdateNotice.checkFailed(&s, "manifest_invalid", offline: false, now: env.now)
                         return (true, ())
                     }
                 }

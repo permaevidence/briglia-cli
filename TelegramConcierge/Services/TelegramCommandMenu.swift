@@ -51,6 +51,19 @@ enum TelegramCommandMenu {
         /// OpenRouter picker preset (v0.2.56): an allowlisted catalog key,
         /// because OpenRouter ids contain "/" (refused by the `m` charset).
         case openRouterPreset(key: String)
+        /// "Show more" under a cut answer; `left` is how many characters
+        /// its notice says are left, which names the answer.
+        case more(left: Int)
+    }
+
+    /// A cut answer as Telegram shows it: the same visible text to the same
+    /// last character, a line about the rest, and a button in place of
+    /// "Send /continue". Everything else goes out as it is.
+    static func continuation(for text: String) -> (text: String, keyboard: TelegramInlineKeyboardMarkup)? {
+        guard let cut = ConversationManager.cutAnswer(text), let data = encode(.more(left: cut.left)) else { return nil }
+        let about = max(100, (cut.left + 50) / 100 * 100)
+        return (cut.visible + "…\n\nAbout \(about) more characters. Skip it if you don't need it: long texts dilute memory." + cut.after,
+                TelegramInlineKeyboardMarkup(inlineKeyboard: [[TelegramInlineKeyboardButton(text: "Show more", callbackData: data)]]))
     }
 
     /// Versioned prefix: a keyboard left over from an older build decodes as
@@ -107,6 +120,9 @@ enum TelegramCommandMenu {
         case .openRouterPreset(let key):
             guard OpenRouterPresets.preset(forKey: key) != nil, isValidArgument(key) else { return nil }
             data = "\(dataPrefix):r:\(key)"
+        case .more(let left):
+            guard ConversationManager.continuationCount(String(left)) != nil else { return nil }
+            data = "\(dataPrefix):c:\(left)"
         }
         guard data.utf8.count <= maxDataBytes else { return nil }
         return data
@@ -130,6 +146,8 @@ enum TelegramCommandMenu {
         case ("r", 3):
             // Exactly three components and an allowlisted key.
             return OpenRouterPresets.preset(forKey: parts[2]) != nil ? .openRouterPreset(key: parts[2]) : nil
+        case ("c", 3):
+            return ConversationManager.continuationCount(parts[2]).map { .more(left: $0) }
         default:
             return nil
         }
@@ -144,6 +162,7 @@ enum TelegramCommandMenu {
         case .effort(_, let level): return "/effort \(level)"
         case .orProvider(_, let slug): return "/orprovider \(slug)"
         case .openRouterPreset(let key): return OpenRouterPresets.preset(forKey: key).map { "/model \($0.id)" }
+        case .more(let left): return "/continue \(left)"
         }
     }
 

@@ -31,7 +31,7 @@ import Foundation
 /// `/model`, `/effort`, `/orprovider` (`route_set`), `/subscription`
 /// (stage S9b), `/deleteuserdata`, `/importmind`, `/switchbot`,
 /// `/newassistant`, `/resumewatcher`, `/hide`, `/show`, `/status` (the
-/// `state` document), `/commands`, `/continue`, `/cachestats`, `/phones`
+/// `state` document), `/commands`, `/cachestats`, `/phones`
 /// (the `phones` section). Aliases (`/pulisci`, `/riavvia`, …) are not
 /// accepted: the app sends the canonical word.
 enum PhoneCommandTable {
@@ -43,6 +43,8 @@ enum PhoneCommandTable {
         case count(ClosedRange<Int>, words: [String])
         /// Free text of 1...n characters on one line (a name).
         case text(Int)
+        /// How many characters a cut answer says are left.
+        case left
     }
 
     struct Entry: Equatable {
@@ -57,6 +59,7 @@ enum PhoneCommandTable {
     static let onOff = Argument.word(["on", "off"])
 
     static let entries: [Entry] = [
+        Entry(command: "/continue", bare: false, argument: .left, control: "Chat › Show more, under a cut answer"),
         Entry(command: "/prune", bare: true, argument: nil, control: "Settings › Memory › Free up memory now"),
         Entry(command: "/keepsummaries", bare: true, argument: .count(1...50, words: ["all"]), control: "Settings › Memory › Recent tasks kept in detail"),
         Entry(command: "/prunebackground", bare: true, argument: onOff, control: "Settings › Memory › Tidy up in the background"),
@@ -133,6 +136,8 @@ enum PhoneCommandTable {
             guard argument.range(of: #"^[1-9][0-9]*$"#, options: .regularExpression) != nil, argument.count <= 3,
                   let value = Int(argument), range.contains(value) else { return .refused(badArgument) }
             return .accepted("\(word) \(value)")
+        case .left:
+            return ConversationManager.continuationCount(argument) != nil ? .accepted("\(word) \(argument)") : .refused(badArgument)
         case .text(let maximum):
             guard argument.count <= maximum else { return .refused(badArgument) }
             return .accepted("\(word) \(argument)")

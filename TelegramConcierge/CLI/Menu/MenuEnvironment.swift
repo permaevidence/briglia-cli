@@ -98,6 +98,9 @@ struct MenuSnapshot: Equatable {
     var agentMailCLIInstalled = false
     // This computer
     var fdaGranted = true           // macOS only
+    /// The Briglia app runs the assistant (or opened this page while it is
+    /// off): the access is the app's, and Telegram is one way among others.
+    var underApp = false
     var terminalApp = "your terminal"
     var keepAwakeOK = true
     var keepAwakeSummary = ""
@@ -211,6 +214,9 @@ struct MenuEnvironment {
     /// Whether a browser on THIS machine can complete the ChatGPT callback
     /// (a desktop session, not SSH). Decides which sign-in option is first.
     var browserLikely: Bool = MenuEnvironment.defaultBrowserLikely()
+    /// The Briglia app's own access to files, on a page the app opened in
+    /// Terminal while the assistant is off. nil: not such a page.
+    var appAccess: () -> Bool? = { MenuAppAccess.full() }
     /// The page has no Start and Stop, and says where they are.
     var otherAssistant = MenuChild.ofAnother
     /// First guess for the page language ("it" or "en"); the page's flag
@@ -444,11 +450,13 @@ struct MenuEnvironment {
         s.agentMailCLIInstalled = AgentMailService.agentMailBrokerInstalled()
         s.setupComplete = SetupWizard.setupComplete()
         #if os(macOS)
-        s.fdaGranted = PermissionsService.fullDiskAccessGranted()
+        let app = MenuAppAccess.full()
+        s.underApp = HostContext.isHosted || app != nil
+        s.fdaGranted = app ?? PermissionsService.fullDiskAccessGranted()
         // Under the Briglia app (host contract) the access belongs to that
         // app: the user must find "Briglia" in System Settings, not a
         // terminal program.
-        s.terminalApp = HostContext.isHosted ? "Briglia" : QuickSetupEvidence.terminalAppName()
+        s.terminalApp = s.underApp ? "Briglia" : QuickSetupEvidence.terminalAppName()
         s.keepAwakeOK = true
         s.keepAwakeSummary = "Briglia keeps this Mac awake while it runs (a closed lid or a manual sleep still stops it)"
         #else

@@ -146,7 +146,8 @@ class Fake:
             if i == "openai" and req:
                 return "OpenAI key"
             return TITLES_IT.get(i, t) if self.lang == "it" else t
-        steps = [{"id": i, "title": title(i, t), "required": req if i == "openai" else r, "done": self.done(i), "summary": ""} for i, t, r in TITLES]
+        app = getattr(self, "from_app", False)   # opened by the Briglia app while Briglia is off
+        steps = [{"id": i, "title": title(i, t), "required": req if i == "openai" else r and not (app and i == "telegram"), "done": self.done(i), "summary": ""} for i, t, r in TITLES]
         provs = {k: dict(v, active=(self.active() == k)) for k, v in self.providers.items()}
         provs["chatgpt"] = {"configured": self.chatgpt["state"] == "signed_in", "active": self.active() == "chatgpt", "model": self.chatgpt["model"],
                             "model_label": [m["label"] for m in MODELS if m["id"] == self.chatgpt["model"]][0], "effort": self.chatgpt["effort"],
@@ -181,7 +182,7 @@ class Fake:
         return {"platform": self.platform, "lang": self.lang, "complete": all(s["done"] for s in steps if s["required"]), "steps": steps, "name": self.name,
                 "chatgpt": c, "ai": ai, "telegram": self.telegram, "keys": self.keys, "web": self.web, "email": self.email, "computer": self.computer,
                 "tools": self.tools, "busy": None, "service_was_running": getattr(self, "service_was_running", False), "running": getattr(self, "running", False), "run_mode": getattr(self, "run_mode", None), "browser_likely": True, "closing": self.closing,
-                "startup": getattr(self, "startup", None)}
+                "startup": getattr(self, "startup", None), "from_app": app}
 
     def act(self, body):
         a = body.get("action")
@@ -1345,6 +1346,40 @@ def main():
               lead == "Covered by your OpenRouter key: with it Briglia reads web pages (with GPT-6 Luna) — no other key needed.", lead)
         check("routes: no page errors", not errors, errors)
         ctx.close()
+
+        # Opened by the Briglia app while Briglia is off: the app's own access, no Start here, Telegram only if wanted.
+        for lang, dark in (("en", False), ("it", True)):
+            fa = Fake()
+            fa.lang, fa.name, fa.from_app = lang, "Sofia", True
+            fa.computer.update({"terminal_app": "Briglia", "for_app": True})
+            fa.tools.update({"complete": True, "missing": []})
+            fa.providers["openrouter"].update({"configured": True, "key": "sk-or…0005", "model": "deepseek/deepseek-v4.1-flash-1017",
+                                               "model_label": "DeepSeek V4.1 Flash 1017"})
+            fa.use("openrouter")
+            ctx, page, errors = session(fa, dark=dark)
+            page.wait_for_selector("#steps")
+            check("from the app (%s): no Start while something is missing" % lang, not page.is_visible("#power-start"))
+            check("from the app (%s): the way back is the app" % lang, "briglia menu" not in page.inner_text("#side-note"),
+                  page.inner_text("#side-note"))
+            page.click("#steps button:has-text('%s')" % ("Questo computer" if lang == "it" else "This computer"))
+            page.wait_for_timeout(300)
+            text = page.inner_text("body")
+            check("from the app (%s): the step asks for the app's access, not Terminal's" % lang, "Briglia" in text and "Terminal" not in text, text[:600])
+            shot(page, "app-computer-" + lang)
+            fa.computer["fda"] = True
+            page.wait_for_function("() => document.querySelector('#m-left') && /All set|Tutto pronto/.test(document.querySelector('#m-left').textContent)", timeout=15000)
+            check("from the app (%s): complete without Telegram" % lang, True)
+            page.reload()
+            page.wait_for_selector("#steps")
+            page.wait_for_timeout(300)
+            check("from the app (%s): no Start when all is done, the strip names the app" % lang,
+                  not page.is_visible("#power-start") and page.is_visible("#power-in-app"))
+            text = page.inner_text("body")
+            check("from the app (%s): nothing speaks of Terminal, of Start or of closing the page first" % lang,
+                  not any(x in text for x in ("Terminal", "top right", "in alto a destra", "can’t run while", "non può funzionare mentre")), text[:900])
+            shot(page, "app-settings-" + lang)
+            check("from the app (%s): no page errors" % lang, not errors, errors)
+            ctx.close()
         browser.close()
     server.shutdown()
     print("\nmenu browser test: " + ("all checks passed" if not FAILS else "%d FAILED" % len(FAILS)))

@@ -152,6 +152,7 @@ extension UpdateNoticeSelftest {
         await serviceLaunch(t)
         serviceTrustFloor(t)
         await serviceBasics(t)
+        await serviceRetries(t)
         await serviceOff(t)
         await serviceRaces(t)
         await serviceStorageFailure(t)
@@ -179,17 +180,65 @@ extension UpdateNoticeSelftest {
         net.fail = Boom()
         net.now = net.now.addingTimeInterval(6 * hour + 60)
         await svc.tick(); await svc.tick()
-        t.check("service: failures are silent and do not increase the request rate", net.fetches == 2 && net.sends.count == 1)
+        t.check("service: a failure is silent and not tried again at once", net.fetches == 2 && net.sends.count == 1)
         t.check("service: failure recorded for status", UpdateNoticeStore.snapshot(p).1?.lastCheckProblem == "network down")
         // Restart: a new service on the same files.
         net.fail = nil
         let again = service(p, net)
         again.start(tickNanoseconds: 3_600_000_000_000)
         again.stop()
-        net.now = net.now.addingTimeInterval(301)
+        net.manifests = [verifiedManifest(131)]
         await again.tick()
-        t.check("service: restart → no repeat, no storm (startup check suppressed by lastAttempt < 1 h)",
-                net.fetches == 2 && net.sends.count == 1)
+        t.check("service: restart → no repeat, no check at once", net.fetches == 2 && net.sends.count == 1)
+        net.now = net.now.addingTimeInterval(301)
+        await again.tick(); await again.tick()
+        t.check("service: the failed check is tried again once after a restart too", net.fetches == 3 && net.sends.count == 1)
+    }
+
+    /// A failed check is tried again soon, and one that works goes back to every 6 hours.
+    @MainActor
+    static func serviceRetries(_ t: Tally) async {
+        let p = tempPaths("retry"); defer { cleanup(p) }
+        let net = FakeNet()
+        net.fail = Boom()
+        let svc = service(p, net)
+        net.now = t0.addingTimeInterval(301)
+        await svc.tick()
+        var seen: [Int] = []
+        for wait in [300, 900, 3600, 3600] as [TimeInterval] {
+            net.now = net.now.addingTimeInterval(wait - 1)
+            await svc.tick()
+            seen.append(net.fetches)
+            net.now = net.now.addingTimeInterval(1)
+            await svc.tick(); await svc.tick()
+            seen.append(net.fetches)
+        }
+        t.check("service: tried again after 5, 15 and 60 min, then every hour, each time once", seen == [1, 2, 2, 3, 3, 4, 4, 5], "\(seen)")
+        let offline = UpdateNoticeStore.snapshot(p).1
+        t.check("service: no answer is recorded as offline", offline?.lastCheckOffline == true)
+        net.fail = ReleaseVerifyError.badSignature
+        net.now = net.now.addingTimeInterval(3600)
+        await svc.tick()
+        t.check("service: a refused answer is not offline", UpdateNoticeStore.snapshot(p).1?.lastCheckOffline == false)
+        t.check("service: a refused answer takes the place of what was found", UpdateNoticeStore.snapshot(p).1?.upgradeObservation?.check == "failed")
+        net.fail = nil
+        net.manifests = [verifiedManifest(131), verifiedManifest(131)]
+        net.now = net.now.addingTimeInterval(3600)
+        await svc.tick()
+        let worked = UpdateNoticeStore.snapshot(p).1
+        net.now = net.now.addingTimeInterval(6 * hour - 1)
+        await svc.tick()
+        t.check("service: once a check works the next one is 6 h later",
+                net.fetches == 7 && worked?.failedChecks == nil && worked?.lastCheckProblem == nil && worked?.lastCheckOffline == nil,
+                "\(net.fetches)")
+        // Off wins over a retry that is due.
+        net.fail = Boom()
+        net.now = net.now.addingTimeInterval(1)
+        await svc.tick()
+        try? UpdateNoticeStore.setEnabled(false, paths: p, now: net.now)
+        net.now = net.now.addingTimeInterval(day)
+        await svc.tick()
+        t.check("service: no retry once the checks are off", net.fetches == 8, "\(net.fetches)")
     }
 
     /// Round-1 R1: started through the production owner by a function that

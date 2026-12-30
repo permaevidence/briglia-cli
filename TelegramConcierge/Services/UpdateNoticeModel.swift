@@ -13,10 +13,14 @@ struct UpdateNoticeState: Codable, Equatable {
     // Checker fields (§5.1)
     var lastAttempt: Date?
     var lastSuccess: Date?
-    /// When the next regular check is due (6 h ± 30 min after `lastAttempt`).
+    /// When the next check is due: 6 h ± 30 min after `lastAttempt`, sooner after a failed one (`UpdateNotice.failedCheckRetries`).
     var nextCheckAt: Date?
     /// Short reason of the last failed check (status only).
     var lastCheckProblem: String?
+    /// That check got no answer at all, so it says nothing about what an earlier one found.
+    var lastCheckOffline: Bool?
+    /// Failed checks in a row (nil: the last one worked).
+    var failedChecks: Int?
     // Latest verified platform facts for intent admission (never used for notice decisions).
     var upgradeObservation: UpgradeObservation?
 

@@ -125,12 +125,14 @@ extension ConversationManager {
             let delta = KeychainHelper.openRouterSpendSnapshot().today - before
             try T.check(abs(delta - 0.4) < 1e-9, "SBL10 past-turn prune summary attempts are charged (delta \(delta))")
         }
-        // An oversized newest historical turn takes the bounded builder; its
+        // A summary request refused as too long takes the bounded builder; its
         // rejected replies are retried once, then fall back as before.
         func oversized(_ script: [String]) async throws -> String? {
             try await activeTestSeed(); server.clear()
-            T.pruneScript = []; T.summaryScript = script; T.summaryRequests = 0
-            defer { T.summaryScript = [] }
+            let refusal = "{\"error\":{\"message\":\"Input is too long\",\"code\":\"context_length_exceeded\"}}"
+            T.pruneScript = [refusal]; T.pruneRequests = 0; T.summaryScript = script; T.summaryRequests = 0
+            server.script([refusal] + script, statuses: [400] + script.map { _ in 200 })
+            defer { T.summaryScript = []; T.pruneScript = [] }
             let giant = ToolInteraction(assistantMessage: AssistantToolCallMessage(content: "legacy work", toolCalls: [
                 ToolCall(id: "giant-legacy", type: "function", function: FunctionCall(name: "read_file", arguments: "{}"))
             ]), results: [ToolResultMessage(toolCallId: "giant-legacy", content: "GIANT_EXACT")], measuredTokenCost: 300000)
@@ -146,12 +148,12 @@ extension ConversationManager {
         }
         let bad = try T.summaryBody(protocol: wire, text: "GIANT_PARTIAL", cut: true)
         let retried = try await oversized([bad, try T.summaryBody(protocol: wire, text: "GIANT_EXACT retained after retry.")])
-        try T.check(retried?.contains("GIANT_EXACT retained after retry.") == true && T.summaryRequests == 2,
-            "SBL11 oversized historical summary retried once before any fallback" + tag)
+        try T.check(retried?.contains("GIANT_EXACT retained after retry.") == true && T.summaryRequests == 2 && T.pruneRequests == 1,
+            "SBL11 summary in parts after a refused request retried once before any fallback" + tag)
         let fellBack = try await oversized([bad, bad])
         try T.check(fellBack?.contains("[Fallback prune summary]") == true && fellBack?.contains("GIANT_PARTIAL") == false
                     && T.summaryRequests == 2,
-            "SBL12 oversized historical summary: two rejected replies fall back as before" + tag)
+            "SBL12 summary in parts after a refused request: two rejected replies fall back as before" + tag)
         try await activeTestPruneRefusalRetry(server: server, wire: wire)
     }
 

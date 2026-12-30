@@ -519,10 +519,12 @@ extension ConversationManager {
                 if backgroundPruneJob != nil {
                     _ = try await backgroundPruneAdmit(runId: salvageRunId, requestKey: "round\(round)", execution: responsesExecution,
                         admitted: {
-                            try await self.backgroundPruneRequestEstimate(
-                                projected: try self.backgroundPruneProjection(messagesForLLM, runId: salvageRunId, limit: roundLimit).messages, rounds: toolInteractions,
+                            try await self.backgroundPruneAdmissionEstimate(
+                                view: try self.backgroundPruneProjection(messagesForLLM, runId: salvageRunId, limit: roundLimit), rounds: toolInteractions,
+                                previousScope: previousPromptScope, runId: salvageRunId,
                                 tools: toolsForRound, calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
-                                totalChunks: totalChunkCount, date: systemPromptDate, deferred: deferredSummaries, persona: turnPersona)
+                                totalChunks: totalChunkCount, date: systemPromptDate, deferred: deferredSummaries, persona: turnPersona,
+                                currentUserMessageId: currentUserMessageId)
                         },
                         liveRounds: { toolInteractions },
                         afterApply: { bgPruneReplacements in
@@ -1315,10 +1317,11 @@ extension ConversationManager {
                 if backgroundPruneJob != nil {
                     _ = try await backgroundPruneAdmit(runId: salvageRunId, requestKey: backgroundPruneFinalRequestKey(runId: salvageRunId), execution: responsesExecution,
                         admitted: {
-                            try await self.backgroundPruneFinalEstimate(history: finalHistory, rounds: finalForceInteractions,
+                            try await self.backgroundPruneAdmissionEstimate(view: finalComposition, rounds: finalForceInteractions,
+                                previousScope: previousPromptScope, runId: salvageRunId,
                                 tools: lastToolsForRound, calendar: calendarContext, email: emailContext, summaries: chunkSummaries,
                                 totalChunks: totalChunkCount, date: systemPromptDate, deferred: lastDeferredSummaries,
-                                persona: turnPersona, tail: tail)
+                                persona: turnPersona, currentUserMessageId: currentUserMessageId, tail: tail)
                         },
                         liveRounds: { toolInteractions },
                         afterApply: { bgPruneReplacements in

@@ -145,8 +145,23 @@ extension UpdateNoticeSelftest {
         var failing = fresh
         UpdateNotice.scheduleNextCheck(&failing, now: t0, jitter: 99_999)
         t.check("1 jitter clamped to ±30 min", failing.nextCheckAt == t0.addingTimeInterval(6 * hour + 1800))
-        t.check("1 persistent failures do not shorten the interval (not due before 6 h)",
+        t.check("1 a check that never reported back is not due before 6 h",
                 !UpdateNotice.checkDue(failing, now: t0.addingTimeInterval(5 * hour)) && UpdateNotice.checkDue(failing, now: t0.addingTimeInterval(7 * hour)))
+        var waits: [TimeInterval] = []
+        for i in 0..<5 {
+            let at = t0.addingTimeInterval(Double(i) * day)
+            UpdateNotice.checkFailed(&failing, "down", offline: true, now: at)
+            waits.append(failing.nextCheckAt?.timeIntervalSince(at) ?? -1)
+        }
+        t.check("1 failed checks are tried again after 5, 15 and 60 min, then every hour", waits == [300, 900, 3600, 3600, 3600], "\(waits)")
+        UpdateNotice.checkWorked(&failing, now: t0)
+        UpdateNotice.checkFailed(&failing, "down", offline: true, now: t0)
+        t.check("1 a check that worked starts the count again", failing.nextCheckAt == t0.addingTimeInterval(300))
+        UpdateNotice.checkSoon(&failing, now: t0.addingTimeInterval(60))
+        t.check("1 a failed Check now never puts the next check off", failing.nextCheckAt == t0.addingTimeInterval(300))
+        UpdateNotice.scheduleNextCheck(&failing, now: t0, jitter: 0)
+        UpdateNotice.checkSoon(&failing, now: t0.addingTimeInterval(60))
+        t.check("1 a failed Check now brings the next check forward", failing.nextCheckAt == t0.addingTimeInterval(360))
         var noBuild = World(installed: 130)
         _ = noBuild.observe(131, hasBuild: false)
         t.check("1 no build for this platform → no message, 'no build' line",

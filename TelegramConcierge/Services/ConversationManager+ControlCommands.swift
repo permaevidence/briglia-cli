@@ -79,6 +79,10 @@ extension ConversationManager {
                 id: query.id, text: "This menu is no longer valid — send the command again.", showAlert: false)
             return
         }
+        if case .more(let left) = action {
+            await continueFromButton(left, query: query, message: menuMessage, telegramUpdateId: telegramUpdateId)
+            return
+        }
         guard let commandText = TelegramCommandMenu.commandText(for: action) else {
             try? await telegramService.answerCallbackQuery(id: query.id)
             await freezeMenu(menuMessage, note: "Send /model <model-id> to use a model that isn't listed.")
@@ -116,6 +120,23 @@ extension ConversationManager {
         _ = await handleControlCommandIfNeeded(commandText, telegramUpdateId: telegramUpdateId)
     }
 
+    /// "Show more" under a cut answer. The answer keeps its text; only the
+    /// button goes, once it was used or stands for nothing any more.
+    private func continueFromButton(_ left: Int, query: TelegramCallbackQuery, message: TelegramMessage, telegramUpdateId: Int?) async {
+        guard continuationIsCurrent(left) else {
+            try? await telegramService.answerCallbackQuery(id: query.id, text: Self.continuationIsOver, showAlert: false)
+            try? await telegramService.removeButtons(chatId: message.chat.id, messageId: message.messageId)
+            return
+        }
+        guard activeRunId == nil, activeProcessingTask == nil, !browserSettingsMutation else {
+            try? await telegramService.answerCallbackQuery(id: query.id, text: "Still working. Tap again when the answer is there.", showAlert: false)
+            return
+        }
+        try? await telegramService.answerCallbackQuery(id: query.id)
+        try? await telegramService.removeButtons(chatId: message.chat.id, messageId: message.messageId)
+        _ = await handleControlCommandIfNeeded("/continue \(left)", telegramUpdateId: telegramUpdateId)
+    }
+
     /// The runtime main-model slot of the active provider (the value /model
     /// shows and changes).
     func currentMainModel() -> String {
@@ -138,6 +159,8 @@ extension ConversationManager {
             return ProviderServers.staleProviderTap(value)
         case .modelTyped:
             return nil
+        case .more(let left):
+            return continuationIsCurrent(left) ? nil : Self.continuationIsOver
         case .model(let profile, _):
             guard active?.rawValue != profile else { return nil }
             let builtFor = ProviderProfiles.Profile(rawValue: profile)?.displayName ?? profile
@@ -394,7 +417,7 @@ extension ConversationManager {
             try? await sendText(list)
             return true
         case .continua, .continue:
-            await sendPendingContinuationChunk()
+            await sendPendingContinuationChunk(expecting: Self.continuationCount(commandArgument(from: text) ?? ""))
             return true
         case .model:
             await handleModelCommand(argument: commandArgument(from: text))

@@ -114,11 +114,11 @@ struct BlossomClient: Sendable {
         return (200...299).contains(response.status) || response.status == 404 || response.status == 410
     }
 
-    /// The default file hosts (plan §1.3: the four that accepted encrypted
-    /// uploads from a fresh key on 2026-11-13). Data, not a promise.
+    /// The default file hosts (plan §1.3): those that accepted encrypted
+    /// uploads from a fresh key on 2026-12-29. Data, not a promise. A fourth
+    /// one takes only pictures, sound and video by now.
     static let defaultHosts = [
         "https://nostr.download",
-        "https://blossom.yakihonne.com",
         "https://blossom.data.haus",
         "https://blossom.ditto.pub",
     ]

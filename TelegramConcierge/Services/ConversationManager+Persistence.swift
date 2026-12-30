@@ -1931,6 +1931,31 @@ extension ConversationManager {
         "\n\n[MESSAGE TRUNCATED — \(remainingUTF16) more characters. Send /continue to receive the next part.]"
     }
 
+    /// How much the notice at the end of a cut answer says is left (nil: no
+    /// cut answer) and the text before the notice. The apps read the same
+    /// notice; its wording is part of what they understand.
+    nonisolated static func cutAnswer(_ text: String) -> (visible: String, left: Int, after: String)? {
+        guard let start = text.range(of: "\n\n[MESSAGE TRUNCATED — ", options: .backwards),
+              let end = text.range(of: " more characters. Send /continue to receive the next part.]", range: start.upperBound..<text.endIndex) else { return nil }
+        let after = String(text[end.upperBound...])
+        guard after.isEmpty || after == PhoneDelivery.fallbackText(""), let left = continuationCount(String(text[start.upperBound..<end.lowerBound])) else { return nil }
+        return (String(text[..<start.lowerBound]), left, after)
+    }
+
+    /// The argument of `/continue <characters left>`, as a button sends it.
+    nonisolated static func continuationCount(_ value: String) -> Int? {
+        guard (1...9).contains(value.utf8.count), value.utf8.allSatisfy({ (48...57).contains($0) }), value.first != "0" else { return nil }
+        return Int(value)
+    }
+
+    /// Whether a button made for `left` remaining characters still stands
+    /// for the kept rest. A second tap finds a smaller rest, or none.
+    func continuationIsCurrent(_ left: Int) -> Bool {
+        pendingContinuationText?.utf16.count == left
+    }
+
+    nonisolated static let continuationIsOver = "The rest of that answer is no longer kept."
+
     /// Split a string so the head's UTF-16 length fits within `limit`
     /// (Telegram counts message length in UTF-16 code units), never breaking
     /// inside a grapheme cluster. Returns nil rest when everything fits.
@@ -1967,9 +1992,21 @@ extension ConversationManager {
     /// Deliver the next chunk of a truncated reply. The chunk is appended to
     /// history as its own assistant message so history always mirrors exactly
     /// what reached the user's chat — never the undelivered tail.
-    func sendPendingContinuationChunk() async {
+    ///
+    /// `expecting` is a button's count of what is left: another rest, or
+    /// none, is not sent. A phone gets the part as an ordinary chat message
+    /// (kept, resent and shown on every paired phone like any answer); its
+    /// request itself is answered without lines.
+    func sendPendingContinuationChunk(expecting left: Int? = nil) async {
+        let phone = Self.commandCapture?.upgradePhone
         guard activeRunId == nil else {
+            if phone != nil { Self.phoneUpgradeCode("busy") }
             try? await sendText("⏳ I'm still working on a task — send /continue again once it finishes.")
+            return
+        }
+        if let left, !continuationIsCurrent(left) {
+            if phone != nil { Self.phoneUpgradeCode("superseded") }
+            try? await sendText(Self.continuationIsOver)
             return
         }
         guard let remainder = pendingContinuationText, !remainder.isEmpty else {
@@ -1991,7 +2028,11 @@ extension ConversationManager {
         }
         messages.append(Message(role: .assistant, content: visible))
         saveConversation()
-        try? await sendText(visible)
+        if let phone {
+            await PhoneDelivery.$answeringPhone.withValue(true) { try? await sendText(visible, to: phone.address) }
+        } else {
+            try? await sendText(visible)
+        }
     }
     
     // MARK: - Image Access (for UI)

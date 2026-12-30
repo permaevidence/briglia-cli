@@ -121,6 +121,7 @@ extension PhoneManagerLab {
         await sgStateRead(manager, phone, telegram)
         await sgTable(manager, phone)
         await sgRuns(manager, phone)
+        await sgShowMore(manager, phone, telegram)
         await sgLaterStop(manager, phone)
         await sgStopTurn(manager, phone, telegram)
         await sgUpgrade(manager, phone, prior: previous)
@@ -378,7 +379,7 @@ extension PhoneManagerLab {
                          "/more5", "/more10", "/transcribe_local", "/transcribe_openai", "/upgrade", "/upgrade cancel", "/upgrade status", "/upgrade check",
                          "/upgrade all 0123456789abcdef", "/upgrade cancel 0123456789abcdef0123456789abcdef", "/upgradecheck off",
                          "/restart", "/setname Ann", "/assistantname Bree", "/board", "/exportmind", "/exportmind lite", "/rotateaffinity",
-                         "/unpair iPhone"]
+                         "/unpair iPhone", "/continue 5150"]
         let notReachable = reachable.filter { PhoneCommandTable.check($0) != .accepted($0) }
         log.check("SG4 every command `UI_COVERAGE.md` maps to an app control is in the phone's table, with the arguments its control sends",
                   notReachable.isEmpty, "not reachable: \(notReachable)")
@@ -389,7 +390,7 @@ extension PhoneManagerLab {
             ("/pulisci", "unknown_command"), ("hello there", "unknown_command"), ("/KEEPSUMMARIES 5", "unknown_command"),
             ("/spend accept-unknown", "bad_argument"), ("/prune nosnapshot", "bad_argument"), ("/freesearch reset", "bad_argument"),
             ("/keepsummaries 0", "bad_argument"), ("/keepsummaries 51", "bad_argument"), ("/restart now", "bad_argument"),
-            ("/unpair", "bad_argument"), ("/keepsummaries  5", "bad_argument"), ("/upgradecheck maybe", "bad_argument"),
+            ("/unpair", "bad_argument"), ("/continue", "bad_argument"), ("/continue 0", "bad_argument"), ("/continue next", "bad_argument"), ("/keepsummaries  5", "bad_argument"), ("/upgradecheck maybe", "bad_argument"),
             ("/upgrade all", "bad_argument"), ("/upgrade all 0123456789abcdeg", "bad_argument"),
             ("/upgrade cancel 1234", "bad_argument"), ("/upgrade get 0123456789abcdef0123456789abcdef", "bad_argument"),
         ]

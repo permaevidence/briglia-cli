@@ -209,6 +209,7 @@ body { min-height: 100vh; }
 .power .pbtn.stop { background: var(--warn-soft); color: var(--warn); }
 .power .pbtn.go { background: var(--accent); color: var(--on-accent); }
 .power .pbtn:disabled { opacity: .55; cursor: default; }
+.power .inapp { padding: 5px 10px 5px 0; }
 .power .pbtn.plain { background: transparent; color: var(--muted); }
 .langbtn { font: inherit; font-size: 13px; font-weight: 700; color: var(--muted); background: transparent; border: 0; border-radius: 999px; padding: 5px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
 .langbtn.on { background: var(--accent-soft); color: var(--accent); }

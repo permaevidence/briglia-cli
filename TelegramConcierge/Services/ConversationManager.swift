@@ -202,6 +202,10 @@ class ConversationManager: ObservableObject {
     // state with inert initial values; read only behind backgroundPruneEngaged.
     var backgroundPruneJob: BackgroundPruneJob? = nil { didSet { UpgradeWork.shared.changed() } }
     var backgroundPruneFallbackDue: Bool = false
+    /// The last boundary that found its request over the maximum (gone with
+    /// any reduction), and that size while R's inline prune runs for it.
+    var backgroundPruneOverMaximum: (runId: UUID, key: String, total: Int)? = nil
+    var backgroundPruneInlineSize: (runId: UUID, total: Int)? = nil
     var backgroundPruneGeneration: UInt64 = 0
     var backgroundPrunePendingOff: Bool = false
     var backgroundPruneObservedBounds: [String: Int] = [:]

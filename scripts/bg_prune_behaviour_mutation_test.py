@@ -70,6 +70,7 @@ BREAKS = [
     ("T0 apply without token resets (apply and T0 resets both removed)", "freeze",
      [('''        lastPromptTokens = nil
         lastCompletionTokens = nil
+        backgroundPruneOverMaximum = nil
         bgPruneLog("bgprune.applied", "\\(replacements.count) message(s) rewritten")''',
        '''        bgPruneLog("bgprune.applied", "\\(replacements.count) message(s) rewritten")'''),
       ('''        if result.outcome == .applied {
@@ -161,6 +162,53 @@ BREAKS = [
                         resend: {
                             prevRoundPromptTokens = nil; self.lastPromptTokens = nil; previousPromptScope = nil
                             return try await bgPruneFinalSend()'''),
+    # 0.2.89: only the full context decides; parts only after a refusal.
+    ("the size of one turn stops the work again", "one-summary",
+     '''        // Only the full context counts, and it is below the ceiling here: the''',
+     '''        if let newest = source.lastIndex(where: { !$0.toolInteractions.isEmpty }),
+           plan.affectedIndices.contains(newest),
+           source[newest].toolInteractions.reduce(0, { $0 + ActiveTurnBudget.round($1) }) > ActiveTurnBudget(maximum: limits.maximum).inputCeiling {
+            return ineligible("oversized")
+        }
+        // Only the full context counts, and it is below the ceiling here: the'''),
+    ("a refused background request ends in the compact log", "one-summary",
+     '''            if BackgroundPruneErrors.isEligibleInBand(error),
+               !pruneSummaryRounds(''',
+     '''            if false, BackgroundPruneErrors.isEligibleInBand(error),
+               !pruneSummaryRounds('''),
+    ("a refused inline request gets no parts", "one-summary",
+     '''            if BackgroundPruneErrors.isEligibleInBand(error), !rounds.isEmpty {''',
+     '''            if false, BackgroundPruneErrors.isEligibleInBand(error), !rounds.isEmpty {'''),
+    ("the allowances make the turn wait for its own summary", "one-summary",
+     '''        let isLMStudio = currentProviderIsLMStudio()
+        var total = tail.isEmpty ? 0 : ActiveTurnBudget.text(tail)''',
+     '''        let isLMStudio = currentProviderIsLMStudio()
+        if rounds.count >= 0 { return try await request(view.messages, rounds).tokens }
+        var total = tail.isEmpty ? 0 : ActiveTurnBudget.text(tail)'''),
+    ("parts after any refusal", "one-summary",
+     '''            if BackgroundPruneErrors.isEligibleInBand(error),
+               !pruneSummaryRounds(''',
+     '''            if error is OpenRouterError,
+               !pruneSummaryRounds('''),
+    ("recovery without the refused size", "one-summary",
+     '''            backgroundPruneInlineSize = (runId, boundary.total)''',
+     '''            _ = boundary.total'''),
+    ("the old size survives an applied summary", "one-summary",
+     '''        lastCompletionTokens = nil
+        backgroundPruneOverMaximum = nil
+''',
+     '''        lastCompletionTokens = nil
+'''),
+    ("a first request trusts an old measurement alone", "one-summary",
+     '''            measured = max(measured, try await fresh())''',
+     '''            _ = try await fresh()'''),
+    ("a refused retry is asked again", "one-summary",
+     '''                            if isCancellation(error) { return .cancelled }
+                            if !rejectThrownReply(error, "retry \\(attempt) after tool refusal") {
+                                // Too long: asking again changes nothing, the handler below does.
+                                if BackgroundPruneErrors.isEligibleInBand(error) { throw error }''',
+     '''                            if isCancellation(error) { return .cancelled }
+                            if !rejectThrownReply(error, "retry \\(attempt) after tool refusal") {'''),
 ]
 
 
@@ -173,6 +221,15 @@ EXPECT = {
     "apply without its evidence gate": "§8.3 evidence gate (ON)",
     "forced-final convergence rebuild dropping the refusal suffix":
         "B4b(i) suffix after both rebuilds",
+    "the size of one turn stops the work again": "never stops the work",
+    "a refused background request ends in the compact log": "OS3 a refused background request",
+    "a refused inline request gets no parts": "OS3 the next message summarizes in parts",
+    "the allowances make the turn wait for its own summary": "OS1 no request waited",
+    "parts after any refusal": "OS4 another refusal",
+    "recovery without the refused size": "OS5 both requests refused",
+    "the old size survives an applied summary": "OS9 an unrelated refusal",
+    "a first request trusts an old measurement alone": "OS6 a first request",
+    "a refused retry is asked again": "OS7 a refused retry in the background",
 }
 
 
@@ -213,8 +270,21 @@ def main():
     caught = 0
     total = 0
     try:
+        # A section that fails without a break would make every break in it
+        # look caught.
+        chosen = [b for b in BREAKS if not args.only or args.only in b[0] or args.only == b[1]]
+        ok, log = build()
+        if not ok:
+            print(f"✖ clean build failed\n{log}")
+            return 1
+        for section in sorted({b[1] for b in chosen}):
+            code, failed, seconds = run_section(section, 300 if section in ("release3", "one-summary") else 150)
+            if code != 0:
+                print(f"✖ section {section} fails without a break: {failed[:3] or code}")
+                return 1
+            print(f"✔ section {section} passes without a break ({seconds:.0f}s)")
         for label, section, old, new in BREAKS:
-            if args.only and args.only not in label:
+            if args.only and args.only not in label and args.only != section:
                 continue
             total += 1
             pairs = old if isinstance(old, list) else [(old, new)]
@@ -228,7 +298,7 @@ def main():
             if not ok:
                 print(f"✖ {label}: mutated build failed\n{log}")
                 continue
-            code, failed, seconds = run_section(section, 300 if section == "release3" else 150)
+            code, failed, seconds = run_section(section, 300 if section in ("release3", "one-summary") else 150)
             want = EXPECT.get(label)
             if code != 0 and want and not any(want in f for f in failed):
                 print(f"✖ break caught for the wrong reason: {label} [{section}] — expected a failed "

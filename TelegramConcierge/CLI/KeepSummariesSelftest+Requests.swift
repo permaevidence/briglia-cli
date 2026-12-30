@@ -104,33 +104,58 @@ extension RetentionHarness {
 
         // K15: N = all over a budget-exceeding history: the pre-request prune
         // sees the composed full view (it prunes), and the request still
-        // shows every summary in full (no automatic override of N).
+        // shows every summary in full (no automatic override of N). Inline
+        // (`/prunebackground off`) the request waits for the prune. In the
+        // background (the default) it goes out at once, however large the one
+        // turn is (0.2.89), and the next turn applies the summary.
         try KeychainHelper.save(key: KeychainHelper.maxContextTokensKey, value: "40000")
         try KeychainHelper.save(key: KeychainHelper.targetContextTokensKey, value: "20000")
         defer {
             try? KeychainHelper.delete(key: KeychainHelper.maxContextTokensKey)
             try? KeychainHelper.delete(key: KeychainHelper.targetContextTokensKey)
+            UserDefaults.standard.removeObject(forKey: ConversationManager.backgroundPruneDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: KeepSummariesSetting.defaultsKey)
+            server.router = nil
         }
-        manager = try await freshStubbed(6) { history in
-            var turn = self.toolTurn("HEAVY", at: self.at(2026, 9, 29, 10, 0), issued: [self.at(2026, 9, 29, 9, 30)])
-            turn.toolInteractions[0].results[0].content = String(repeating: "HEAVY OUTPUT ", count: 16_000)
-            history.append(turn)
+        // Longer than the start of a result that the compact log keeps.
+        let heavyText = String(repeating: "HEAVY OUTPUT ", count: 100)
+        for backgroundOn in [false, true] {
+            manager = try await freshStubbed(6) { history in
+                var turn = self.toolTurn("HEAVY", at: self.at(2026, 9, 29, 10, 0), issued: [self.at(2026, 9, 29, 9, 30)])
+                turn.toolInteractions[0].results[0].content = String(repeating: "HEAVY OUTPUT ", count: 16_000)
+                history.append(turn)
+            }
+            UserDefaults.standard.set(backgroundOn, forKey: ConversationManager.backgroundPruneDefaultsKey)
+            KeepSummariesSetting.store(.all)
+            server.router = { request in
+                let text = String(decoding: request.body, as: UTF8.self)
+                return (text.contains("[PRUNE SUMMARY") ? RetentionHarness.chat("PRESSURE_SUMMARY", prompt: 50) : RetentionHarness.chat("ok", prompt: 1_000), 0)
+            }
+            func heavyPruned() -> Bool { message(manager._testMessages, "REPLY_HEAVY")?.toolInteractions.isEmpty == true }
+            server.clear()
+            await runTurn(manager, "over budget with all")
+            let requests = server.completeRequests.count
+            let main = mainBodies().last ?? ""
+            guard backgroundOn else {
+                check("K15 (Chat Completions, N = all only) over the budget: the prune runs on the composed view (the heavy turn is pruned) and the request still shows all six summaries",
+                      heavyPruned() && requests > 1 && fullCount(main, labels: labels) == 6 && !main.contains(heavyText),
+                      "\(requests) requests, full \(fullCount(main, labels: labels)), heavy pruned \(heavyPruned())")
+                continue
+            }
+            check("K15-bg the same in the background: the request goes out at once with the heavy turn and all six summaries",
+                  !heavyPruned() && main.contains(heavyText) && fullCount(main, labels: labels) == 6,
+                  "full \(fullCount(main, labels: labels)), heavy pruned \(heavyPruned())")
+            let deadline = Date().addingTimeInterval(60)
+            while manager.bgPruneTestPhase != "ready", Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+            let phase = manager.bgPruneTestPhase
+            server.clear()
+            await runTurn(manager, "after the background summary")
+            let next = mainBodies().last ?? ""
+            check("K15-bg the next turn applies the one summary: the heavy turn is pruned and the request still shows all six summaries",
+                  phase == "ready" && heavyPruned() && mainBodies().count == 1 && !next.contains(heavyText)
+                  && next.contains("PRESSURE_SUMMARY") && fullCount(next, labels: labels) == 6,
+                  "phase \(phase), \(mainBodies().count) requests, full \(fullCount(next, labels: labels)), heavy pruned \(heavyPruned())")
         }
-        KeepSummariesSetting.store(.all)
-        server.router = { request in
-            let text = String(decoding: request.body, as: UTF8.self)
-            return (text.contains("[PRUNE SUMMARY") ? RetentionHarness.chat("PRESSURE_SUMMARY", prompt: 50) : RetentionHarness.chat("ok", prompt: 1_000), 0)
-        }
-        server.clear()
-        await runTurn(manager, "over budget with all")
-        server.router = nil
-        let pressureBodies = server.completeRequests.map { String(decoding: $0.body, as: UTF8.self) }
-        let main = mainBodies().last ?? ""
-        let heavyPruned = message(manager._testMessages, "REPLY_HEAVY")?.toolInteractions.isEmpty == true
-        check("K15 (Chat Completions, N = all only) over the budget: the prune runs on the composed view (the heavy turn is pruned) and the request still shows all six summaries",
-              heavyPruned && pressureBodies.count > 1 && fullCount(main, labels: labels) == 6,
-              "\(pressureBodies.count) requests, full \(fullCount(main, labels: labels))")
-        UserDefaults.standard.removeObject(forKey: KeepSummariesSetting.defaultsKey)
     }
 }
 

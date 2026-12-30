@@ -31,6 +31,7 @@ SERVICE = S + "PhoneLink/PhoneLinkService.swift"
 PHONE = S + "ConversationManager+Phone.swift"
 STOP = S + "ConversationManager+Stop.swift"
 MIDTURN = S + "ConversationManager+MidTurn.swift"
+TELEGRAM_MENU = "TelegramConcierge/Services/TelegramCommandMenu.swift"
 PERSISTENCE = S + "ConversationManager+Persistence.swift"
 INBOUND = S + "ConversationManager+Inbound.swift"
 CHANNELS = S + "ConversationManager+Channels.swift"
@@ -114,6 +115,17 @@ BREAKS = [
     ("MC06 a paid transcript is dropped while the assistant closes", "TR6", SUBMIT_SOCKET,
      "                if self.transcriptionRefusal(request, manager) == .replaced { return .refused(.replaced, charged: true) }\n",
      "                if let reason = self.transcriptionRefusal(request, manager) { return .refused(reason, charged: true) }\n", "manager-submit"),
+    ("SM01 the cut comes earlier", "SM1", PERSISTENCE,
+     "splitByUTF16(text, limit: maxAssistantMessageChars - Self.continuationNoticeReserve)", "splitByUTF16(text, limit: maxAssistantMessageChars - Self.continuationNoticeReserve - 1)", "manager-settings"),
+    ("SM02 an old button brings another part", "SM7", PERSISTENCE,
+     "        if let left, !continuationIsCurrent(left) {\n", "        if let left, !continuationIsCurrent(left), pendingContinuationText == nil {\n", "manager-settings"),
+    ("SM03 a phone gets the part as the command's own lines", "SM6", PERSISTENCE,
+     "            await PhoneDelivery.$answeringPhone.withValue(true) { try? await sendText(visible, to: phone.address) }\n",
+     "            _ = phone\n            try? await sendText(visible)\n", "manager-settings"),
+    ("SM04 a refused phone is told it worked", "SM5", PERSISTENCE,
+     '            if phone != nil { Self.phoneUpgradeCode("busy") }\n', "", "manager-settings"),
+    ("SM05 Telegram still shows the command", "SM2", TELEGRAM_MENU,
+     "        return (cut.visible + ", "        return (text + ", "manager-settings"),
     ("SU01 two connections can both copy the same submission", "SU1", SUBMIT_SOCKET,
      "                submissions[uuid] = pending\n", "", "manager-submit"),
     ("SU02 the published archive is ignored", "SU2", SUBMIT_SOCKET,

@@ -423,6 +423,12 @@ extension ConversationManager {
         return sections.joined(separator: "\n\n---\n\n")
     }
 
+    /// The tool rounds a prune removes, in order (the bounded parts' source).
+    func pruneSummaryRounds(plan: PrunePlan, compressedIndices: [Int], sourceMessages: [Message]) -> [ToolInteraction] {
+        Set(plan.affectedIndices + compressedIndices).sorted()
+            .filter(sourceMessages.indices.contains).flatMap { sourceMessages[$0].toolInteractions }
+    }
+
     func generatePrunedContextSummary(
         plan: PrunePlan,
         compressedIndices: [Int],
@@ -449,24 +455,6 @@ extension ConversationManager {
         // (retries and tool-refusal replies included). The canonical source
         // still drives the manifest and the fallback.
         let requestMessages = ordinary.requestMessages(limit: summaryLimit)
-
-        // Only the newly unprotected oversized newest tool turn takes the
-        // bounded path. Ordinary historical-prune request bytes stay unchanged.
-        if let newest = sourceMessages.lastIndex(where: { !$0.toolInteractions.isEmpty }),
-           plan.affectedIndices.contains(newest),
-           sourceMessages[newest].toolInteractions.reduce(0, { $0 + ActiveTurnBudget.round($1) }) > ActiveTurnBudget(maximum: configuredMaxContextTokens()).inputCeiling {
-            let affected = Array(Set(plan.affectedIndices + compressedIndices)).sorted()
-            guard affected.allSatisfy({ sourceMessages.indices.contains($0) }) else {
-                return fallbackPrunedContextSummary(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages)
-            }
-            do {
-                return try await summarizeActivePrefix(affected.flatMap { sourceMessages[$0].toolInteractions }, previous: nil,
-                    execution: execution, date: turnStartDate, contextMessages: requestMessages, persona: persona)
-            } catch {
-                print("[ActiveCompaction] Oversized historical summary unavailable: \(error.localizedDescription)")
-                return fallbackPrunedContextSummary(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages)
-            }
-        }
 
         let manifest = pruneSummaryManifest(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages)
         guard !manifest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -654,6 +642,8 @@ extension ConversationManager {
                             }
                         } catch {
                             if !rejectThrownReply(error, "retry \(attempt) after tool refusal") {
+                                // Too long: asking again changes nothing, the handler below does.
+                                if BackgroundPruneErrors.isEligibleInBand(error) { throw error }
                                 print("[ConversationManager] Prune summary retry \(attempt) failed after refusing tool calls: \(LogText.reason(error))")
                             }
                         }
@@ -673,6 +663,19 @@ extension ConversationManager {
             }
             return rejectedFallback()
         } catch {
+            // Safety net: the model refused the one request as too long (a
+            // smaller context than the history, for example after a model
+            // change). The same content then goes in bounded parts.
+            let rounds = pruneSummaryRounds(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages)
+            if BackgroundPruneErrors.isEligibleInBand(error), !rounds.isEmpty {
+                print("[ConversationManager] Prune summary request refused (\(LogText.reason(error))); summarizing in parts")
+                do {
+                    return try await summarizeActivePrefix(rounds, previous: nil, execution: selected,
+                        date: turnStartDate, contextMessages: requestMessages, persona: persona)
+                } catch {
+                    print("[ActiveCompaction] Summary in parts unavailable: \(error.localizedDescription)")
+                }
+            }
             print("[ConversationManager] Failed to generate prune summary: \(LogText.reason(error))")
             DebugTelemetry.log(
                 .info,
@@ -784,6 +787,7 @@ extension ConversationManager {
             }
             print("[ConversationManager] Using estimated tokens: \(totalTokens)")
         }
+        totalTokens = bgPruneAtLeastMeasured(totalTokens)
 
         var prunableToolTokens = 0
         var prunableMediaTokens = 0
@@ -883,6 +887,7 @@ extension ConversationManager {
             totalTokens += estimatedHistoryTokens(decisionView.messages, isLMStudio: providerIsLMStudio)
             totalTokens += currentTurnInteractions.reduce(0) { $0 + currentTurnInteractionTokens($1, isLMStudio: providerIsLMStudio) }
         }
+        totalTokens = bgPruneAtLeastMeasured(totalTokens)
         var prunableToolTokens = 0
         var prunableMediaTokens = 0
         for message in messagesForLLM {

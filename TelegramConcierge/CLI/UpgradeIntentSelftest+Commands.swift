@@ -66,6 +66,7 @@ extension UpgradeIntentSelftest {
         try surfaceChecks(log, now: now, id: id, token: token)
         try othersChecks(log, manager, now: now)
         try await contendedCheck(log, manager, now: now)
+        try await failedCheck(log, manager, clock)
         HostDir.failReplaceFlushForTesting = { $0 == id + ".json" }
         let uncertain = await command("/upgrade")
         guard let alias = store.read(now: now).value?.active?.aliases.last else { throw ExitCode(1) }
@@ -145,6 +146,62 @@ extension UpgradeIntentSelftest {
         log.check("brief contention refreshes the projected release in one fetch",
                   fetches == 2 && refreshed.contains("9.9.22") && !refreshed.contains("couldn't refresh")
                     && displayed() == "9.9.22")
+    }
+
+    /// "Check now" without a connection says so, keeps what was found on the Mac and the phone, and looks again soon.
+    @MainActor private func failedCheck(_ log: HostCheckLog, _ manager: ConversationManager, _ clock: Clock) async throws {
+        struct Down: Error {}
+        let store = UpgradeIntentStore.live
+        let now = clock.now
+        let previous = ConversationManager.upgradeFetchForTesting
+        guard let before = store.read(now: now).value?.observation else { throw ExitCode(1) }
+        let previousWait = manager.upgradeWaitForTesting
+        var fetches = 0, waits: [Int] = []
+        manager.upgradeWaitForTesting = { waits.append($0) }
+        ConversationManager.upgradeFetchForTesting = {
+            fetches += 1
+            if fetches == 1 { throw Down() }
+            return Self.manifest(version: "9.9.22")
+        }
+        let second = await manager.handleTerminalCommand("/upgrade check")?.joined() ?? ""
+        log.check("Check now tries a second time before it gives up", fetches == 2 && waits == [3] && second.contains("9.9.22"), "\(fetches) \(waits) \(second)")
+        ConversationManager.upgradeFetchForTesting = { throw Down() }
+        clock.now = now + 60
+        try UpdateNoticeStore.setEnabled(true, paths: .live, now: Date(timeIntervalSince1970: Double(now)))
+        defer {
+            ConversationManager.upgradeFetchForTesting = previous
+            manager.upgradeWaitForTesting = previousWait
+            clock.now = now
+            try? UpdateNoticeStore.setEnabled(false, paths: .live, now: Date(timeIntervalSince1970: Double(now)))
+            _ = try? store.transaction(now: now) { files, _ in try files.write(before, "check.json") }
+        }
+        let said = await manager.handleTerminalCommand("/upgrade check")?.joined() ?? ""
+        let cli = (HostStatus.reply(manager: manager)["updates"] as? [String: Any])?["cli"] as? [String: Any]
+        let phone = UpgradeStatus(manager).phone?.member("cli")
+        log.check("a failed Check now says so and keeps the offer",
+                  said.contains("Couldn’t check") && cli?["check"] as? String == "ok" && cli?["checked_at"] as? Int == before.checkedAt
+                    && (cli?["latest"] as? [String: Any])?["version"] as? String == "9.9.22"
+                    && phone?.member("latest")?.member("version")?.stringValue == "9.9.22", "\(said) \(cli ?? [:])")
+        log.check("after a failed Check now the automatic check comes in 5 minutes",
+                  UpdateNoticeStore.snapshot().1?.nextCheckAt == Date(timeIntervalSince1970: Double(now + 360)))
+
+        // The automatic check had found it too. Its server refuses it now, and then there is no connection.
+        func found(_ value: UpgradeObservation?) throws {
+            try UpdateNoticeStore.transaction(.live, now: Date(timeIntervalSince1970: Double(now))) { _, s in
+                s.upgradeObservation = value
+                return (true, ())
+            }
+        }
+        try found(before)
+        defer { try? found(nil) }
+        clock.now = now + 120
+        ConversationManager.upgradeFetchForTesting = { throw ReleaseVerifyError.badSignature }
+        _ = await manager.handleTerminalCommand("/upgrade check")
+        clock.now = now + 180
+        ConversationManager.upgradeFetchForTesting = { throw Down() }
+        _ = await manager.handleTerminalCommand("/upgrade check")
+        let after = (HostStatus.reply(manager: manager)["updates"] as? [String: Any])?["cli"] as? [String: Any]
+        log.check("a release refused by Check now is not offered again without a connection", after?["check"] as? String == "failed", "\(after ?? [:])")
     }
 
     /// Ready to install, the update still waits until the other assistants have finished. The Mac and the phone say so,

@@ -600,7 +600,12 @@ final class MenuWorkflow {
         // Optional like email (KEYLESS_WEB plan A.8): without a key Briglia
         // searches with Parallel and reads pages with Jina, both keyless.
         case .email, .serper, .jina: return false
-        case .openai: return openAIRequired
+        // The app's own setup asks for none of these: it has its own chat
+        // (and an iPhone is a way too), and Briglia starts without the key and
+        // the name.
+        case .openai: return openAIRequired && !snapshot.underApp
+        case .name: return !snapshot.underApp
+        case .telegram: return !snapshot.underApp
         default: return true
         }
     }
@@ -677,6 +682,9 @@ final class MenuWorkflow {
         case .tools: return toolchain?.complete == true
         }
     }
+
+    /// The Briglia app opened this page while the assistant is off.
+    var offInApp: Bool { env.live == nil && env.appAccess() != nil }
 
     var missingRequired: [MenuItem] { MenuItem.allCases.filter { isRequired($0) && !isDone($0) } }
 
@@ -793,13 +801,14 @@ final class MenuWorkflow {
             "complete": snapshot.setupComplete || (toolchain != nil && missingRequired.isEmpty),
             "steps": steps, "name": s.userName, "assistant": ["name": s.assistantName, "is_new": s.assistantIsNew, "character": s.assistantCharacter ?? ""] as [String: Any], "chatgpt": chatgpt, "ai": aiStatus(), "telegram": tg, "keys": keys, "web": web,
             "email": ["on": isDone(.email), "inbox": s.agentMailInbox, "tool_installed": s.agentMailCLIInstalled] as [String: Any],
-            "computer": ["fda": s.fdaGranted, "terminal_app": s.terminalApp, "keep_awake_ok": s.keepAwakeOK,
+            "computer": ["fda": s.fdaGranted, "terminal_app": s.terminalApp, "for_app": s.underApp, "keep_awake_ok": s.keepAwakeOK,
                          "keep_awake_summary": env.isLinux ? s.keepAwakeSummary : L("Briglia keeps this Mac awake while it runs (a closed lid or a manual sleep still stops it).", "Briglia tiene sveglio questo Mac mentre è in funzione (chiudere il coperchio o mettere in stop lo ferma comunque)."), "can_fix_gnome": s.keepAwakeGnomeFixable,
                          "can_mask": s.keepAwakeMaskable] as [String: Any],
             "tools": tools,
             "service_was_running": serviceWasRunning,
             "running": env.live != nil,
             "run_mode": env.live?.mode ?? NSNull(),
+            "from_app": offInApp,
             "browser_likely": env.browserLikely,
         ]
         if let startup {
@@ -968,7 +977,7 @@ final class MenuWorkflow {
         }
         if !env.isLinux, !snapshot.fdaGranted, now().timeIntervalSince(lastFDACheck) >= 1.5 {
             lastFDACheck = now()
-            if env.quick.fullDiskAccessGranted() { snapshot.fdaGranted = true; markCompleteIfReady() }
+            if env.appAccess() ?? env.quick.fullDiskAccessGranted() { snapshot.fdaGranted = true; markCompleteIfReady() }
         }
         guard var p = telegram, p.state == "waiting", !scanInFlight, now().timeIntervalSince(p.lastScan) >= 2 else { return }
         p.lastScan = now()
@@ -1439,6 +1448,10 @@ final class MenuWorkflow {
                 loginTask?.cancel()
                 if what == "stop" { stopRequested = true }
                 return (true, nil)
+            }
+            if what == "start", offInApp {
+                // Started here it would run in this Terminal window, beside the app.
+                return (false, L("Turn Briglia on in the Briglia app.", "Accendi Briglia dall\u{2019}app Briglia."))
             }
             if what == "start" {
                 let missing = missingRequired

@@ -262,6 +262,7 @@ final class BackgroundPruneSelftestHarness {
         if section("units") { await BackgroundPruneSelftestUnits.run(self) }
         if section("off") { await BackgroundPruneSelftestOff.run(self) }
         if section("freeze") { await BackgroundPruneSelftestApply.run(self) }
+        if section("one-summary") { await BackgroundPruneSelftestOneSummary.run(self) }
         if section("ceiling") { await BackgroundPruneSelftestCeiling.run(self) }
         if section("midloop") { await BackgroundPruneSelftestMidLoop.run(self) }
         if section("lifecycle") { await BackgroundPruneSelftestLifecycle.run(self) }

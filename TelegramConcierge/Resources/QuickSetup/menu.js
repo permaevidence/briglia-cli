@@ -151,6 +151,8 @@
   // Briglia runs under the Briglia app (run mode "app"): the way back to
   // this page and to a running Briglia is the app, never a terminal command.
   function hostedApp() { return !!S && S.run_mode === 'app'; }
+  // The Briglia app opened this page while Briglia is off: it is turned on there.
+  function offInApp() { return !!S && S.from_app === true && !S.running; }
 
   // ---------- navigation ----------
   function stepInfo(id) { return (S.steps || []).filter(function (s) { return s.id === id; })[0] || { id: id, title: id }; }
@@ -207,7 +209,7 @@
     $('m-progress').style.width = pct + '%';
     $('m-left').textContent = total - done > 0 ? T((total - done) + ' left', 'ne mancano ' + (total - done)) : T('All set', 'Tutto pronto');
     $('m-step').textContent = view.kind === 'step' ? stepInfo(view.step).title : (S.complete ? T('Settings', 'Impostazioni') : T('Setup', 'Configurazione'));
-    $('side-note').textContent = hostedApp()
+    $('side-note').textContent = hostedApp() || offInApp()
       ? T('Everything you enter is saved right away. Close this page any time; open it again from the Briglia app.', 'Tutto quello che inserisci viene salvato subito. Chiudi questa pagina quando vuoi; riaprila dall’app Briglia.')
       : T('Everything you enter is saved right away. Close this page any time and type briglia menu to come back.', 'Tutto quello che inserisci viene salvato subito. Chiudi questa pagina quando vuoi e scrivi briglia menu per tornare.');
     $('footer').textContent = T('This page runs only on this computer. Your keys go straight to each service to be checked, and nowhere else.', 'Questa pagina funziona solo su questo computer. Le tue chiavi vanno direttamente a ciascun servizio per essere controllate, e da nessun’altra parte.');
@@ -246,7 +248,9 @@
       el.appendChild(h('button', { class: 'pbtn stop', type: 'button', id: 'power-stop', title: T('Stop Briglia', 'Ferma Briglia'), disabled: inflight > 0,
         onclick: function () { powerConfirm = true; render(); } }, ['■ ' + T('Stop', 'Ferma'), also]));
     }
-    if (!S.running) {
+    if (offInApp()) {
+      el.appendChild(h('span', { class: 'also inapp', id: 'power-in-app', text: T('Turn it on in the Briglia app', 'Accendilo dall’app Briglia') }));
+    } else if (!S.running) {
       el.appendChild(h('button', { class: 'pbtn go', type: 'button', id: 'power-start', title: T('Start Briglia', 'Avvia Briglia'), disabled: inflight > 0,
         onclick: function () { finish('start'); } }, ['▶ ' + T('Start', 'Avvia')]));
     }
@@ -276,7 +280,7 @@
     var card = $('card'); clear(card);
     if (gone) {
       card.appendChild(h('div', { class: 'gone' }, [h('h1', { text: T('This page has closed', 'Questa pagina è chiusa') }),
-        h('p', { class: 'lead', text: hostedApp() ? T('Open it again from the Briglia app.', 'Riaprila dall’app Briglia.')
+        h('p', { class: 'lead', text: hostedApp() || offInApp() ? T('Open it again from the Briglia app.', 'Riaprila dall’app Briglia.')
           : T('Type briglia menu in the terminal to open it again.', 'Scrivi briglia menu nel terminale per riaprirla.') })]));
       return;
     }
@@ -357,7 +361,8 @@
     if (S.running) return liveDashboard(missing, grid);
     var paused = h('div', { class: 'runstate' }, [h('span', { class: 'pausedot' }),
       h('span', {}, [h('b', { text: S.service_was_running ? T('Briglia is paused', 'Briglia è in pausa') : T('Briglia is stopped', 'Briglia è fermo') }),
-        ' · ' + T('it can’t run while this page is open.', 'non può funzionare mentre questa pagina è aperta.')])]);
+        ' · ' + (offInApp() ? T('turn it on in the Briglia app. This page can stay open.', 'accendilo dall’app Briglia. Questa pagina può restare aperta.')
+          : T('it can’t run while this page is open.', 'non può funzionare mentre questa pagina è aperta.'))])]);
     return [
       usingBar(),
       h('div', { class: 'eyebrow', text: T('Settings', 'Impostazioni') }),
@@ -379,7 +384,7 @@
       ] : [
         h('button', { class: 'btn ghost', type: 'button', onclick: function () { finish('quit'); } }, [T('Close this page', 'Chiudi questa pagina')]),
       ]),
-      missing.length ? null : h('p', { class: 'small', text: S.platform === 'linux'
+      missing.length || offInApp() ? null : h('p', { class: 'small', text: S.platform === 'linux'
         ? T('Start (top right) runs Briglia in the background and at every startup of this computer. Stop keeps it off, also after a restart.', 'Avvia (in alto a destra) fa funzionare Briglia in background e a ogni accensione del computer. Ferma lo tiene spento, anche dopo un riavvio.')
         : T('Start (top right) runs Briglia in the Terminal window you opened this from.', 'Avvia (in alto a destra) fa funzionare Briglia nella finestra del Terminale da cui hai aperto questa pagina.') }),
     ];
@@ -463,7 +468,9 @@
       'Parla con Briglia dall’app Briglia sul telefono. Il telefono si abbina qui: inquadra un codice mostrato su questo schermo.') });
     if (!P.running) {
       return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead, notice('phone')].concat(phoneSwitchRow(P), [
-        h('div', { class: 'notice info' }, [T('Briglia is not running. Start it (top right) to pair a phone or to see your phones.',
+        h('div', { class: 'notice info' }, [offInApp() ? T('Briglia is off. Turn it on in the Briglia app to pair a phone or to see your phones.',
+          'Briglia è spento. Accendilo dall’app Briglia per abbinare un telefono o vedere i tuoi telefoni.')
+          : T('Briglia is not running. Start it (top right) to pair a phone or to see your phones.',
           'Briglia non è in funzione. Avvialo (in alto a destra) per abbinare un telefono o vedere i tuoi telefoni.')])]));
     }
     if (!(P.switch_running && P.switch_running.on)) {
@@ -928,6 +935,18 @@
         ]),
       ];
     }
+    if (offInApp()) {
+      return [
+        h('div', { class: 'celebrate' }, [svg(CHECK, { width: '3' })]),
+        h('h1', { text: T('Everything’s ready!', 'È tutto pronto!') }),
+        h('p', { class: 'lead', text: T('Now turn Briglia on in the Briglia app. You can close this page.', 'Ora accendi Briglia dall’app Briglia. Puoi chiudere questa pagina.') }),
+        notice('finish'),
+        h('div', { class: 'actions' }, [
+          h('button', { class: 'btn primary', type: 'button', onclick: function () { finish('quit'); } }, [T('Close', 'Chiudi')]),
+          h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [T('See all settings', 'Vedi tutte le impostazioni')]),
+        ]),
+      ];
+    }
     return [
       h('div', { class: 'celebrate' }, [svg(CHECK, { width: '3' })]),
       h('h1', { text: T('Everything’s ready!', 'È tutto pronto!') }),
@@ -970,6 +989,7 @@
         : (S.running ? (hostedApp()
             ? T('Briglia keeps running. You can close this page; open it again from the Briglia app any time.', 'Briglia continua a funzionare. Puoi chiudere questa pagina; riaprila dall’app Briglia quando vuoi.')
             : T('Briglia keeps running. You can close this page; type briglia menu any time to come back.', 'Briglia continua a funzionare. Puoi chiudere questa pagina; scrivi briglia menu quando vuoi per tornare qui.'))
+          : offInApp() ? T('You can close this page. Open it again from the Briglia app any time.', 'Puoi chiudere questa pagina. Riaprila dall’app Briglia quando vuoi.')
           : T('You can close this page. Type briglia menu any time to come back.', 'Puoi chiudere questa pagina. Scrivi briglia menu quando vuoi per tornare qui.')) }),
     ]);
   }
@@ -1116,7 +1136,7 @@
       steps: [[T('Open ', 'Apri '), link('https://jina.ai/reader', 'jina.ai/reader'), '.'], [T('Copy your API key (it starts with ', 'Copia la tua chiave API (inizia con '), h('b', { text: 'jina_' }), T('). Sign in to keep your free credits.', '). Accedi per conservare i crediti gratuiti.')], [T('Paste it below.', 'Incollala qui sotto.')]],
       placeholder: 'jina_…' },
     openai: S.ai && S.ai.openai_required ? { title: T('OpenAI key', 'Chiave OpenAI'),
-      lead: T('Needed with ' + stepInfo('ai').title + ': Briglia reads web pages with OpenAI (much faster than other models); the research itself runs on your main model. The same key also lets Briglia understand voice messages and create images.', 'Serve con ' + stepInfo('ai').title + ': Briglia legge le pagine web con OpenAI (molto più veloce degli altri modelli); la ricerca vera e propria usa il tuo modello principale. La stessa chiave permette anche di capire i messaggi vocali e creare immagini.'),
+      lead: T((stepInfo('openai').required ? 'Needed with ' : 'Useful with ') + stepInfo('ai').title + ': Briglia reads web pages with OpenAI (much faster than other models); the research itself runs on your main model. The same key also lets Briglia understand voice messages and create images.', (stepInfo('openai').required ? 'Serve con ' : 'Utile con ') + stepInfo('ai').title + ': Briglia legge le pagine web con OpenAI (molto più veloce degli altri modelli); la ricerca vera e propria usa il tuo modello principale. La stessa chiave permette anche di capire i messaggi vocali e creare immagini.'),
       extra: T('OpenAI bills API use per request, so you add a few dollars of credit. Reading the pages of a search costs cents per question.', 'OpenAI fa pagare l’uso delle API a richiesta, quindi aggiungi qualche dollaro di credito. Leggere le pagine di una ricerca costa pochi centesimi.'),
       steps: null, placeholder: 'sk-…' } : (viaOR() || (S.ai && S.ai.active === 'openrouter')) ? { title: T('Voice messages & images', 'Messaggi vocali e immagini'),
       lead: orMain()
@@ -2208,7 +2228,7 @@
       out.push(h('ol', { class: 'howto' }, [
         h('li', {}, [T('Click ', 'Clicca '), h('b', { text: T('Open System Settings', 'Apri Impostazioni di Sistema') }), T(' below.', ' qui sotto.')]),
         h('li', {}, [T('Turn on ', 'Attiva '), h('b', { text: c.terminal_app || 'Terminal' }), T(' in the list (click + to add it if it’s missing).', ' nell’elenco (clicca + per aggiungerlo se manca).')]),
-        hostedApp()
+        c.for_app
           ? h('li', {}, [T('If macOS asks to quit and reopen Briglia, do it, then open these settings again from the Briglia app. Everything is saved.', 'Se macOS chiede di chiudere e riaprire Briglia, fallo, poi riapri queste impostazioni dall’app Briglia. È tutto salvato.')])
           : h('li', {}, [T('If macOS asks to quit and reopen ' + (c.terminal_app || 'Terminal') + ', do it, then type ', 'Se macOS chiede di chiudere e riaprire ' + (c.terminal_app || 'Terminal') + ', fallo, poi scrivi di nuovo '), h('b', { text: 'briglia menu' }), T(' again. Everything is saved.', '. È tutto salvato.')]),
       ]));

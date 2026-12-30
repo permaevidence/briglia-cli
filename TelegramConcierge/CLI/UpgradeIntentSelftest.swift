@@ -175,6 +175,35 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
             offline.checked(outage, now: at)
             log.check("pending retry in \(seconds) seconds", offline.retryAt == at + seconds)
         }
+        // A check that got no answer doesn't take back what an earlier one found.
+        func after(_ seconds: Int, _ failure: String?) -> UpgradeObservation {
+            UpgradeObservation(checkedAt: now + seconds, check: "failed", failure: failure)
+        }
+        let kept = UpgradeObservation.last(of: [offered, after(60, "offline")], now: now + 60)
+        log.check("an offer survives a check without an answer",
+                  kept?.selection.token == offered.selection.token && kept?.checkedAt == now && kept?.failedAt == now + 60)
+        log.check("an offer kept that way is checked again before anything is installed",
+                  offered.fresh(now: now + 60) && kept?.fresh(now: now + 60) == false)
+        log.check("a second failure and a stored one count alike",
+                  UpgradeObservation.last(of: [kept!, after(90, "offline")], now: now + 90)?.failedAt == now + 90
+                    && UpgradeObservation.last(of: [kept!], now: now + 90) == kept)
+        log.check("an offer is kept for a day",
+                  UpgradeObservation.last(of: [offered, after(86400, "offline")], now: now + 86400)?.check == "ok"
+                    && UpgradeObservation.last(of: [offered, after(86401, "offline")], now: now + 86401)?.check == "failed"
+                    && UpgradeObservation.last(of: [kept!], now: now + 86401)?.check == "failed")
+        log.check("a refused answer takes the offer back",
+                  UpgradeObservation.last(of: [offered, after(60, "manifest_invalid")], now: now + 60)?.check == "failed"
+                    && UpgradeObservation.last(of: [offered, after(60, nil)], now: now + 60)?.check == "failed")
+        let refused = [offered, after(60, "manifest_invalid"), after(90, "offline")]
+        log.check("a refused answer counts until a good one comes",
+                  UpgradeObservation.last(of: refused, now: now + 90)?.check == "failed"
+                    && UpgradeObservation.last(of: refused + [.verified(Self.manifest(), now: now + 120, floor: nil)], now: now + 120)?.check == "ok")
+        let nothingNew = UpgradeObservation(checkedAt: now + 30, check: "ok")
+        log.check("after a check that found nothing new, a failed one is a failed check",
+                  UpgradeObservation.last(of: [kept!, nothingNew], now: now + 60)?.check == "failed"
+                    && UpgradeObservation.last(of: [offered, nothingNew, after(60, "offline")], now: now + 60)?.check == "failed")
+        let again = UpgradeObservation.last(of: [kept!, .verified(Self.manifest(), now: now + 120, floor: nil)], now: now + 120)
+        log.check("a later check that works clears the failure", again?.checkedAt == now + 120 && again?.failedAt == nil)
         offline.checked(outage, now: offline.retryAt ?? now)
         log.check("last offline attempt settles", !offline.active && offline.steps.first?.outcome == "offline")
         record.revalidate(changed.selection, now: now)

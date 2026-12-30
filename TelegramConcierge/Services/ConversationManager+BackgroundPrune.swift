@@ -224,11 +224,10 @@ extension ConversationManager {
         guard projected <= limits.maximum else { return ineligible("insufficient") }
         let manifestIDs = manifestIndices.map { source[$0].id }
         if let trigger = inputs.currentUserMessageId, manifestIDs.contains(trigger) { return ineligible("trigger") }
-        if let newest = source.lastIndex(where: { !$0.toolInteractions.isEmpty }),
-           plan.affectedIndices.contains(newest),
-           source[newest].toolInteractions.reduce(0, { $0 + ActiveTurnBudget.round($1) }) > ActiveTurnBudget(maximum: limits.maximum).inputCeiling {
-            return ineligible("oversized")
-        }
+        // Only the full context counts, and it is below the ceiling here: the
+        // one summary request fits. The size of a single turn is no reason to
+        // stop the work (it was one until 0.2.88, on an estimate that counted
+        // 8k for every Responses round and every picture).
         do { try settleJobEvidenceBeforeRemoval(of: manifestIndices.map { source[$0] }) }
         catch { return ineligible("evidence") }
         // Step 5: the pinned snapshot, exactly today's call.
@@ -562,6 +561,7 @@ extension ConversationManager {
         //    The seam is a no-op in production (no suspension).
         lastPromptTokens = nil
         lastCompletionTokens = nil
+        backgroundPruneOverMaximum = nil
         bgPruneLog("bgprune.applied", "\(replacements.count) message(s) rewritten")
         await bgPruneHold("apply.committed")
         return (outcome, replacements)
@@ -641,9 +641,24 @@ extension ConversationManager {
         backgroundPruneFallbackDue = false
         if let job = backgroundPruneJob, job.isRetiring { job.inlineDebtConsumed = true }
         lastPromptTokens = nil
+        // The boundary found this request over the maximum, mostly on the
+        // provider's own count, which is gone now. The text estimate alone can
+        // be lower: without the size the inline prune would do nothing, and a
+        // refused request would stay refused.
+        if let boundary = backgroundPruneOverMaximum, boundary.runId == runId, boundary.key == requestKey {
+            backgroundPruneInlineSize = (runId, boundary.total)
+            backgroundPruneOverMaximum = nil
+        }
+        defer { if backgroundPruneInlineSize?.runId == runId { backgroundPruneInlineSize = nil } }
         bgPruneLog("bgprune.inline", requestKey)
         let changed = try await inline()
         return .inlineHandled(changed: changed || applied)
+    }
+
+    /// The size the boundary measured, for the inline prune R runs for it.
+    func bgPruneAtLeastMeasured(_ estimate: Int) -> Int {
+        guard let size = backgroundPruneInlineSize, size.runId == activeRunId else { return estimate }
+        return max(estimate, size.total)
     }
 
     /// The one inline allowance of a logical request (§7.7 step 3). Every
@@ -728,6 +743,7 @@ extension ConversationManager {
         let maximum = configuredMaxContextTokens()
         // 4. Not over the maximum → done.
         guard current.total > maximum else { return did }
+        backgroundPruneOverMaximum = (runId, "round1", current.total)
         // OFF completed during the awaits (Codex impl R1): today's
         // statement, which re-estimates itself, as the OFF branch would.
         guard backgroundPruneEngaged else { return try await helper() || did }
@@ -807,6 +823,7 @@ extension ConversationManager {
         let current = try await estimate()
         let maximum = configuredMaxContextTokens()
         guard current.total > maximum else { return }
+        backgroundPruneOverMaximum = (runId, nextRequestKey, current.total)
         // OFF completed during the awaits (Codex impl R1): today's block.
         guard backgroundPruneEngaged else { _ = try await block(nil); return }
         guard current.prunable else { try await directInline("nothing prunable"); return }
@@ -1002,6 +1019,55 @@ extension ConversationManager {
         return BackgroundPruneCeiling.saturatingAdd(estimate.tokens, ActiveTurnBudget.text(tail))
     }
 
+    /// D's size of the request about to be sent, with M's arithmetic: the
+    /// provider's own count of the previous request (only while the fixed part
+    /// is the same, the tool loop's scope rule) plus what was added since,
+    /// otherwise estimated text and the measured cost of every round.
+    /// `backgroundPruneRequestEstimate` allows 8k for every Responses round and
+    /// every picture: a long cheap turn looked as if it were at the ceiling and
+    /// waited for its own background summary (13 times from October to
+    /// December 2026, up to three minutes). A first request, with no scope to
+    /// compare, takes the larger of the two.
+    func backgroundPruneAdmissionEstimate(view: ComposedHistory, rounds: [ToolInteraction], previousScope: String?, runId: UUID?,
+                                          tools: [ToolDefinition], calendar: String, email: String,
+                                          summaries: [ArchivedSummaryItem], totalChunks: Int, date: Date,
+                                          deferred: [(name: String, description: String, toolCount: Int)],
+                                          persona: PromptPersona, currentUserMessageId: UUID?, tail: String = "") async throws -> Int {
+        func request(_ messages: [Message], _ rounds: [ToolInteraction]) async throws -> (tokens: Int, fixedTextTokens: Int, scope: String) {
+            try await openRouterService.activeTurnRequestEstimate(messages: messages, rounds: rounds,
+                images: imagesDirectory, documents: documentsDirectory, tools: tools,
+                calendar: calendar, email: email, summaries: summaries,
+                totalChunks: totalChunks, date: date, deferred: deferred, persona: persona,
+                editing: mainRunEditing?.config ?? .standard)
+        }
+        let isLMStudio = currentProviderIsLMStudio()
+        var total = tail.isEmpty ? 0 : ActiveTurnBudget.text(tail)
+        let scope = try await request(view.messages, rounds).scope
+            + ":" + String(activeTurnCheckpoints[runId ?? UUID()]?.generation ?? 0) + ":" + String(view.messages.count)
+        func fresh() async throws -> Int {
+            try await request([], []).tokens + estimatedHistoryTokens(view.messages, isLMStudio: isLMStudio)
+                + rounds.reduce(0) { $0 + currentTurnInteractionTokens($1, isLMStudio: isLMStudio) }
+        }
+        guard previousScope == nil || previousScope == scope,
+              let real = promptMeasurement(for: view.includingRoom(publishedRoom(persona.room), rounds: rounds)) else {
+            return total + (try await fresh())
+        }
+        // A round gets its measured cost with the next answer: the trailing
+        // ones without it are not in the measured request.
+        var measured = real + rounds.reversed().prefix { ($0.measuredTokenCost ?? 0) <= 0 }
+            .reduce(0) { $0 + currentTurnInteractionTokens($1, isLMStudio: isLMStudio) }
+        if previousScope == nil {
+            // First request of the turn: nothing proves that the tools, the
+            // model or the history are still the measured ones.
+            if rounds.isEmpty {
+                measured += estimatedTokensAddedSinceLastPrompt(currentUserMessageId: currentUserMessageId, isLMStudio: isLMStudio, in: view.messages)
+            }
+            measured = max(measured, try await fresh())
+        }
+        total += measured
+        return total
+    }
+
     /// The live request projection of the active turn (the 8616 expression),
     /// composed with the request's /keepsummaries limit.
     func backgroundPruneProjection(_ history: [Message], runId: UUID?, limit: KeepSummariesLimit) throws -> ComposedHistory {
@@ -1044,8 +1110,8 @@ extension ConversationManager {
     /// differences: the execution frozen at the freeze is passed to every
     /// attempt (Chat included), the tool list follows that execution's
     /// protocol (same values), and cancellation is `.cancelled`, never the
-    /// fallback. The oversized-newest-turn branch is absent (excluded by
-    /// eligibility).
+    /// fallback. A request refused as too long is `.cancelled` too: the owed
+    /// inline prune then has the bounded parts as its safety net.
     private func backgroundPruneSummary(plan: PrunePlan, compressedIndices: [Int], sourceMessages: [Message],
                                 inputs: BackgroundPruneSummaryInputs) async -> BackgroundPruneSummaryOutcome {
         guard !plan.isEmpty || !compressedIndices.isEmpty else { return .text(nil) }
@@ -1243,6 +1309,8 @@ extension ConversationManager {
                         } catch {
                             if isCancellation(error) { return .cancelled }
                             if !rejectThrownReply(error, "retry \(attempt) after tool refusal") {
+                                // Too long: asking again changes nothing, the handler below does.
+                                if BackgroundPruneErrors.isEligibleInBand(error) { throw error }
                                 print("[ConversationManager] Prune summary retry \(attempt) failed after refusing tool calls: \(LogText.reason(error))")
                             }
                         }
@@ -1263,6 +1331,11 @@ extension ConversationManager {
             return rejectedFallback()
         } catch {
             if isCancellation(error) { return .cancelled }
+            if BackgroundPruneErrors.isEligibleInBand(error),
+               !pruneSummaryRounds(plan: plan, compressedIndices: compressedIndices, sourceMessages: sourceMessages).isEmpty {
+                bgPruneLog("bgprune.summary.too-long", LogText.reason(error))
+                return .cancelled
+            }
             print("[ConversationManager] Failed to generate prune summary: \(LogText.reason(error))")
             DebugTelemetry.log(
                 .info,
@@ -1546,6 +1619,14 @@ extension ConversationManager {
         // A measurement of the current view (/keepsummaries §4.4 key).
         lastPromptRenderKey = PruneSummaryRetention.compose(messages, limit: KeepSummariesSetting.current()).renderKey
         lastPromptTokens = value
+    }
+    /// The boundary's estimate of the history as it is now (text and measured
+    /// rounds, no measured request).
+    func bgPruneTestTextEstimate() async -> Int {
+        let inputs = BackgroundPruneSummaryInputs(currentTurnInteractions: nil, tools: AvailableTools.all(includeWebSearch: false),
+            calendarContext: nil, emailContext: nil, chunkSummaries: [], totalChunkCount: 0, currentUserMessageId: nil,
+            turnStartDate: Date(), deferredMCPSummaries: [], persona: nil)
+        return (try? await bgPrunePreRequestEstimate(inputs).total) ?? 0
     }
     func bgPruneTestSetFallbackDue(_ value: Bool) {
         backgroundPruneFallbackDue = value
