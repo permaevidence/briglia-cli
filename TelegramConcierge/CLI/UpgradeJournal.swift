@@ -179,10 +179,16 @@ enum UpgradeJournal {
         func step(_ name: String, _ body: () throws -> Void) throws {
             j.phase = .moving; j.nextStep = name
             try UpgradeBarrier.writeJournal(j, paths)
+            killPoint("moving-\(name)")
             try body()
             killPoint("moved-\(name)")
         }
-        try step("binary-aside") { try fm.moveItem(at: executable, to: n.backupBinary) }
+        try step("binary-aside") {
+            try UpgradeBarrier.noting(staged.version, staged.sequence, paths) {
+                killPoint("noted-binary-aside")
+                try fm.moveItem(at: executable, to: n.backupBinary)
+            }
+        }
         UpgradeService.swapHook("binary-aside", staged.binary)
         if j.bundleExisted { try step("bundle-aside") { try fm.moveItem(at: bundle, to: n.backupBundle) } }
         try step("binary-in") { try fm.moveItem(at: n.stagedBinary, to: executable) }
@@ -354,12 +360,13 @@ enum UpgradeJournal {
         }
         guard let image = UpgradeBarrier.releaseIdentity(of: exe),
               image.version == receipt.version, image.sequence == receipt.sequence else { throw UpgradeRefusal.unreadable }
+        UpgradeBarrier.tookIn(receipt.sequence, paths)
         if case .absent = journal { return receipt }
         try removeRepairJournal(paths)
         return receipt
     }
 
-    /// Closure cleanup: backups and journal go.
+    /// Closure cleanup: backups, the note of a version that was put back, and the journal go.
     static func cleanup(_ paths: UpgradeBarrier.Paths = .live) {
         guard let barrier = UpgradeBarrier.current(paths), barrier.state == .closed else { return }
         if barrier.reason == repairReason {
@@ -368,6 +375,9 @@ enum UpgradeJournal {
         }
         guard case .value(let j) = UpgradeBarrier.journal(paths), j.phase == .committed, valid(j, for: barrier) else { return }
         for p in [j.backupBinary, j.backupBundle, j.stagedBinary, j.stagedBundle] { try? FileManager.default.removeItem(atPath: p) }
+        // Only now can nothing put the previous version back any more. The journal goes last: interrupted before that, this
+        // runs again.
+        UpgradeBarrier.tookIn(j.newSequence, paths)
         try? UpgradeFiles.remove(paths.journal)
     }
 
@@ -422,6 +432,9 @@ enum UpgradeJournal {
             return .committed("the new version \(j.newVersion) was already installed; the update is finished")
         }
         func rollBack(_ j: UpgradeBarrier.Journal) -> RecoveryOutcome {
+            // The journal names each move before it is made: up to the first one, everything may still be where it was.
+            let untouched = (j.phase == .prepared || j.nextStep == "binary-aside") && originalInPlace(j) && !FileManager.default.fileExists(atPath: j.backupBinary)
+                && !FileManager.default.fileExists(atPath: j.backupBundle)
             if restoreOld(j) {
                 // A rollback after commit (the stuck rows): installed.json must
                 // not keep naming the pair that was just taken out.
@@ -431,6 +444,10 @@ enum UpgradeJournal {
                 }
                 barrier.committedBinarySHA256 = nil
                 barrier.rolledBack = j.old
+                barrier.untouched = untouched ? true : nil
+                // It was noted before the first move, except by a version that didn't do that yet. The previous version is
+                // back either way, so nothing here depends on it.
+                if !untouched { try? UpgradeBarrier.wasPutBack(j.newVersion, j.newSequence, paths) }
                 guard write(.cancelled, "rolled back after an interrupted update") else { return .stuck("could not record rollback") }
                 killPoint("rollback-recorded")
                 return retireRollback(j)

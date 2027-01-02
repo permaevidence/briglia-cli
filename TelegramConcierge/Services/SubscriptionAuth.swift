@@ -21,6 +21,9 @@ struct SubscriptionError: Error, LocalizedError {
     /// moved to API billing: the main agent is on the same allowance, so web
     /// research fails with this message like every other subscription request.
     var usageExhausted = false
+    /// The request demonstrably never left this computer
+    /// (`SubscriptionAuthHTTP.provesNotSent`).
+    var notSent = false
     init(_ message: String, requiresLogin: Bool = false) { self.message = message; self.requiresLogin = requiresLogin }
     var errorDescription: String? { message }
 }
@@ -507,12 +510,15 @@ struct SubscriptionAuthStore {
 
     enum RefreshDisposition { case terminal, notSent, ambiguous }
     /// Only errors that prove what happened are anything but ambiguous: an
-    /// explicit refusal (terminal) or a budget refusal raised before the
-    /// request was built. Any other reply — 429, 500, 503 or an unfamiliar
+    /// explicit refusal (terminal), a budget refusal raised before the
+    /// request was built, or a request that never left this computer.
+    /// (Without the last one, two messages during an outage used up the one
+    /// recovery and demanded a new sign-in.) Any other reply — 429, 500, 503 or an unfamiliar
     /// status — does not prove the token was left unrotated, so it is
     /// ambiguous and bounded by the one recovery.
     static func disposition(_ error: Error) -> RefreshDisposition {
         if let failure = error as? SubscriptionError, failure.requiresLogin { return .terminal }
+        if let failure = error as? SubscriptionError, failure.notSent { return .notSent }
         if error is AuthBudgetExhausted || error is SendBudgetExhausted { return .notSent }
         return .ambiguous
     }
@@ -656,6 +662,31 @@ final class SubscriptionAuthHTTP: NSObject, URLSessionDataDelegate, RoutedDataTa
     private var task: URLSessionDataTask?
     private var cancelled = false
     private var deadlineTimer: DispatchWorkItem?
+    /// Whether the system began to send this request, on any connection it
+    /// tried. macOS says so in its task metrics, before the completion; until
+    /// then the answer is yes. nil: Linux doesn't say.
+    #if canImport(FoundationNetworking)
+    let requestStarted: Bool? = nil
+    #else
+    private(set) var requestStarted: Bool? = true
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        requestStarted = metrics.transactionMetrics.contains { $0.requestStartDate != nil }
+    }
+    #endif
+
+    /// Whether a failed request certainly never left this computer. A login
+    /// renewal token works once, so anything less than certain is "maybe".
+    /// The byte counter is no proof: macOS leaves it at 0 for a connection
+    /// that closes right after the request began (measured 2026-12-30). Where
+    /// the system doesn't say whether it began, only a name that did not
+    /// resolve counts; Linux has no "offline" code anyway. What stays open
+    /// there: a request repeated on a new connection after a reused one died,
+    /// whose lookup then fails.
+    static func provesNotSent(_ error: Error, status: Int, requestStarted: Bool?) -> Bool {
+        guard status == 0, requestStarted != true, let code = (error as? URLError)?.code else { return false }
+        return [.cannotFindHost, .dnsLookupFailed].contains(code) || (requestStarted == false && code == .notConnectedToInternet)
+    }
+
     /// Overall bound for one auth request, whichever session carries it.
     /// The private macOS session also has a 30 s resource timeout, but the
     /// process-wide shared session (Linux) only has a week-long backstop and
@@ -737,7 +768,11 @@ final class SubscriptionAuthHTTP: NSObject, URLSessionDataDelegate, RoutedDataTa
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock(); let continuation = self.continuation; self.continuation = nil
         deadlineTimer?.cancel(); deadlineTimer = nil; lock.unlock()
-        if let error { continuation?.resume(throwing: error is CancellationError ? error : SubscriptionError("Authentication network request failed; retry login")) }
+        if let error {
+            var failure = SubscriptionError("Authentication network request failed; retry login")
+            failure.notSent = Self.provesNotSent(error, status: status, requestStarted: requestStarted)
+            continuation?.resume(throwing: error is CancellationError ? error : failure)
+        }
         else { continuation?.resume(returning: (bytes, status)) }
         // Only this request's own session; the shared one is never invalidated.
         if let own = self.session, own === session { own.invalidateAndCancel() }
@@ -749,7 +784,12 @@ struct SubscriptionLogin {
     typealias Post = (String, [String: String], Bool) async throws -> SubscriptionAuthHTTP.Reply
     var store = SubscriptionAuthStore()
     var deviceTimeout: TimeInterval = 900
-    var post: Post = { try await SubscriptionAuthHTTP().post(path: $0, fields: $1, form: $2) }
+    /// Development builds: answers in place of the login server (selftests).
+    nonisolated(unsafe) static var postOverrideForTesting: Post?
+    var post: Post = {
+        if adaCLIVersion.hasSuffix("-dev"), let override = SubscriptionLogin.postOverrideForTesting { return try await override($0, $1, $2) }
+        return try await SubscriptionAuthHTTP().post(path: $0, fields: $1, form: $2)
+    }
     /// Wraps the final credential commit (default: commit directly). The
     /// live menu runs it inside the running agent's settings barrier, with
     /// its own validity and replacement checks, so the new login and the
@@ -807,7 +847,11 @@ struct SubscriptionLogin {
     func refresh(_ token: String) async throws -> SubscriptionCredential {
         let (data, status) = try await post("/oauth/token", ["grant_type": "refresh_token", "refresh_token": token,
             "client_id": SubscriptionEndpoint.clientID], true)
-        guard status == 200 else { throw SubscriptionError("ChatGPT refresh failed (HTTP \(status)); sign in again. No API fallback was attempted.", requiresLogin: [400, 401, 403].contains(status)) }
+        guard status == 200 else {
+            let refused = [400, 401, 403].contains(status)
+            throw SubscriptionError(refused ? "ChatGPT refresh failed (HTTP \(status)); sign in again. No API fallback was attempted."
+                : "ChatGPT sign-in is temporarily unavailable (HTTP \(status)); try again. No API fallback was attempted.", requiresLogin: refused)
+        }
         return try Self.token(data)
     }
     func device(show: (String, String) async throws -> Void) async throws -> String {

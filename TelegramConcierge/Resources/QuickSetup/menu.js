@@ -864,14 +864,16 @@
     var note = h('p', { class: 'small security' + (reasons.length ? ' attention' : ''), text: text });
     if (typeof sec.update_check !== 'boolean') return note;
     // Update-check switch (security plan v8 §5.6): Briglia checks for a new
-    // version every 6 hours and tells you once; it never installs by itself.
+    // version every 6 hours and tells you once. Only the Mac app installs without being asked.
     var on = sec.update_check;
     var sw = h('p', { class: 'small' }, [
-      on ? T('Update check: on (Briglia tells you once when a new version is out; it never installs by itself). ',
-             'Controllo aggiornamenti: attivo (Briglia ti avvisa una volta quando esce una nuova versione; non installa mai da solo). ')
+      on ? T('Update check: on (Briglia tells you once when a new version is out; this check never installs anything). ',
+             'Controllo aggiornamenti: attivo (Briglia ti avvisa una volta quando esce una nuova versione; questo controllo non installa nulla). ')
          : T('Update check: off. ', 'Controllo aggiornamenti: disattivato. '),
       h('button', { class: 'btn ghost small', type: 'button', onclick: function () { act('upgradecheck', { on: !on }, 'dashboard'); } },
-        [on ? T('Turn off', 'Disattiva') : T('Turn on', 'Attiva')])]);
+        [on ? T('Turn off', 'Disattiva') : T('Turn on', 'Attiva')]),
+      hostedApp() ? T(' Briglia for Mac can install updates by itself; the switch for that is in the app’s Settings.',
+                      ' Briglia per Mac può installare gli aggiornamenti da solo; l’interruttore è nelle Impostazioni dell’app.') : null]);
     return h('div', {}, [note, sw]);
   }
 

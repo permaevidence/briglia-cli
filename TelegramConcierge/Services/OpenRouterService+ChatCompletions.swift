@@ -388,7 +388,8 @@ extension OpenRouterService {
         let (data, _) = try await sendChatRequestWithRetry(
             request, providerLabel: context.providerLabel, model: context.model,
             silenceRetryLimit: context.silenceTimeoutRetryLimit,
-            patient: context.subscriptionGeneration == nil && context.siwc == nil ? conversation.patientRetry : nil
+            patient: context.subscriptionGeneration == nil && context.siwc == nil ? conversation.patientRetry : nil,
+            networkWait: NetworkWait(conversation.patientRetry, endpoint: context.endpoint)
         )
         return try adapter.decodeResponse(data)
     }

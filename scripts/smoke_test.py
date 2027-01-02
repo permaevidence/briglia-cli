@@ -685,9 +685,10 @@ def _section_installer_verifier():
 
 @section("upgrade-intent")
 def _section_upgrade_intent():
-    # Core checks, 68 crash cases and 16 follow-ups run sequentially and took up to 177s on the build Mac.
+    # 19 parts one after the other, 70 crash cases and 16 follow-ups: 150s on the build Mac, longer on a hosted one. A part
+    # that hangs is stopped after 100s, and the others still have their time.
     result = run_selftest([os.path.abspath(ADA), "__upgrade-intent-selftest"],
-                          capture_output=True, text=True, timeout=300)
+                          capture_output=True, text=True, timeout=600)
     check("upgrade-intent-selftest", result.returncode == 0 and "upgrade intent checks passed" in result.stdout,
           (result.stdout + result.stderr)[-1500:])
 

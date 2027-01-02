@@ -13,6 +13,8 @@ Briglia installs it with `pip install --require-hashes --no-deps
 `pip check` plus an installed-distribution comparison.
 
   python_lock.py --regenerate   rewrite the lock with uv (needs uv + network)
+  python_lock.py --upgrade NAME the same, but only NAME moves to its newest
+                                version; every other pin stays
   python_lock.py --check        CI: the header binds the committed input bytes
                                 and the generator settings; every requirement is
                                 ==-pinned with sha256 hashes; every input is
@@ -185,11 +187,13 @@ def check():
     return 0
 
 
-def regenerate():
+def regenerate(upgrade=None):
     with open(IN, "rb") as f:
         in_bytes = f.read()
     uv = subprocess.run(["uv", "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
-    out = subprocess.run(["uv", "pip", "compile", "requirements.in"] + FLAGS, cwd=DIR, capture_output=True, text=True)
+    # With an output file uv keeps the versions that stand in it, except the one to upgrade.
+    keep = ["--output-file", LOCK, "--upgrade-package", upgrade, "--refresh-package", upgrade] if upgrade else []
+    out = subprocess.run(["uv", "pip", "compile", "requirements.in"] + FLAGS + keep, cwd=DIR, capture_output=True, text=True)
     if out.returncode != 0:
         print(out.stderr, file=sys.stderr)
         return 1
@@ -201,6 +205,8 @@ def regenerate():
 def main(argv):
     if "--regenerate" in argv:
         return regenerate()
+    if "--upgrade" in argv:
+        return regenerate(argv[argv.index("--upgrade") + 1])
     if "--entries" in argv:
         with open(LOCK, encoding="utf-8") as f:
             for name, version, marker, _ in entries(f.read()):

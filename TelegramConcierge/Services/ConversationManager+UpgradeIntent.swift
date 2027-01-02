@@ -22,7 +22,7 @@ extension UpgradeIntent {
             if waitingFor == "host" { guidance.append("Waiting for Briglia for Mac on the computer.") }
             if cancellable { guidance.append("/upgrade cancel \(id)") }
             if steps.contains(where: { $0.state == .superseded }) { guidance.append("Briglia’s update changed. Look again.") }
-            if cli?.outcome == "unknown_outcome" || cli?.outcome == "stuck_recovery" {
+            if cli?.publicOutcome == "unknown_outcome" || cli?.publicOutcome == "stuck_recovery" {
                 guidance.append("Run briglia upgrade --recover or reinstall with the installer.")
             }
             if app?.outcome == "damaged" { guidance.append("Reinstall Briglia for Mac.") }
@@ -37,7 +37,7 @@ extension UpgradeIntent {
             return "Updating Briglia… \(state.rawValue) (\(id))"
         }
         if active { return "Engine update \(id) is waiting. \(whenFree) /upgrade cancel \(id)" }
-        let result = steps.first?.outcome ?? outcome ?? "unknown"
+        let result = steps.first?.publicOutcome ?? outcome ?? "unknown"
         if result == "unknown_outcome" || result == "stuck_recovery" {
             return "Engine update \(id) — \(result). Run briglia upgrade --recover or reinstall with the installer."
         }
@@ -49,7 +49,7 @@ extension UpgradeIntent {
 extension UpgradeIntentStore.Admission {
     var line: String {
         let exclusions = excluded.map { "\($0.rawValue)_step: not_included" }
-        let prefix = joined && intent.active ? "Joined the waiting update. " : ""
+        let prefix = !joined || !intent.active ? "" : nothing ? "Another update is already running. " : "Joined the waiting update. "
         return ([prefix + intent.line] + exclusions).joined(separator: "\n")
     }
 }

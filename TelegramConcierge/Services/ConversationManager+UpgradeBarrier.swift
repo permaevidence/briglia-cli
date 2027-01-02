@@ -162,11 +162,24 @@ extension ConversationManager {
                 // No barrier can open until its admission locks are released.
                 if joining != nil && self.enrollmentPending { continue }
                 await self.upgradeMonitorTick(lease: lease)
+                #if os(macOS)
+                if AssistantProfile.isExtra { await self.tellWhenNothingRuns() }
+                #endif
                 passes += 1
                 if passes % 30 == 0, !self.upgradeWorkerClosing { ExtrasBoot.reconcile(watching: true) }
             }
         }
     }
+
+    #if os(macOS)
+    /// Before an automatic update the first assistant asks itself whether anything runs. It can only read the others, so
+    /// each of them answers the same question for it.
+    private func tellWhenNothingRuns() async {
+        guard let work = UpgradeWork.shared.free, await upgradeBusyReason(initiating: true, free: true) == nil,
+              UpgradeWork.shared.free == work else { return directoryActivity.nothingRuns(at: nil) }
+        directoryActivity.nothingRuns(at: work)
+    }
+    #endif
 
     func upgradeMonitorTick(lease: MemberLease, paths: UpgradeBarrier.Paths = .live) async {
         guard !upgradeWorkerClosing else { return }

@@ -102,7 +102,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _release_json(self, rid):
         r = STATE.releases[rid]
-        return {"id": rid, "tag_name": r["tag_name"], "draft": r["draft"], "name": r["name"],
+        return {"id": rid, "tag_name": r["tag_name"], "draft": r["draft"], "name": r["name"], "prerelease": r.get("prerelease", False),
                 "assets": [{"name": n} for n in r["assets"]]}
 
     def _auth_ok(self):
@@ -136,6 +136,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rid = next((i for i, r in STATE.releases.items()
                         if not r["draft"] and r["tag_name"] == m.group(1)), None)
             return self._send(200, self._release_json(rid)) if rid else self._send(404, {"message": "Not Found"})
+        if p == f"/repos/{REPO}/releases/latest":
+            return self._send(200, self._release_json(STATE.latest_id)) if STATE.latest_id else self._send(404, {})
         if p == f"/repos/{REPO}/releases":
             q = urllib.parse.parse_qs(u.query)
             page = int(q.get("page", ["1"])[0])
@@ -166,7 +168,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cfg = json.loads(body)
             rid = STATE.next_id; STATE.next_id += 1
             STATE.releases[rid] = {"tag_name": cfg["tag_name"], "draft": cfg.get("draft", False),
-                                   "name": cfg.get("name", ""),
+                                   "name": cfg.get("name", ""), "prerelease": cfg.get("prerelease", False),
                                    "assets": {k: base64.b64decode(v) for k, v in cfg.get("assets", {}).items()}}
             if cfg.get("latest"):
                 STATE.latest_id = rid
@@ -211,9 +213,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         req = json.loads(body)
         STATE.log.append(("PATCH-BODY", json.dumps(req, sort_keys=True)))
         fault = STATE.faults.get("patch")
-        if fault == "500_noapply":
+        if fault == "500_noapply" or (fault == "500_name" and "name" in req):
             return self._send(500, {"message": "patch boom"})
         r = STATE.releases[rid]
+        if fault != "200_oldname":
+            r["name"] = req.get("name", r["name"])
         if "draft" in req:
             r["draft"] = bool(req["draft"])
         if str(req.get("make_latest")) == "true" and not r["draft"]:
@@ -288,7 +292,7 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def make_dist(dist, version, sequence, base_url, key, published="2026-08-31T00:00:00Z", salt=b""):
+def make_dist(dist, version, sequence, base_url, key, published="2026-08-31T00:00:00Z", salt=b"", expires="2099-08-31T00:00:00Z"):
     """A production-shaped dist/: three tarballs, sidecars, manifest.json, manifest.sig.json."""
     dist = Path(dist); dist.mkdir(parents=True, exist_ok=True)
     platforms = {}
@@ -300,7 +304,7 @@ def make_dist(dist, version, sequence, base_url, key, published="2026-08-31T00:0
         platforms[platform] = {"url": f"{base_url}/releases/download/v{version}/{name}",
                                "sha256": digest, "size": (dist / name).stat().st_size}
     manifest = {"schema": 1, "channel": "briglia-cli", "sequence": sequence, "version": version,
-                "published": published, "expires": "2027-08-31T00:00:00Z", "platforms": platforms}
+                "published": published, "expires": expires, "platforms": platforms}
     (dist / "manifest.json").write_bytes(json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
     rc, out = run(SCRIPTS / "sign-envelope.sh",
                   {"EXPECTED_PUBKEY_PEM": str(key["pub"])},
@@ -317,12 +321,12 @@ def resolve_openssl():
     return r.stdout.strip()
 
 
-def seed_release(base, dist, version, latest=True, draft=False):
+def seed_release(base, dist, version, latest=True, draft=False, **more):
     assets = {p.name: base64.b64encode(p.read_bytes()).decode()
               for p in Path(dist).iterdir() if p.is_file()}
     assets["install.sh"] = base64.b64encode((REPO_ROOT / "scripts/get-briglia.sh").read_bytes()).decode()
     return control(base, "/__control/seed", {"tag_name": f"v{version}", "draft": draft,
-                                               "latest": latest, "assets": assets})["id"]
+                                               "latest": latest, "assets": assets} | more)["id"]
 
 
 def tampered_envelope(path):
@@ -553,8 +557,85 @@ def body(work, base):
     check("authenticated sequence mismatch is refused", rc != 0 and not ran, out)
 
     # ------------------------------------------------------------------
+    print("— withdraw-release.sh —")
+    names = {"58": "Briglia CLI 0.1.58", "59": "Briglia CLI 0.1.59"}
+
+    def withdraw(env=None, setup=None, faults=None, offer=dist58, **seed):
+        control(base, "/__control/reset", {"faults": faults or {}})
+        ids = (seed_release(base, offer, "0.1.58", latest=False, **({"name": names["58"]} | seed)),
+               seed_release(base, dist59, "0.1.59", name=names["59"]))
+        if setup:
+            setup(ids)
+        rc, out = run(SCRIPTS / "withdraw-release.sh", {
+            "GH_TOKEN": GH_TOKEN, "REPO": REPO, "GH_API_URL": base, "RELEASE_BASE_URL": base, "WITHDRAW": "0.1.59", "OFFER": "0.1.58",
+            "EXPECTED_PUBKEY": str(key["pub"]), "ATTEMPTS": "3", "RETRY_SLEEP": "0"} | (env or {}))
+        st = control(base, "/__control/state")
+        return rc, out, st, ids, [json.loads(b) for m, b in st["log"] if m == "PATCH-BODY"]
+
+    rc, out, st, (old, bad), patches = withdraw()
+    check("happy path: the earlier release is the newest again", rc == 0 and st["latest_id"] == old
+          and "✔ v0.1.59 is withdrawn, v0.1.58 is offered again" in out, out)
+    check("happy path: only the mark and the title change, never a file, a draft or a deletion",
+          patches == [{"make_latest": "true"}, {"make_latest": "false", "name": "Briglia CLI 0.1.59 (withdrawn)"}]
+          and not any(m in ("DELETE", "POST") and "/repos/" in p for m, p in st["log"])
+          and st["releases"][str(bad)]["name"] == "Briglia CLI 0.1.59 (withdrawn)", str(patches))
+    check("token never appears in the output", GH_TOKEN not in out)
+    rc, out = run(SCRIPTS / "check-supersession.sh", common | {"SEQUENCE": "60", "REF_NAME": "v0.1.60"})
+    check("after a withdrawal the next version can be released", rc == 0 and "supersedes live 58" in out, out)
+    rc, out = run(SCRIPTS / "publish-release.sh", pub_env | {"REF_NAME": "v0.1.59", "VERSION": "0.1.59", "DIST": str(dist59)})
+    check("the withdrawn version itself can't be published again", rc != 0 and "immutability forbids republish" in out, out)
+
+    again = lambda ids: run(SCRIPTS / "withdraw-release.sh", {
+        "GH_TOKEN": GH_TOKEN, "REPO": REPO, "GH_API_URL": base, "RELEASE_BASE_URL": base, "WITHDRAW": "0.1.59", "OFFER": "0.1.58",
+        "EXPECTED_PUBKEY": str(key["pub"]), "ATTEMPTS": "1", "RETRY_SLEEP": "0"})
+    rc, out, st, _, patches = withdraw(setup=again)
+    check("a second run finds it done and changes nothing", rc == 0 and "already the newest" in out and len(patches) == 2, out)
+
+    rc, out, st, (old, bad), _ = withdraw(faults={"patch": "500_noapply"})
+    check("the change fails: said clearly, nothing claimed", rc != 0 and "NOT WITHDRAWN" in out and st["latest_id"] == bad, out)
+    rc, out, st, (old, bad), _ = withdraw(faults={"patch": "502_apply"})
+    check("the change is made but answered 502: the re-read decides", st["latest_id"] == old and "NOT WITHDRAWN" not in out, out)
+    rc, out, st, (old, bad), _ = withdraw(faults={"patch": "500_name"})
+    check("only the title fails: withdrawn, but not reported as finished",
+          rc != 0 and st["latest_id"] == old and "is withdrawn" in out and "run this again" in out, out)
+    rc, out, st, (old, bad), _ = withdraw(faults={"patch": "200_oldname"})
+    check("the title is answered with 200 but stays: not reported as finished",
+          rc != 0 and st["latest_id"] == old and "run this again" in out, out)
+    rc, out, st, (old, bad), _ = withdraw(setup=lambda ids: control(base, "/__control/override", {"latest_queue": [ids[1], ids[1]]}))
+    check("the public address follows late: waited for", rc == 0 and st["latest_id"] == old, out)
+    rc, out, st, (old, bad), _ = withdraw({"ATTEMPTS": "2"}, setup=lambda ids: control(base, "/__control/override", {"latest_queue": [ids[1]] * 2}))
+    check("the public address never follows: not reported as finished", rc != 0 and "still serves another version" in out, out)
+
+    refused = {
+        "an offer that was withdrawn itself": (dict(name="Briglia CLI 0.1.58 (withdrawn)"), "was withdrawn itself"),
+        "a draft": (dict(draft=True), "no published release v0.1.58"),
+        "a pre-release": (dict(prerelease=True), "pre-release"),
+        "an older version than the newest": (dict(env={"WITHDRAW": "0.1.58", "OFFER": "0.1.57"}), "no published release v0.1.57"),
+        "a newer version to go back to": (dict(env={"OFFER": "0.1.60"}), "is not older"),
+        "the same version": (dict(env={"OFFER": "0.1.59"}), "is not older"),
+        "a version with a command in it": (dict(env={"OFFER": "0.1.58; id"}), "is not a version"),
+        "an offer that expires soon": (dict(offer=make_dist(work / "dist58-old", "0.1.58", 58, base, key, expires="2026-01-01T00:00:00Z")), "only valid until"),
+        "an offer with a broken signature": (dict(setup=lambda ids: control(base, "/__control/override", {"download_overrides": {
+            "manifest.sig.json": base64.b64encode(tampered_envelope(dist58 / "manifest.sig.json")).decode()}})), "does not authenticate"),
+        "an offer with another version's envelope": (dict(setup=lambda ids: control(base, "/__control/override", {"download_overrides": {
+            "manifest.sig.json": base64.b64encode((dist59 / "manifest.sig.json").read_bytes()).decode()}})), "is for version 0.1.59"),
+        "a release that isn't the newest any more": (dict(setup=lambda ids: seed_release(base, dist59, "0.1.61")), "nothing changed"),
+    }
+    for label, (how, why) in refused.items():
+        rc, out, st, (old, bad), patches = withdraw(**how)
+        check(f"refused, nothing changed: {label}", rc != 0 and why in out and not patches and st["latest_id"] != old, out)
+
+    wd = (REPO_ROOT / ".github/workflows/withdraw.yml").read_text()
+    check("withdraw.yml: asks the owner, only on a release tag, no secret, values only through env",
+          "\n    environment: release-sign\n" in wd
+          and "if: vars.RELEASE_CHANNEL_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')\n" in wd and "{ secrets" not in wd
+          and "${{" not in wd.split("run: ")[-1] and wd.count("contents: write") == 1 and "workflow_dispatch:" in wd and "push:" not in wd, wd)
+
+    # ------------------------------------------------------------------
     print("— workflow structure —")
     wf = (REPO_ROOT / ".github/workflows/release-signed.yml").read_text()
+    lock = "\nconcurrency:\n  group: briglia-cli-release-signed\n  cancel-in-progress: false\n"
+    check("a release and a withdrawal never run at the same time", lock in wf and lock in wd)
     jobs = re.split(r"\n(?=  [a-z][a-z0-9-]*:\n)", wf)
     def job(name):
         return next((j for j in jobs if j.startswith(f"  {name}:\n")), "")
@@ -569,7 +650,7 @@ def body(work, base):
           and "verify-public-release.sh" in verify_prod and "CANDIDATE_TARBALL" in verify_prod)
     check("authorize and publish share the tested supersession script",
           wf.count("check-supersession.sh") == 2 and "publish-release.sh" in publish)
-    uses = re.findall(r"uses: ([^\s@]+)@([0-9a-f]+)", wf)
+    uses = re.findall(r"uses: ([^\s@]+)@([0-9a-f]+)", wf + wd)
     check("every action is pinned to a full commit SHA", uses and all(len(sha) == 40 for _, sha in uses), str(uses))
     check("no script depends on xxd", not any("xxd" in (SCRIPTS / f).read_text().replace("# Also provides hex helpers so no script depends on xxd", "").replace("No xxd anywhere", "")
                                               for f in os.listdir(SCRIPTS) if f.endswith(".sh")))

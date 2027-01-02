@@ -1266,6 +1266,12 @@ extension ConversationManager {
             return "💳 The AI provider says there are no credits left on the account. Details: /status"
         }
         if let pause = error as? PatientRetrySpendPause { return pause.message }
+        if error is ProviderUnreachable {
+            return "📡 I kept trying for about two minutes but couldn't reach the AI provider. The internet connection or DNS seems to be down. Send your message again when it's back. Details: /status"
+        }
+        if case ResponsesFailure.disconnected = error {
+            return "❌ The AI provider's answer kept breaking off before it was complete. Send your message again in a minute. Details: /status"
+        }
         // Phone polish §1.5: the backstop refused the request (no usable
         // provider after a hand edit or a wipe). Failed authentication keeps
         // its own outcome below.

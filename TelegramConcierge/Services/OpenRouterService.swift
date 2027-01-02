@@ -1517,6 +1517,7 @@ actor OpenRouterService {
                 persona: persona, editing: context.editing, lane: lane
             )
             rebuilt.imageLog = imageLog
+            rebuilt.patientRetry = patientRetry
             rebuilt.roomOwner = conversation.roomOwner
             do {
                 response = try await generateResponses(rebuilt, context: context)

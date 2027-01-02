@@ -48,6 +48,7 @@ struct UpgradeStatus {
             out["created"] = record.created
             out["updated"] = record.updated
             out["recipients"] = record.recipients
+            if record.automatic == true { out["automatic"] = true }
         }
         return out
     }
@@ -59,7 +60,11 @@ struct UpgradeStatus {
         ]
         if let latest = observation.latest {
             var fields: [String: Any] = ["version": latest.version, "security": observation.security]
-            if !compact { fields["sequence"] = latest.sequence }
+            if !compact {
+                fields["sequence"] = latest.sequence
+                fields["published"] = observation.published
+                fields["automatic_at"] = observation.automaticFrom
+            }
             result["latest"] = fields
         }
         if compact { result["version"] = adaCLIVersion } else { result["eligible"] = observation.installable }
@@ -81,6 +86,7 @@ struct UpgradeStatus {
         if snapshotBusy { out["snapshot_busy"] = true }
         let setting = UpdateNoticeStore.readSetting(.live)
         out["managed"] = management.managed
+        out["automatic_requests"] = 1
         out["check_enabled"] = setting == .unreadable ? HostStoredState.notKnown as Any : setting.enabled
         out["executable"] = UpgradeService.executableURL.path
         out["cli"] = cli(compact: false)
@@ -88,6 +94,7 @@ struct UpgradeStatus {
         out["app_step_wanted"] = NSNull()
         if available, let record = snapshot?.active, record.appReady, let app = record.app,
            app.state == .wanted, let offer = management.offer, offer == record.offer,
+           !record.automaticOver(UpgradeIntent.automaticApp, now: now),
            record.validity(for: .app, read: { $0.validity() }) == .valid {
             out["app_step_wanted"] = ["id": record.id, "step_gen": app.stepGen, "offer_id": offer.offer_id] as [String: Any]
         }
@@ -107,7 +114,9 @@ struct UpgradeStatus {
                       "check": app?.check ?? "none", "checked_at": app?.checked_at.map { $0 as Any } ?? NSNull()] as [String: Any]
         let active = snapshot?.active
         out["active"] = active.map { Self.intent($0, compact: true, othersBusy: othersBusy) as Any } ?? NSNull()
-        if active == nil, let last = snapshot?.records.max(by: { $0.updated < $1.updated }),
+        // One that started by itself and ended before it began anything is no news.
+        if active == nil, let last = snapshot?.records.filter({ $0.automatic != true || $0.began })
+            .max(by: { $0.updated < $1.updated }),
            last.updated > now - 7 * 86400 {
             out["settled"] = Self.intent(last, compact: true)
         }

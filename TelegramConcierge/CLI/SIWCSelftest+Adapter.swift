@@ -13,7 +13,7 @@ extension SIWCSelftest {
         func install() {
             ResponsesAdapter.siwcSendOverride = { [self] request in
                 lock.lock(); requests.append(request)
-                let reply = replies.isEmpty ? Result<Data, Error>.failure(ResponsesFailure.disconnected) : replies.removeFirst()
+                let reply = replies.isEmpty ? Result<Data, Error>.failure(ResponsesFailure.failed("selftest: no reply scripted")) : replies.removeFirst()
                 let delay = delayNanos
                 lock.unlock()
                 if delay > 0 { try await Task.sleep(nanoseconds: delay) }

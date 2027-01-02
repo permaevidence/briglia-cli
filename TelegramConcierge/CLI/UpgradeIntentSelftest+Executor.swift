@@ -87,7 +87,7 @@ extension UpgradeIntentSelftest {
 extension UpgradeIntentSelftest {
     func crashMatrix(binary: URL) throws {
         var failures: [String] = []
-        let original = ["waiting", "checking", "accepted", "decision", "prepared", "installing", "moved-binary-aside",
+        let original = ["waiting", "checking", "accepted", "decision", "prepared", "installing", "moving-binary-aside", "moved-binary-aside",
                       "moved-bundle-aside", "moved-binary-in", "moved-bundle-in", "placed", "verified",
                       "installed", "journal-committed", "barrier-committed", "restart_pending", "closed",
                       "done", "cancelled", "failed", "revoked", "mixed", "missing", "corrupt", "foreign",
@@ -100,7 +100,7 @@ extension UpgradeIntentSelftest {
                           "cutover", "privacy",
                           "restart-replay", "restart-telegram", "wipe-offset-temp", "extra-wipe-offset-temp",
                           "repair-other", "repair-hosted", "wipe-fresh",
-                          "restart-caption"]
+                          "restart-caption", "noted-binary-aside", "closing"]
         for point in original + additional {
             let home = binary.deletingLastPathComponent().appendingPathComponent(point).appendingPathComponent(binary.lastPathComponent)
             var env = HostContractLab.cleanEnvironment(root: home.path)
@@ -139,6 +139,7 @@ extension UpgradeIntentSelftest {
             let recovered = HostContractLab.run(args, environment: env, timeout: 15)
             if killed.status != 91 || recovered.status != 0 {
                 print("Failed interrupt \(point): \(killed.status) \(killed.output) recovery \(recovered.status) \(recovered.output)")
+                print("✖ interrupted at \(point) — see above")
                 failures.append(point)
             }
         }
@@ -357,6 +358,9 @@ extension UpgradeIntentSelftest {
                 UpgradeJournal.killPoint("done")
                 Foundation.exit(4)
             }
+            if ["verified", "installed", "journal-committed", "barrier-committed", "restart_pending", "closed"].contains(point) {
+                try UpgradeBarrier.wasPutBack("9.9.21", 999)
+            }
             fx.start()
             for _ in 0..<10 {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -371,6 +375,11 @@ extension UpgradeIntentSelftest {
         guard let before = try store.startup(now: now).records.first else { throw ExitCode(1) }
         if ["done", "cancelled", "failed", "revoked"].contains(point) {
             guard !before.active, before.outcome == point else { throw ExitCode(1) }
+            // The one before this start noted it before it moved anything. It went through, so nothing is left of that.
+            if point == "done" {
+                guard UpgradeBarrier.releaseIdentity(of: settings.executable)?.sequence == 999,
+                      !FileManager.default.fileExists(atPath: settings.paths.putBack.path) else { throw ExitCode(1) }
+            }
             return
         }
         if ["waiting", "checking", "accepted"].contains(point) {
@@ -478,10 +487,26 @@ extension UpgradeIntentSelftest {
         }
         try UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
         let after = store.read(now: now).value?.find(before.id)
-        if ["decision", "prepared", "installing", "moved-binary-in", "moved-bundle-in", "placed", "rollback-recorded", "unlink"].contains(point) {
+        if ["decision", "prepared", "installing", "moving-binary-aside", "noted-binary-aside", "moved-binary-in", "moved-bundle-in", "placed", "rollback-recorded", "unlink"].contains(point) {
             guard case .absent = UpgradeBarrier.journal(), UpgradeCoordinator.settlePrevious(settings) == nil else { throw ExitCode(1) }
             guard after?.steps.first?.state == .waiting, after?.attempts == 1, after?.retryAt == now + 900,
                   UpgradeBarrier.releaseIdentity(of: settings.executable)?.sequence == 138 else { throw ExitCode(1) }
+            let untouched = UpgradeBarrier.current()?.untouched
+            guard ["prepared", "installing", "moving-binary-aside", "noted-binary-aside"].contains(point) == (untouched == true) else { throw ExitCode(1) }
+            // Only what was moved counts, and it is still known after the restart. Interrupted just before the first move,
+            // it counts as well: then it waits for a person.
+            guard UpgradeBarrier.automaticRefusal(999) == (point == "decision" || untouched == true && point != "noted-binary-aside" ? nil : .putBack) else {
+                print("\(point): \(String(describing: UpgradeBarrier.automaticRefusal(999))) for one that nobody asked for")
+                throw ExitCode(1)
+            }
+            if ["prepared", "moving-binary-aside", "noted-binary-aside", "moved-bundle-in"].contains(point) {
+                // The same interruption of one that nobody asked for: only what was moved counts as put back.
+                var own = before
+                own.startByItself(for: Self.testAdoptionID)
+                try store.withFiles { try $0.save(own) }
+                try UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
+                guard store.read(now: now).value?.find(before.id)?.cli?.publicOutcome == (point == "moved-bundle-in" ? "rolled_back" : "not_started") else { throw ExitCode(1) }
+            }
             if point == "placed" {
                 UpgradeBarrier.reexecIfOlder(runningSequence: 999, executable: settings.executable) { path, _ in
                     Foundation.exit(path == settings.executable.path ? 0 : 1)
@@ -490,6 +515,20 @@ extension UpgradeIntentSelftest {
             }
         } else {
             guard after?.outcome == "done", after?.evidence?.pair == evidence.pair else { throw ExitCode(1) }
+            if ["verified", "installed", "journal-committed", "barrier-committed", "restart_pending"].contains(point) {
+                // Until the update is closed, the previous version could still be put back. So it stays noted that long.
+                guard UpgradeBarrier.automaticRefusal(999) == .putBack, UpgradeCoordinator.closeIfPossible(settings) else {
+                    print("\(point): \(String(describing: UpgradeBarrier.automaticRefusal(999))) before it was closed, \(UpgradeBarrier.current()?.state.rawValue ?? "no barrier")")
+                    throw ExitCode(1)
+                }
+            }
+            if point == "closing" {
+                // Closed, and interrupted before anything was cleared away. The next start does that.
+                guard UpgradeBarrier.current()?.state == .closed, UpgradeBarrier.automaticRefusal(999) == .putBack,
+                      UpgradeCoordinator.settlePrevious(settings) == nil else { throw ExitCode(1) }
+            }
+            // It had been put back once before (below, at the start of these). Now it is in place.
+            guard case .absent = UpgradeBarrier.readFile(settings.paths.putBack, as: UpgradeBarrier.PutBack.self) else { throw ExitCode(1) }
         }
     }
 

@@ -98,6 +98,15 @@ extension ResponsesAdapter {
         }
     }
 
+    /// The login for the next send, renewed first when it is due or when the
+    /// provider just refused it (`rejectedAccess`).
+    static func siwcLogin(_ source: SIWCCredentialSource, request: URLRequest, rejectedAccess: String?,
+                          budget: SendBudget?) async throws -> SIWCTokens {
+        try siwcPreSend(source, request: request)
+        return try await source.store.credential(clientId: source.clientId, generation: source.generation, rejectedAccess: rejectedAccess,
+                                                 refresh: siwcRefresher(source, budget: budget))
+    }
+
     static func siwcRefresher(_ source: SIWCCredentialSource, budget: SendBudget?) -> (String) async throws -> SIWCRefreshed {
         let scopes = (try? source.store.readTokens()?.record(source.clientId)?.tokens?.scopes) ?? nil
         let refresh = SIWCSignIn.refresher(auth: SIWCAuthClient(), clientId: source.clientId,
@@ -114,26 +123,46 @@ extension ResponsesAdapter {
                                  ambientRole: diagnosticsAmbientRole)
         try WireInterceptForTesting.check("responses", request.httpBody)
         let allowed = Set((tools ?? []).map { $0.function.name })
-        var usedAccess: String?
+        var usedAccess: String?, rejectedAccess: String?
         var didRefreshAfter401 = false
         var attempt = 0, dispatch = 0, silenceTimeouts = 0
+        var networkWait = networkWait
         // Plan state (§5.1): the gate before every send and retry; the
         // classified answer is recorded with the episode it started under.
         var planTicket: SIWCPlanState.Ticket?
+        // What became of this request's last send, for the gate below.
+        var lastSend: (failure: Error, episode: Int)?
         while attempt < 4 {
             try Task.checkCancellation()
+            var sent = false
             do {
                 try context.sendBudget?.requireCapacity()
+                // A refused token is renewed BEFORE the plan gate: a renewal is
+                // no model send, and a paused plan that refuses the second send
+                // must not leave the refused token in use for the next turn.
+                var renewed: SIWCTokens?
+                if let refused = rejectedAccess {
+                    renewed = try await Self.siwcLogin(source, request: request, rejectedAccess: refused, budget: context.authBudget)
+                    rejectedAccess = nil
+                }
                 planTicket = nil
-                planTicket = try SIWCPlanState.admitCurrent(source)
-                try Self.siwcPreSend(source, request: request)
-                let tokens = try await source.store.credential(clientId: source.clientId, generation: source.generation,
-                                                              refresh: Self.siwcRefresher(source, budget: context.authBudget))
+                do { planTicket = try SIWCPlanState.admitCurrent(source) } catch {
+                    // A paused plan allows one send, and this request used it:
+                    // say what became of it, not that nothing was sent. A pause
+                    // that began since then speaks for itself.
+                    if let lastSend, SIWCPlanState.entry(source.store, clientId: source.clientId)?.episode == lastSend.episode { throw lastSend.failure }
+                    throw error
+                }
+                let tokens: SIWCTokens
+                if let renewed { tokens = renewed } else {
+                    tokens = try await Self.siwcLogin(source, request: request, rejectedAccess: nil, budget: context.authBudget)
+                }
                 try Task.checkCancellation()
                 try Self.siwcPreSend(source, request: request)
                 request.setValue("Bearer " + tokens.access, forHTTPHeaderField: "Authorization")
                 usedAccess = tokens.access
                 try context.sendBudget?.consume()
+                sent = true
                 dispatch += 1
                 let transport = ResponsesHTTPTransport(routingContext: context)
                 let usage = ResponsesUsageStore()
@@ -174,6 +203,11 @@ extension ResponsesAdapter {
             } catch {
                 try Task.checkCancellation()
                 if let failure = error as? SIWCError { SIWCPlanState.observe(planTicket, .failure(failure)) }
+                // Before the send, only a renewal that certainly never left this
+                // computer is tried again. The store allows ONE recovery after
+                // an unknown outcome, and that belongs to a later request.
+                guard sent || SIWCStore.disposition(error) == .notSent else { throw error }
+                if sent { lastSend = nil }
                 if case ResponsesFailure.http(401, _) = error {
                     guard !didRefreshAfter401 else {
                         try await source.store.requireLogin(source.clientId, generation: source.generation, rejectedAccess: usedAccess)
@@ -181,12 +215,14 @@ extension ResponsesAdapter {
                         SIWCPlanState.observe(planTicket, .failure(failure))
                         throw failure
                     }
-                    try context.sendBudget?.requireCapacity()
+                    // The next pass renews, so an outage there is retried too.
                     didRefreshAfter401 = true
-                    _ = try await source.store.credential(clientId: source.clientId, generation: source.generation,
-                        rejectedAccess: usedAccess, refresh: Self.siwcRefresher(source, budget: context.authBudget))
+                    rejectedAccess = usedAccess
+                    if let planTicket { lastSend = (SIWCError(.transient, SIWCError.renewedMessage), planTicket.episode) }
                     continue
                 }
+                if context.adapterRetries == .standard,
+                   try await networkWait?.waited(after: error, provider: context.providerLabel, model: context.model) == true { continue }
                 var delay = Double(1 << attempt)
                 let retry: Bool
                 if let failure = error as? SIWCError {
@@ -194,9 +230,7 @@ extension ResponsesAdapter {
                 } else if case ResponsesFailure.http(let code, let after) = error {
                     retry = [408, 409, 429, 500, 502, 503, 504].contains(code)
                     if let after { delay = after }
-                } else if let e = error as? URLError {
-                    retry = [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(e.code)
-                } else { retry = false }
+                } else { retry = ModelRetry.isTransport(error) }
                 if let limit = context.silenceTimeoutRetryLimit, ModelSilenceTimeout.isSilence(error) {
                     silenceTimeouts += 1
                     if silenceTimeouts > limit || !(attempt < 3 && context.adapterRetries == .standard) {
@@ -204,6 +238,8 @@ extension ResponsesAdapter {
                     }
                 }
                 guard retry, attempt < 3, context.adapterRetries == .standard else { throw error }
+                if sent, let planTicket { lastSend = (error, planTicket.episode) }
+                Self.noteRetry(error, context: context, attempt: attempt, delay: delay)
                 try await Task.sleep(nanoseconds: UInt64(min(30, max(0, delay)) * 1_000_000_000))
                 attempt += 1
             }
@@ -242,7 +278,14 @@ enum SIWCModels {
         return entry.models
     }
 
+    /// The login for the list could not be had; the list was not asked for.
+    private struct LoginFailure: Error { let error: Error }
+
     static func fetch(_ source: SIWCCredentialSource) async throws -> [Model] {
+        do { return try await load(source) } catch let failure as LoginFailure { throw failure.error }
+    }
+
+    private static func load(_ source: SIWCCredentialSource) async throws -> [Model] {
         var request = URLRequest(url: URL(string: SIWCEndpoint.modelsURL)!)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -255,7 +298,10 @@ enum SIWCModels {
         do {
             tokens = try await source.store.credential(clientId: source.clientId, generation: source.generation,
                                                        refresh: ResponsesAdapter.siwcRefresher(source, budget: nil))
-        } catch let failure as SIWCError { SIWCPlanState.observe(planTicket, .failure(failure)); throw failure }
+        } catch {
+            if let failure = error as? SIWCError { SIWCPlanState.observe(planTicket, .failure(failure)) }
+            throw LoginFailure(error: error)
+        }
         try ResponsesAdapter.siwcPreSend(source, request: request)
         request.setValue("Bearer " + tokens.access, forHTTPHeaderField: "Authorization")
         let override = adaCLIVersion.hasSuffix("-dev") ? fetchOverride : nil
@@ -286,7 +332,14 @@ enum SIWCModels {
         let models: [Model]
         if let cached = cached(source) { models = cached }
         else {
-            do { models = try await fetch(source) }
+            do { models = try await load(source) }
+            catch let failure as LoginFailure {
+                // As in `siwcSend`: a renewal with an unknown outcome ends the
+                // request, or its own renewal would use up the one recovery at
+                // once. One that never left this computer is tried again there.
+                guard SIWCStore.disposition(failure.error) == .notSent || (failure.error as? SIWCError)?.kind == .busy else { throw failure.error }
+                return
+            }
             catch let error as SIWCError where error.kind != .transient && error.kind != .local && error.kind != .busy {
                 throw error   // definitive: sign-out, sign-in, eligibility, limit, kill switch
             } catch { return } // catalogue temporarily unavailable: the request decides

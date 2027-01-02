@@ -251,6 +251,7 @@ extension OpenRouterService {
         adapter.diagnosticsAmbientRole = ambient == nil ? nil : AmbientStatus.role(for: context)
         // Phone polish §4: never on the subscription or Sign in with ChatGPT.
         if context.subscriptionGeneration == nil, context.siwc == nil { adapter.patientRetry = conversation.patientRetry }
+        adapter.networkWait = NetworkWait(conversation.patientRetry, endpoint: context.endpoint)
         return try await adapter.send(input: input, tools: conversation.tools, receipt: receipt)
     }
 

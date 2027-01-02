@@ -43,6 +43,24 @@ extension ConversationManager {
         return UpgradeWork.shared.free == generation && ownsUpgradeWork && !Task.isCancelled && !HostQuit.shared.accepted
     }
 
+    /// Before one that nobody asked for is taken, and before its app part is allowed: nobody has anything to do, the other
+    /// assistants included, looked at now. What can't be read counts as work. No other request depends on it. The work
+    /// generation of the look comes back, so that the decision can see whether anything has begun since.
+    func everyoneIsFree(for type: String, _ object: [String: Any]) async -> UInt64? {
+        switch type {
+        case "upgrade_request" where object["automatic"] != nil: break
+        case "upgrade_authorize":
+            guard let active = UpgradeIntentStore.live.read(now: upgradeClock()).value?.active, active.automatic == true,
+                  active.transactionID == nil else { return nil }
+        default: return nil
+        }
+        guard let work = UpgradeWork.shared.free, await readyForUpgrade(work) else { return nil }
+        #if os(macOS)
+        if CoordinationMode.active, await !HostDisplayActivity.othersAreFree(self, at: work) { return nil }
+        #endif
+        return UpgradeWork.shared.free == work ? work : nil
+    }
+
     func discardUpgradeStaging() {
         if let tmp = upgradeStaging?.1.tempDirectory { try? FileManager.default.removeItem(at: tmp) }
         upgradeStaging = nil
@@ -50,11 +68,36 @@ extension ConversationManager {
 
     func executeUpgrade(_ expected: UpgradeIntent) async throws {
         guard expected.cliReady, ownsUpgradeWork, !ordinaryUpgradeRunning, !HostQuit.shared.accepted else { return }
+        let store = UpgradeIntentStore.live
+        func change(_ body: (inout UpgradeIntent, Int) -> Void) throws -> Bool {
+            let at = upgradeClock()
+            return try store.transaction(now: at) { files, view in
+                guard var current = view.active, current.id == expected.id, current.generation == expected.generation,
+                      current.cliReady, !current.pending, !current.decided else { return false }
+                let previous = current.grants.map(\.steps)
+                let valid = current.authorize(now: at)
+                if valid {
+                    body(&current, at)
+                } else if current.active {
+                    current.stopped("busy_return", now: at)
+                }
+                if !current.active || previous != current.grants.map(\.steps) || current.steps[0].state != view.active?.steps.first?.state
+                    || current.retryAt != view.active?.retryAt {
+                    try files.save(current)
+                }
+                return valid && current.active
+            }
+        }
         let lock: ProfileFileLock
         switch UpgradeCoordinator.acquire() {
         case .success(let held): lock = held
         case .failure(let failure):
-            guard failure.reason != .busy, !expected.decided else { return }
+            guard !expected.decided else { return }
+            if failure.reason == .busy {
+                // Another update holds the lock. One that nobody asked for doesn't wait for it past its time.
+                if expected.automatic == true { _ = try change { _, _ in } }
+                return
+            }
             try UpgradeIntentStore.live.transaction(now: upgradeClock()) { files, view in
                 guard var current = view.active, current.id == expected.id, current.cliReady, !current.decided else { return }
                 current.stopped(failure.reason.rawValue, now: upgradeClock())
@@ -87,31 +130,20 @@ extension ConversationManager {
                 running: .init(version: adaCLIVersion, sequence: ReleaseSequence.compiled))
             return
         }
-        let store = UpgradeIntentStore.live
-        func change(_ body: (inout UpgradeIntent, Int) -> Void) throws -> Bool {
-            let at = upgradeClock()
-            return try store.transaction(now: at) { files, view in
-                guard var current = view.active, current.id == expected.id, current.generation == expected.generation,
-                      current.cliReady, !current.pending, !current.decided else { return false }
-                let previous = current.grants.map(\.steps)
-                let valid = current.authorize(now: at)
-                if valid {
-                    body(&current, at)
-                } else if current.active {
-                    current.stopped("busy_return", now: at)
-                }
-                if !current.active || previous != current.grants.map(\.steps) || current.steps[0].state != view.active?.steps.first?.state
-                    || current.retryAt != view.active?.retryAt {
-                    try files.save(current)
-                }
-                return valid && current.active
-            }
-        }
         func end(_ code: String) throws {
             _ = try change { $0.stopped(code, now: $1) }
             if code != "busy_return" { discardUpgradeStaging() }
         }
-        if expected.steps.first?.state != .waiting { try end("busy_return"); return }
+        /// For one that nobody asked for: nothing was replaced, and it isn't tried again from here.
+        func drop() throws {
+            _ = try change { $0.notStarted($1) }
+            discardUpgradeStaging()
+        }
+        if expected.steps.first?.state != .waiting {
+            // Interrupted before the decision.
+            if expected.automatic == true { try drop() } else { try end("busy_return") }
+            return
+        }
         guard try change({ _, _ in }), (expected.retryAt ?? 0) <= now else { return }
         let settled = await Task.detached { [settings] in UpgradeCoordinator.settlePrevious(settings) }.value
         guard ownsUpgradeWork, !Task.isCancelled else { return }
@@ -124,36 +156,63 @@ extension ConversationManager {
             return
         }
         let solo = !CoordinationMode.active
+        let permitted = { expected.automatic != true || HostUpdates.shared.permitted(expected.id) }
         guard solo || (MemberEntry.current?.held == true && upgradeMonitorTask?.isCancelled == false),
-              !admissionPaused, let work = UpgradeWork.shared.free, await readyForUpgrade(work) else { return }
+              !admissionPaused, permitted(), let work = UpgradeWork.shared.free, await readyForUpgrade(work) else { return }
         guard try change({ record, at in record.steps[0].state = .checking; record.updated = at }) else { return }
         UpgradeJournal.killPoint("checking")
         func checkpoint() async throws -> Bool {
-            guard await readyForUpgrade(work), solo != CoordinationMode.active else {
+            guard await readyForUpgrade(work), permitted(), solo != CoordinationMode.active else {
                 if ownsUpgradeWork { try end("busy_return") }
                 return false
             }
             return try change { _, _ in }
+        }
+        func failed(_ code: String) async throws {
+            guard expected.automatic == true else {
+                if try await checkpoint() { try end(code) }
+                return
+            }
+            // The failure counts, also when somebody began to work, its time ran out or the Mac app went meanwhile, and
+            // however long the store is busy: otherwise it would try again.
+            while ownsUpgradeWork, !Task.isCancelled {
+                let at = upgradeClock()
+                do {
+                    try store.transaction(now: at) { files, view in
+                        guard var current = view.active, current.id == expected.id, current.generation == expected.generation,
+                              current.automatic == true, !current.decided else { return }
+                        current.stopped(code, now: at)
+                        try files.save(current)
+                    }
+                    return discardUpgradeStaging()
+                } catch UpgradeRefusal.busy { try await Task.sleep(nanoseconds: 250_000_000) }
+            }
         }
         let manifest: ReleaseSigning.Manifest
         do {
             if adaCLIVersion.hasSuffix("-dev"), let fetch = Self.upgradeFetchForTesting { manifest = try await fetch() }
             else { manifest = try await UpgradeService.fetchVerifiedManifest() }
         } catch {
-            if try await checkpoint() { try end(error is ReleaseVerifyError ? "manifest_invalid" : "offline") }
+            try await failed(error is ReleaseVerifyError ? "manifest_invalid" : "offline")
             return
         }
-        guard try await checkpoint() else { return }
-        if let reason = UpgradeService.hostRefusal(manifest) { try end(reason); return }
+        // What came back is judged first, whoever began to work meanwhile.
+        if let reason = UpgradeService.hostRefusal(manifest) { try await failed(reason); return }
         let trust = ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: ReleasePolicy.effective.trustDomain)
-        guard trust.unreadableReason == nil else { try end("trust_refused"); return }
+        guard trust.unreadableReason == nil else { try await failed("trust_refused"); return }
         let observation = UpgradeObservation.verified(manifest, now: upgradeClock(), floor: trust.sequence)
-        if let failure = observation.failure { try end(failure); return }
-        guard !observation.noBuild, let platform = UpgradeService.platformKey else { try end("no_build"); return }
+        tellNotices(observation)
+        if let failure = observation.failure { try await failed(failure); return }
+        guard !observation.noBuild, let platform = UpgradeService.platformKey else { try await failed("no_build"); return }
         guard let target = observation.selection.cli, expected.selection.cli == target,
               case .available(let update) = UpgradeService.decide(manifest: manifest, installedVersion: adaCLIVersion,
                 ownSequence: adaCLIReleaseSequence, persistedSequence: trust.sequence, platform: platform)
-        else { try end("superseded"); return }
+        else { try await failed("superseded"); return }
+        // Judged again with this answer's own clock: this computer's may have jumped ahead since the last look.
+        if expected.automatic == true,
+           observation.seen(since: [UpgradeObservation.current(store.read(now: upgradeClock()).value, now: upgradeClock())])
+            .automaticAt.map({ $0 <= upgradeClock() }) != true { try drop(); return }
+        guard try await checkpoint() else { return }
         guard FileManager.default.isWritableFile(atPath: settings.executable.deletingLastPathComponent().path)
         else { try end("unwritable"); return }
         let staged: StagedUpgrade
@@ -168,7 +227,7 @@ extension ConversationManager {
             sendPhoneCLIProgress(solo ? download : download + pause, for: expected)
             do { (staged, stagedPair) = try await Self.stageCandidate(update) }
             catch {
-                if try await checkpoint() { try end(error is UpgradeService.UpgradeError ? "manifest_invalid" : "offline") }
+                try await failed(error is UpgradeService.UpgradeError ? "manifest_invalid" : "offline")
                 return
             }
             upgradeStaging = (target, staged, stagedPair)
@@ -185,8 +244,8 @@ extension ConversationManager {
                   pair == stagedPair, pair.bundleHash != "absent" else { return nil }
             return pair
         }.value
+        guard let accepted else { try await failed("manifest_invalid"); return }
         guard try await checkpoint() else { return }
-        guard let accepted else { try end("manifest_invalid"); return }
         let evidence = UpgradeIntent.Evidence(target: target, pair: accepted, executable: settings.executable.path)
         guard try change({ record, at in
             record.evidence = evidence
@@ -220,7 +279,7 @@ extension ConversationManager {
             guard let self else { return false }
             if adaCLIVersion.hasSuffix("-dev") { await self.upgradeEventForTesting?("ready") }
             guard solo || (MemberEntry.current?.held == true && self.upgradeMonitorTask?.isCancelled == false) else { return false }
-            return await self.readyForUpgrade(work)
+            return await self.readyForUpgrade(work) && permitted()
         }
         settings.onWaiting = { [weak self] names in
             Task { @MainActor in self?.upgradeWaitingFor = names }
@@ -248,6 +307,9 @@ extension ConversationManager {
         case .publicationFailed(let reason):
             if store.read(now: upgradeClock()).value?.active?.decided == true {
                 try UpgradeCoordinator.reconcileDecision(settings, now: upgradeClock(), running: nil)
+            } else if reason == .recovery, expected.automatic == true {
+                // Something earlier is still unfinished. Nothing of this one was put in place.
+                try drop()
             } else if reason == .recovery {
                 _ = try change { $0.stopped(reason.rawValue, now: $1, rollback: true) }
             } else { try end(reason.rawValue) }

@@ -45,6 +45,7 @@ struct UpgradeIntentStore {
         let lock: ProfileFileLock
 
         private(set) var savedID: String?
+        func forgetSaved() { savedID = nil }
 
         init(directory: HostDir, intents: HostDir, lock: ProfileFileLock) {
             self.directory = directory
@@ -98,7 +99,8 @@ struct UpgradeIntentStore {
         // owner change. Confirm the locked snapshot on explicit lookup or
         // replay without keeping a process-local list of uncertain writes.
         func confirm(_ record: UpgradeIntent, id: String) throws -> Admission {
-            let reply = Admission(intent: record, excluded: record.exclusions?[id] ?? [], joined: id != record.id)
+            let reply = Admission(intent: record, excluded: record.exclusions?[id] ?? [], joined: id != record.id,
+                                  nothing: record.joinedNothing?.contains(id) == true)
             guard intents.flushReplacement(record.id + ".json") else {
                 throw Uncertain(operationID: id, visible: reply)
             }
@@ -334,6 +336,8 @@ struct UpgradeIntentStore {
         let intent: UpgradeIntent
         var excluded: [UpgradeIntent.Kind] = []
         var joined = false
+        /// Joined, but the running update has nothing of what was asked for.
+        var nothing = false
     }
 
     func lookup(now: Int, id: String) throws -> Admission? {
@@ -344,9 +348,12 @@ struct UpgradeIntentStore {
     }
 
     func admit(now: Int, generation: Int, id: String, authority: UpgradeAuthority, token: String?,
-               joinOnly: Bool = false, offerID: String? = nil, bindCurrent: Bool = true,
+               joinOnly: Bool = false, offerID: String? = nil, bindCurrent: Bool = true, automatic: Bool = false,
                terminalRestartPhones: [UpgradeAuthority]? = nil) throws -> Admission? {
-        try transaction(now: now) { files, view in
+        // `briglia upgrade` holds this lock from before its question until it is done.
+        let turn = automatic ? try? UpgradeCoordinator.acquire().get() : nil
+        defer { turn?.release() }
+        return try transaction(now: now) { files, view in
             guard view.epoch.generation == generation else { throw UpgradeRefusal.stale }
             guard view.epoch.accepts(id, now: now) else { throw UpgradeRefusal.token }
             if let original = view.find(id) {
@@ -365,16 +372,27 @@ struct UpgradeIntentStore {
             }
             if let token, token != shown.token { throw UpgradeRefusal.superseded }
             let wanted = check.fresh(now: now) ? shown : UpgradeSelection(offerID: shown.offerID, pending: true)
-            if var current = view.active {
+            // Nobody asked: only by itself, only what was looked at, and only once its wait is over.
+            if automatic, turn == nil || view.active != nil || wanted.pending || token == nil
+                || (wanted.cli != nil && check.automaticAt.map { $0 <= now } != true) { throw UpgradeRefusal.busy }
+            if automatic, let cli = wanted.cli, let refusal = UpgradeBarrier.automaticRefusal(cli.sequence) { throw refusal }
+            if var current = view.active, current.automatic == true, !current.decided, !current.began {
+                // Nobody asked for that one. It makes room, so that nothing of it is left in the person's.
+                current.cancel("cancelled_user", now: now)
+                do { try files.save(current) } catch is Uncertain { throw UpgradeRefusal.busy }
+                // If the person's can't be stored now, they hear about theirs, not about this one.
+                files.forgetSaved()
+            } else if var current = view.active {
                 // A token-bound join never grants an open-ended pending
                 // check. A bare join can join that same one-shot check.
                 let joining = token != nil ? shown : (current.effectiveSelection.pending || shown.cli == nil ? wanted : shown)
                 let excluded = current.join(id: id, authority: authority, wanted: joining, now: now)
                 try files.save(current, operationID: id)
-                return Admission(intent: current, excluded: excluded, joined: true)
+                return Admission(intent: current, excluded: excluded, joined: true, nothing: current.joinedNothing?.contains(id) == true)
             }
             var record = UpgradeIntent(id: id, generation: generation, now: now, selection: wanted, authority: authority)
             if authority == .terminal { record.terminalRestartPhones = terminalRestartPhones }
+            if automatic { record.startByItself(for: host.report?.adoption_id) }
             if wanted.pending && token != nil { record.displayed = shown }
             if wanted.offerID != nil {
                 record.offer = host.offer
@@ -386,14 +404,15 @@ struct UpgradeIntentStore {
         }
     }
 
-    func cancel(now: Int, generation: Int, id: String?, stopped: Bool = false) throws -> UpgradeIntent {
+    /// `automatic`: the Mac app takes back what it started by itself, never what a person asked for.
+    func cancel(now: Int, generation: Int, id: String?, stopped: Bool = false, automatic: Bool = false) throws -> UpgradeIntent {
         try transaction(now: now) { files, view in
             guard generation == view.epoch.generation else { throw UpgradeRefusal.stale }
             let selected: UpgradeIntent?
             if let id { selected = view.find(id) } else { selected = view.active }
             guard var record = selected else { throw UpgradeRefusal.unknown }
-            if record.cancellable {
-                record.cancel(stopped ? "cancelled_stop" : "cancelled_user", now: now)
+            if record.cancellable, !automatic || record.automatic == true {
+                record.cancel(stopped ? "cancelled_stop" : "cancelled_user", detail: automatic ? "taken_back" : nil, now: now)
                 try files.save(record, operationID: id)
             } else {
                 _ = try files.confirm(record, id: id ?? record.id)

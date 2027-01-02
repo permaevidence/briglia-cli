@@ -12,7 +12,8 @@ A run is judged on its output:
   twice counts against the suite, as a miss does.
 - **missed**: the run ended 0, or no line names the witness. A line names
   the witness only when it starts with `✖ <check> ` (with the space:
-  `✖ CH10 …` does not name `CH1`).
+  `✖ CH10 …` does not name `CH1`) or is nothing but `✖ <check>`, as from a
+  check that prints no detail.
 - **precondition**: caught, but every line naming the witness is a product
   precondition guard of the selftests (`log.check("<check> <text>", false)`
   with literal text: a phone could not be paired, a code not made, …): the
@@ -52,7 +53,7 @@ def judge(output, returncode, check, preconditions):
     lines = output.splitlines()
     if any(line.startswith(SETUP) for line in lines):
         return "inconclusive"
-    named = [line for line in lines if line.startswith("✖ " + check + " ")]
+    named = [line for line in lines if line == "✖ " + check or line.startswith("✖ " + check + " ")]
     if returncode == 0 or not named:
         return "missed"
     if all(_is_precondition(line, preconditions) for line in named):
@@ -72,6 +73,10 @@ def selftest():
          judge("✖ CH10 another check — detail\n", 1, "CH1", pre), "missed"),
         ("a `✖ CH1 ` line names the witness CH1",
          judge("✖ CH1 the check — detail\n", 1, "CH1", pre), "assertion"),
+        ("a line that is nothing but the witness names it",
+         judge("✖ a whole sentence\n", 1, "a whole sentence", pre), "assertion"),
+        ("a longer sentence doesn't name a witness that ends within a word",
+         judge("✖ a whole sentences\n", 1, "a whole sentence", pre), "missed"),
         ("caught only on a precondition line is counted as such",
          judge("✖ FC1 a second phone paired\n", 1, "FC1", pre), "precondition"),
         ("a precondition line next to the witness's assertion counts as an assertion",

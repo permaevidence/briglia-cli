@@ -77,10 +77,8 @@ struct SIWCSelftest: AsyncParsableCommand {
             return
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-siwc-test-\(UUID())")
-        for (key, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
-            setenv(key, root.appendingPathComponent(directory).path, 1)
-        }
         unsetenv("BRIGLIA_PROFILE"); unsetenv("BRIGLIA_CHATGPT_ROUTE")
+        try SelftestFolders.use(root)
         try PrivateStorage.ensureDirectory(root)
         defer { try? FileManager.default.removeItem(at: root) }
         let c = Checks()
@@ -96,7 +94,7 @@ struct SIWCSelftest: AsyncParsableCommand {
             ("login", Self.loginTests), ("signin", Self.signInTests), ("refresh", Self.refreshTests),
             ("refresh2", Self.refreshRecoveryTests), ("fence", Self.fenceTests),
             ("body", Self.bodyTests), ("route", Self.routeTests), ("adapter", Self.adapterTests),
-            ("adapter2", Self.adapterSignOutTests), ("web", Self.webTests), ("models", Self.modelsTests),
+            ("adapter2", Self.adapterSignOutTests), ("network", Self.networkTests), ("web", Self.webTests), ("models", Self.modelsTests),
             ("errors", Self.errorTests), ("hostile", Self.hostilePrefixTests), ("legacy", Self.legacyUnchangedTests),
             ("round1", Self.round1Tests), ("round1host", Self.round1HostTests), ("round2", Self.round2Tests),
             // Stage C (settings writer and several assistants).

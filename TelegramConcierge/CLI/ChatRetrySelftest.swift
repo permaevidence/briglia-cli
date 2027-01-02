@@ -38,9 +38,7 @@ struct ChatRetrySelftest: AsyncParsableCommand {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-chat-retry-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
-        for (name, child) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
-            setenv(name, root.appendingPathComponent(child).path, 1)
-        }
+        try SelftestFolders.use(root)
         UserDefaults.standard.setVolatileDomain([
             "ada.applyPatchEnabled": false, "ada.shortcutsEnabled": false,
             KeychainHelper.serviceKeysMetadataDefaultsKey: Data("[]".utf8)
@@ -274,6 +272,8 @@ struct ChatRetrySelftest: AsyncParsableCommand {
         let responsesServer = try CaptureServer()
         defer { responsesServer.stop() }
         await Self.patientResponsesChecks(server: responsesServer, check: { check($0, $1, $2) })
+        try await Self.networkChecks(service: service, conversation: conversation, chatServer: openrouterServer, chatContext: openrouterContext,
+                                     check: { check($0, $1, $2) })
 
         print("\n\(failures == 0 ? "✔" : "✖") chat retry selftest: \(total - failures)/\(total) checks passed")
         if failures > 0 { throw ExitCode(1) }

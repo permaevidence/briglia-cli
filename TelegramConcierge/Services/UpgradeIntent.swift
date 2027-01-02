@@ -10,6 +10,8 @@ enum UpgradeRefusal: String, Error {
     case stale = "stale_generation"
     case token = "invalid_token"
     case superseded, revoked, unknown, busy
+    /// Only for one that nobody asked for: this version was put back here before.
+    case putBack = "rolled_back"
 }
 
 /// Generation-scoped, stateless issuance lets a read-only status poll issue
@@ -126,6 +128,27 @@ struct UpgradeIntent: Codable {
         let event: String
         var state: State
     }
+    /// Started by the Mac app without anybody asking, at a quiet moment. It must not begin later, when the person is
+    /// back: it ends instead of waiting long, and is never tried again from here. A person who asks before it began
+    /// gets an update of their own in its place; afterwards this one becomes theirs, and this is nil.
+    var automatic: Bool?
+    /// The process that took an automatic one. No part of it begins in another, only the app's part after the engine
+    /// was replaced for it.
+    var startedIn: HostImage?
+    /// The setup of the Mac app that started it (`HostReport.adoption_id`). No part of it begins for another one.
+    /// Nil once that setup was left: an exchange that was allowed before may still end, and none comes after it.
+    var startedFor: String?
+    var elsewhere: Bool { startedIn != .current && !decided && cli?.state != .done }
+    /// How long the engine may take to begin, how long the Mac app after it, and how often its window may take the step.
+    static let automaticStart = 900, automaticApp = 3600, automaticClaims = 3
+    func automaticOver(_ limit: Int, now: Int) -> Bool {
+        automatic == true && !(-60 ... limit).contains(now - created)
+    }
+    /// Something was replaced for it, or may have been.
+    var began: Bool {
+        barrierID != nil || transactionID != nil
+            || steps.contains { $0.state == .done || $0.detail == "rolled_back" || ["rolled_back", "damaged"].contains($0.outcome ?? "") }
+    }
     enum OrdinaryOrigin: String, Codable { case terminal, telegram }
     var ordinaryOrigin: OrdinaryOrigin?
     // Ambient restart recipients of a bare terminal command, never grants.
@@ -143,8 +166,13 @@ struct UpgradeIntent: Codable {
         var state: State
         var outcome: String?
         var stepGen = 1
+        /// How an automatic one really ended. A version before this one refuses the whole store over an outcome it
+        /// doesn't know, but reads past this.
+        var detail: String?
+        static let details: Set<String> = ["taken_back", "not_started", "rolled_back"]
 
         var publicOutcome: String? {
+            if let detail { return detail }
             if kind == .app, state == .failed, let outcome, !UpgradeIntent.appCodes.contains(outcome) {
                 return "failed"
             }
@@ -163,6 +191,8 @@ struct UpgradeIntent: Codable {
     var aliases: [String] = []
     // Per request, independent of the union of an authority’s grants.
     var exclusions: [String: [Kind]]?
+    /// The requests that joined and have no part in this one: it does nothing they asked for.
+    var joinedNothing: [String]?
     // Successful first check retained while authority cannot be read.
     var initialCheck: UpgradeObservation?
     // Keep CLI evidence at index zero for C1 recovery. Public and execution
@@ -207,6 +237,15 @@ struct UpgradeIntent: Codable {
         if steps.isEmpty { outcome = "up_to_date" }
     }
 
+    /// Nobody gave it permission, and the record says so: a version before this one would otherwise go on with it as
+    /// if a person had asked. That one ends it as revoked.
+    mutating func startByItself(for adoption: String?) {
+        automatic = true
+        startedIn = .current
+        startedFor = adoption
+        grants = [Grant(authority: .app, steps: [])]
+    }
+
     // A decodable but inconsistent record also closes admission. In
     // particular, a terminal outcome cannot hide a non-terminal step.
     var valid: Bool {
@@ -218,7 +257,7 @@ struct UpgradeIntent: Codable {
                   exclusions == nil, deliveries == nil, terminalRestartPhones == nil, selection == UpgradeSelection(), displayed == nil,
                   initialCheck == nil, offer == nil, appFirst == nil, transactionID == nil, claim == nil,
                   authorizationImage == nil, evidence == nil, barrierID == nil, previousPair == nil,
-                  retryAt == nil, steps.count == 1, let cli, cli.stepGen == 1, outcome == aggregate else { return false }
+                  retryAt == nil, automatic == nil, steps.count == 1, let cli, cli.stepGen == 1, outcome == aggregate else { return false }
             if cli.state == .done { return cli.outcome == "done" }
             return cli.state == .failed && ["unknown_outcome", "rolled_back", "stuck_recovery", "cancelled_user",
                 "offline", "older_feed", "trust_refused", "no_build", "unwritable", "needs_newer_host",
@@ -227,6 +266,7 @@ struct UpgradeIntent: Codable {
         if let terminalRestartPhones, grants.first?.authority != .terminal ||
             !terminalRestartPhones.allSatisfy({ $0.origin == "phone" }) { return false }
         if let exclusions, Set(exclusions.keys) != Set(aliases) { return false }
+        guard steps.allSatisfy({ $0.detail == nil || ($0.state.terminal && Step.details.contains($0.detail!)) }) else { return false }
         if let initialCheck, !pending || initialCheck.check != "ok" { return false }
         guard generation >= 0, created >= 0, updated >= 0, (retryAt ?? 0) >= 0,
               !grants.isEmpty, (0...3).contains(attempts), steps.count <= 2,
@@ -302,6 +342,7 @@ struct UpgradeIntent: Codable {
         let excluded = wanted.steps.filter { !included.contains($0) }
         if exclusions == nil { exclusions = Dictionary(uniqueKeysWithValues: aliases.map { ($0, [Kind]()) }) }
         exclusions?[id] = excluded
+        if included.isEmpty && !excluded.isEmpty { joinedNothing = (joinedNothing ?? []) + [id] }
         aliases.append(id)
         if let index = grants.firstIndex(where: { $0.authority == authority }) {
             for kind in included where !grants[index].steps.contains(kind) { grants[index].steps.append(kind) }
@@ -309,19 +350,46 @@ struct UpgradeIntent: Codable {
             grants.append(Grant(authority: authority, steps: included))
         }
         updated = now
+        // What began goes on either way. The rest is this person's only when they asked for all of it.
+        let open = steps.filter { !$0.state.terminal && !($0.kind == .cli ? decided : transactionID != nil) }.map(\.kind)
+        if !included.isEmpty, open.allSatisfy(included.contains) { automatic = nil }
         return excluded
     }
 
-    func validity(for kind: Kind, read: (UpgradeAuthority) -> UpgradeAuthority.Validity) -> UpgradeAuthority.Validity {
+    /// An automatic one: its part in the engine holds while the process that took it runs under the Mac app that
+    /// started it. The app's part is given out only to that app (`authorizeApp`), within its hour, and by that process
+    /// or the one that replaced it for this update.
+    func validity(for kind: Kind, host: HostUpdates = .shared, read: (UpgradeAuthority) -> UpgradeAuthority.Validity) -> UpgradeAuthority.Validity {
         let checks = grants.filter { $0.steps.contains(kind) }.map { read($0.authority) }
         if checks.contains(.valid) { return .valid }
+        if automatic == true, kind == .app ? startedFor != nil && !elsewhere : supervised(host) { return .valid }
         return checks.contains(.unknown) ? .unknown : .revoked
     }
 
-    mutating func finish(_ state: State, code: String, now: Int) {
+    func supervised(_ host: HostUpdates) -> Bool {
+        let view = host.view(generation: generation)
+        return startedIn == .current && view.managed && startedFor != nil && view.report?.adoption_id == startedFor
+    }
+
+    /// The app that started an automatic one is being left, another setup of it reports, or this is another process than
+    /// the one that took it: what hasn't begun of it is over for good, whatever is reported next.
+    mutating func endForeign(_ report: HostReport, now: Int) -> Bool {
+        guard automatic == true, active, report.generation == generation,
+              report.updater == "leaving" || report.adoption_id != startedFor || elsewhere else { return false }
+        let before = (steps, startedFor)
+        startedFor = nil
+        if !decided { notStarted(now) }
+        if transactionID == nil { endApp(.failed, "not_started", now: now) }
+        return steps != before.0 || startedFor != before.1
+    }
+
+    mutating func notStarted(_ now: Int) { finish(.cancelled, code: "cancelled_user", detail: "not_started", now: now) }
+
+    mutating func finish(_ state: State, code: String, detail: String? = nil, now: Int) {
         guard let cli, !cli.state.terminal else { return }
         steps[0].state = state
         steps[0].outcome = code
+        steps[0].detail = detail
         retryAt = nil
         initialCheck = nil
         if state != .done && appFirst != true && app?.state.terminal == false {

@@ -82,11 +82,11 @@ extension UpgradeIntentSelftest {
                 let records = status.snapshot?.records.filter { $0.updated == clock.now } ?? []
                 let compact = status.phone?.member("settled")
                 let steps = compact?.member("steps")?.arrayValue
-                // Foundation includes platform-specific diagnostics for the missing executable.
-                let textMatches = name == "absent binary"
-                    ? Array(received.dropLast()) == progress && received.last?.hasPrefix("✖ Update failed: install failed mid-swap (") == true
-                        && received.last?.hasSuffix(replies.last ?? "") == true
-                    : received == replies
+                // Foundation includes platform-specific diagnostics for the missing executable, and for one that can't be moved.
+                let start = ["absent binary": "✖ Update failed: install failed mid-swap (", "journal first rename": "✖ Update cancelled: install failed ("][name]
+                let textMatches = start.map {
+                    Array(received.dropLast()) == progress && received.last?.hasPrefix($0) == true && received.last?.hasSuffix(replies.last ?? "") == true
+                } ?? (received == replies)
                 log.check("\(origin) \(name)", textMatches && records.count == 1
                           && records.first?.ordinaryOrigin == origin && records.first?.cli?.outcome == code
                           && compact?.member("origin") == .string(origin.rawValue) && steps?.count == 1
@@ -144,6 +144,13 @@ extension UpgradeIntentSelftest {
                 UpgradeJournal.failSecondCopyForTesting = false
                 UpgradeService.swapHookForTesting = { event, _ in if event == "locked" { flag.set() } }
                 await run("cancel under lock", "cancelled_user", progress + ["✖ Update cancelled: cancelled by the user before anything was installed"])
+                if getuid() != 0 {  // root may write there anyway
+                    let folder = old.binary.deletingLastPathComponent().path
+                    UpgradeService.swapHookForTesting = { event, _ in if event == "installing" { chmod(folder, 0o500) } }
+                    await run("journal first rename", "unwritable", progress + ["); the previous version is still installed"])
+                    chmod(folder, 0o700)
+                } else { print("· not as root: \(origin) journal first rename") }
+                let unmoved = UpgradeBarrier.automaticRefusal(999)
                 UpgradeService.swapHookForTesting = { event, _ in if event == "binary-aside" { flag.set() } }
                 let bad = try Fixture.pair(StoragePaths.dataRoot.appendingPathComponent("bad-" + origin.rawValue), sequence: 999, version: "9.9.21")
                 try fm.removeItem(at: bad.bundle.appendingPathComponent("999"))
@@ -151,6 +158,8 @@ extension UpgradeIntentSelftest {
                 await run("journal rollback despite late cancel", "rolled_back", progress + ["✖ Update cancelled: install failed (the installed build failed its resource check); the previous version is still installed"])
                 log.check("\(origin) journal restored original pair", original != nil && UpgradeBarrier.current()?.rolledBack == original
                           && UpgradeBarrier.identity(binary: old.binary, bundle: old.bundle) == original)
+                log.check("\(origin) journal: only that one is remembered as put back", unmoved == nil && UpgradeBarrier.automaticRefusal(999) == .putBack)
+                UpgradeBarrier.tookIn(999)
                 UpgradeService.swapHookForTesting = nil
                 UpgradeService.stageOverrideForTesting = { _ in
                     try ReleaseTrustStore.store(1000, domain: ReleasePolicy.effective.trustDomain)
@@ -215,8 +224,10 @@ extension UpgradeIntentSelftest {
             }
             let initial = components(scenario.binary ? .old : .absent, scenario.bundle ? .old : .absent)
             UpgradeService.standalonePairForTesting = (candidate, installed.binary)
-            let late = TransportFlag()
+            let late = TransportFlag(), noted = TransportFlag()
             UpgradeService.standaloneFaultForTesting = { point in
+                // An interruption in this moment would leave what is there now.
+                if UpgradeBarrier.automaticRefusal(999) != .putBack { noted.turnOff() }
                 if point == scenario.fault {
                     if !flag.set() { late.turnOff() }
                     throw UpgradeService.UpgradeError(message: point)
@@ -233,7 +244,13 @@ extension UpgradeIntentSelftest {
             await run(scenario.name, scenario.code, progress + [reply])
             log.check(scenario.name + " before and after", initial && (!scenario.binary || !late.isOn)
                       && components(scenario.finalBinary, scenario.finalBundle))
+            let moved = scenario.binary && scenario.fault != "binary-aside"
+            log.check(scenario.name + ": remembered whenever something was moved and the version isn't in place",
+                      UpgradeBarrier.automaticRefusal(999) == (moved ? .putBack : nil))
+            log.check(scenario.name + ": from before the first move on, so that no interruption loses it", noted.isOn)
+            UpgradeBarrier.tookIn(999)
         }
+        try await standaloneNotes(log, candidate: candidate)
         let installed = try Fixture.pair(StoragePaths.dataRoot.appendingPathComponent(UUID().uuidString), sequence: 138, version: "0.2.83")
         UpgradeService.standaloneFaultForTesting = nil
         UpgradeService.standalonePairForTesting = (candidate, installed.binary)
@@ -242,5 +259,45 @@ extension UpgradeIntentSelftest {
         await run("before publication", "cancelled_user", progress + ["✖ Update failed: Update cancelled."])
         log.check("pre-decision cancellation leaves both originals", old != nil
                   && old == UpgradeBarrier.identity(binary: installed.binary, bundle: installed.bundle))
+    }
+    /// The same installation without `/upgrade` around it.
+    @MainActor private func standaloneNotes(_ log: HostCheckLog, candidate: StagedUpgrade) async throws {
+        let note = UpgradeBarrier.Paths.live.putBack
+        func place(_ fault: String? = nil, _ other: StagedUpgrade? = nil) async throws -> (error: Error?, old: Bool, new: Bool) {
+            let candidate = other ?? candidate
+            let installed = try Fixture.pair(StoragePaths.dataRoot.appendingPathComponent(UUID().uuidString), sequence: 138, version: "0.2.83")
+            let before = UpgradeBarrier.identity(binary: installed.binary, bundle: installed.bundle)
+            UpgradeService.standalonePairForTesting = (candidate, installed.binary)
+            UpgradeService.standaloneFaultForTesting = { if $0 == fault { throw UpgradeService.UpgradeError(message: $0) } }
+            var failed: Error?
+            do {
+                try await UpgradeService.downloadAndInstall(.init(version: candidate.version, sequence: candidate.sequence, url: "", sha256: "", size: 0),
+                                                            allowSudo: false, progress: { _ in })
+            } catch { failed = error }
+            let after = UpgradeBarrier.identity(binary: installed.binary, bundle: installed.bundle)
+            return (failed, after == before, after == UpgradeBarrier.identity(binary: candidate.binary, bundle: candidate.bundle))
+        }
+        mkdir(note.path, 0o700)
+        let blocked = try await place()
+        rmdir(note.path)
+        log.check("if it can't be noted, nothing is moved", blocked.old && blocked.error.map { UpgradeService.Failure.classify($0).code } == "unwritable",
+                  blocked.error.map { "\($0)" } ?? "installed")
+        try UpgradeBarrier.wasPutBack("9.9.20", 998)
+        let unmoved = try await place("binary-aside")
+        log.check("what was noted of another version is there again when nothing is moved", unmoved.old && unmoved.error != nil
+                    && UpgradeBarrier.automaticRefusal(998) == .putBack && UpgradeBarrier.automaticRefusal(999) == nil)
+        let good = try await place()
+        log.check("an update that simply works leaves no note behind", good.new && good.error == nil && !FileManager.default.fileExists(atPath: note.path),
+                  good.error.map { "\($0)" } ?? "")
+        // A newer version was put back, and then somebody installs an older one.
+        let older = try Fixture.pair(StoragePaths.dataRoot.appendingPathComponent(UUID().uuidString), sequence: 998, version: "9.9.20")
+        try UpgradeBarrier.wasPutBack("9.9.21", 999)
+        let undone = try await place("bundle-in", older)
+        log.check("an older version that is put back as well: both are remembered", undone.old && undone.error != nil
+                    && UpgradeBarrier.automaticRefusal(999) == .putBack && UpgradeBarrier.automaticRefusal(998) == .putBack && UpgradeBarrier.automaticRefusal(1000) == nil)
+        let taken = try await place(nil, older)
+        log.check("an older version that simply works: the newer one is still remembered", taken.new && taken.error == nil
+                    && UpgradeBarrier.automaticRefusal(999) == .putBack, taken.error.map { "\($0)" } ?? "")
+        UpgradeBarrier.tookIn(999)
     }
 }

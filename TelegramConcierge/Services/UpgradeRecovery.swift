@@ -110,7 +110,7 @@ extension UpgradeCoordinator {
                pair == intent.previousPair, barrier.committedBinarySHA256 == nil,
                barrier.rolledBack == pair || (phase == nil && intent.steps.first?.state == .deciding) {
                 guard UpgradeCoordinator.settlePrevious(settings) == nil else { throw UpgradeRefusal.unreadable }
-                return "rollback"
+                return barrier.rolledBack == pair && barrier.untouched != true ? "rollback" : "unplaced"
             }
             guard pair == evidence.pair, barrier.state != .stuck,
                   barrier.committedBinarySHA256 == pair.binarySHA256 ||
@@ -137,7 +137,11 @@ extension UpgradeCoordinator {
             switch result {
             case "done": record.finish(.done, code: result, now: now)
             case "restart_pending": record.steps[0].state = .restartPending
-            case "rollback":
+            case "unplaced" where record.automatic == true:
+                record.barrierID = nil
+                record.previousPair = nil
+                record.notStarted(now)
+            case "rollback", "unplaced":
                 record.stopped("stuck_recovery", now: now, rollback: true)
                 _ = record.authorize(now: now)
             default: record.finish(.failed, code: "unknown_outcome", now: now)
@@ -277,12 +281,14 @@ extension UpgradeCoordinator {
         barrier.executable = exe.path
         barrier.state = .closed
         barrier.rolledBack = nil
+        barrier.untouched = nil
         barrier.reason = UpgradeJournal.repairReason
         barrier.committedBinarySHA256 = verified.binarySHA256
         barrier.replacement = record
         barrier.replacementJournalSHA256 = try UpgradeJournal.repairJournalDigest(paths)
         try UpgradeBarrier.writeBarrier(barrier, paths)
         UpgradeJournal.killPoint("repair-closed")
+        UpgradeBarrier.tookIn(sequence, paths)
         try UpgradeJournal.removeRepairJournal(paths)
         placement.release()
         try reconcileDecision(settings, now: now, running: identity)

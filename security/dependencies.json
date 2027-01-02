@@ -934,14 +934,14 @@
    "exposure": "python pack (macos-arm64, linux-arm64, linux-x64); the skills open untrusted files with it",
    "gap": null,
    "group": "T2 python pack (per-platform hashed locks)",
-   "id": "pypi:pack:pillow==13.0.0",
+   "id": "pypi:pack:pillow==13.1.0",
    "name": "pillow",
    "owner": "briglia-private",
    "pin": "sha256 wheel hash in the pack lock",
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "packs/python/macos-arm64.lock",
-   "version": "13.0.0",
+   "version": "13.1.0",
    "watch": "osv"
   },
   {
@@ -1350,14 +1350,14 @@
    "exposure": "installed with pip --require-hashes --no-deps --only-binary into ~/.local/share/briglia/runtime/python; used by the document skills on untrusted files",
    "gap": null,
    "group": "U4 private Python venv (universal hashed lock)",
-   "id": "pypi:venv:pillow==13.0.0",
+   "id": "pypi:venv:pillow==13.1.0",
    "name": "pillow",
    "owner": "briglia-private",
    "pin": "sha256 wheel hashes in the lock",
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "TelegramConcierge/Resources/PythonEnv/requirements.lock",
-   "version": "13.0.0",
+   "version": "13.1.0",
    "watch": "osv"
   },
   {

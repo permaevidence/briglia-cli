@@ -56,19 +56,27 @@ extension PickerService {
         if case .timeout? = answer { throw Timeout() }
         guard case .ok(let endpoints)? = answer, !endpoints.isEmpty,
               endpoints.count <= Pin.HostListing.maxEndpoints else { throw Refusal(.unavailable) }
-        let model = try Self.routerModel(query.model, current.stored, tables: inputs.tables)
-        let pins = OpenRouterPinMap.effectivePin(current.stored, model: query.model) ?? []
-        let offered = OpenRouterHostRows.rows(endpoints, pinned: pins, presetSlug: model.preset)
-        guard offered.total == offered.rows.count else { throw Refusal(.unavailable) }
-        let rows = try offered.rows.map { row -> PickerHosts.Row in
-            guard !CredentialCatalog.looksLikeCredential(row.slug, store: current.stored),
-                  !CredentialCatalog.looksLikeCredential(row.name, store: current.stored) else { throw Refusal(.unavailable) }
-            return try PickerHosts.Row(slug: row.slug, name: row.name, degraded: row.degraded)
-        }
-        let hosts = try PickerHosts(query: query, model: model, rows: rows)
+        let offered = try Self.offer(query.model, endpoints, store: current.stored, tables: inputs.tables)
+        let hosts = try PickerHosts(query: query, model: offered.model, rows: offered.rows)
         guard Self.safe(hosts.json.encoded(), store: current.stored) else { throw Refusal(.unavailable) }
         try check(access)
         return Listing(hosts: hosts, endpoints: endpoints)
+    }
+
+    /// The companies that run one model, without prices. No list at all when
+    /// one of them has no usable name or repeats a saved credential.
+    static func offer(_ id: String, _ endpoints: [Pin.Endpoint], store: Store,
+                      tables: RoutePicker.Levels) throws -> (model: PickerModel, rows: [PickerHosts.Row]) {
+        let model = try routerModel(id, store, tables: tables)
+        let pins = OpenRouterPinMap.effectivePin(store, model: id) ?? []
+        let offered = OpenRouterHostRows.rows(endpoints, pinned: pins, presetSlug: model.preset)
+        guard offered.total == offered.rows.count else { throw Refusal(.unavailable) }
+        let rows = try offered.rows.map { row -> PickerHosts.Row in
+            guard !CredentialCatalog.looksLikeCredential(row.slug, store: store),
+                  !CredentialCatalog.looksLikeCredential(row.name, store: store) else { throw Refusal(.unavailable) }
+            return try PickerHosts.Row(slug: row.slug, name: row.name, degraded: row.degraded)
+        }
+        return (model, rows)
     }
 
     /// Also used on settlement. A pending choice never supplies a delta
@@ -141,10 +149,11 @@ extension PickerService {
         let box = SettingsCaptureBox(base: base)
         try await SettingsCapture.$current.withValue(box) {
             _ = box.snapshot()
-            if let live {
+            if let live, let model = live.hosts.model {
                 box.recordRoutePicker(row.id)
                 if base != state.stored { try KeychainHelper.transaction { $0 = state.stored } }
-                try Self.captureRouter(selection, listing: live, stored: state.stored, tables: inputs.tables)
+                try Self.captureRouter(selection, model: model, rows: live.hosts.rows, endpoints: live.endpoints,
+                                       stored: state.stored, tables: inputs.tables)
             } else {
                 _ = try await RoutePicker.captureRoute(row, model: selection.model, effort: selection.effort.rawValue,
                     current: state.routes, base: base, stored: state.stored, capture: box, isolation: isolation)
@@ -154,15 +163,15 @@ extension PickerService {
         return Capture(box: box, epoch: epoch, state: state, listing: live?.hosts)
     }
 
-    private static func captureRouter(_ selection: PickerSelection, listing: Listing, stored: Store,
-                                      tables: RoutePicker.Levels) throws {
-        guard let host = selection.host, let model = listing.hosts.model else { throw Refusal(.invalid) }
+    static func captureRouter(_ selection: PickerSelection, model: PickerModel, rows: [PickerHosts.Row],
+                              endpoints: [Pin.Endpoint], stored: Store, tables: RoutePicker.Levels) throws {
+        guard let host = selection.host else { throw Refusal(.invalid) }
         let destination = selection.model
         let choice: Pin.HostChoice?
         let required: [String]
         switch host {
         case .company(let slug):
-            guard listing.hosts.rows.contains(where: { $0.slug == slug }) else { throw Refusal(.unavailable) }
+            guard rows.contains(where: { $0.slug == slug }) else { throw Refusal(.unavailable) }
             required = [slug]
             choice = .pin(required)
         case .automatic:
@@ -179,7 +188,7 @@ extension PickerService {
             choice = nil
         }
         for pin in required {
-            guard case .served = Pin.validate(pin: pin, endpoints: listing.endpoints) else { throw Refusal(.unavailable) }
+            guard case .served = Pin.validate(pin: pin, endpoints: endpoints) else { throw Refusal(.unavailable) }
         }
         // Never allow the legacy "unserved → release" or automatic preset
         // decisions to substitute a host. Migrate the source first, then
@@ -194,7 +203,7 @@ extension PickerService {
             if ProviderProfiles.activeProfile() != .openrouter { try ProviderProfiles.activate(.openrouter) }
         }
         if let choice {
-            let verified = Pin.HostListing(model: destination, result: .success(listing.endpoints))
+            let verified = Pin.HostListing(model: destination, result: .success(endpoints))
             _ = try Pin.commitHostChoice(model: destination, choice: choice, listing: verified,
                                          expected: .of(KeychainHelper.loadSnapshot()))
         }

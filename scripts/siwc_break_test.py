@@ -177,8 +177,7 @@ BREAKS = [
     ("S49 a 200 SIWC stream without Content-Type is not read as SSE", "sse: a 200 SIWC stream with no Content-Type", S + "ResponsesStream.swift",
      "                self.assembler.subscription = subscription || siwc\n", "                self.assembler.subscription = subscription\n"),
     ("S50 the usage limit is retried", "errors: usage limit → no retry", W + "ResponsesAdapter+SIWC.swift",
-     "                    retry = failure.kind == .transient\n                } else if case ResponsesFailure.http(let code, let after) = error {\n                    retry = [408, 409, 429, 500, 502, 503, 504].contains(code)\n                    if let after { delay = after }\n                } else if let e = error as? URLError {\n                    retry = [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(e.code)\n                } else { retry = false }\n                if let limit",
-     "                    retry = failure.kind == .transient || failure.kind == .limitReached\n                } else if case ResponsesFailure.http(let code, let after) = error {\n                    retry = [408, 409, 429, 500, 502, 503, 504].contains(code)\n                    if let after { delay = after }\n                } else if let e = error as? URLError {\n                    retry = [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(e.code)\n                } else { retry = false }\n                if let limit"),
+     "                    retry = failure.kind == .transient\n", "                    retry = failure.kind == .transient || failure.kind == .limitReached\n"),
     # ---- Stage C (settings writer and several assistants); 6th field = selftest group ----
     ("C1 the SIWC selection keeps the legacy selection keys", "select: the SIWC selection removes this assistant's legacy selection keys",
      W + "SIWCSelection.swift", "        for key in legacySelectionKeys { delta[key] = String?.none }\n        return delta", "        return delta", "c-select"),
@@ -256,8 +255,8 @@ BREAKS = [
     ("C36 SIWC locks are not taken", "locks: legacy auth lock, then SIWC lock", SS + "SettingsWriter.swift",
      "        guard let first = stores.first else { return try await withSIWCLocks(siwc, body) }", "        guard let first = stores.first else { return try await body() }", "c-writer"),
     ("C37 a 'login changed' refresh is swallowed and the send repeated", "login changed: exactly one inference request", W + "ResponsesAdapter+SIWC.swift",
-     "                    _ = try await source.store.credential(clientId: source.clientId, generation: source.generation,\n                        rejectedAccess: usedAccess,",
-     "                    _ = try? await source.store.credential(clientId: source.clientId, generation: source.generation,\n                        rejectedAccess: usedAccess,", "c-notes"),
+     "                    rejectedAccess = usedAccess\n",
+     "                    _ = try? await source.store.credential(clientId: source.clientId, generation: source.generation, rejectedAccess: usedAccess, refresh: Self.siwcRefresher(source, budget: context.authBudget))\n", "c-notes"),
     ("C38 save decides 'in use' without this assistant's binding", "save: route-neutral", SS + "SettingsWriter+SIWC.swift",
      "        do { try siwcJournal(attempt, label: \"ChatGPT sign-in\", kind: \"siwc-save\", effects: [effect]) } catch {",
      "        try? KeychainHelper.save(key: \"siwc-break\", value: \"1\")\n        do { try siwcJournal(attempt, label: \"ChatGPT sign-in\", kind: \"siwc-save\", effects: [effect]) } catch {", "c-writer"),
@@ -481,7 +480,12 @@ def build(tree, scratch):
     if r.returncode != 0:
         raise RuntimeError("build failed:\n" + (r.stdout + r.stderr)[-3000:])
     out = run(["swift", "build", "--build-system", "native", "--scratch-path", str(scratch), "--show-bin-path"], tree).stdout.strip()
-    return Path(out) / "briglia"
+    # A private name: on macOS a program named `briglia` shares the installed
+    # one's preferences. Beside the built one, where its resources are.
+    program = Path(out) / "briglia-siwcbreak"
+    program.unlink(missing_ok=True)
+    os.link(Path(out) / "briglia", program)
+    return program
 
 
 def selftest(binary, workdir, group=None):

@@ -24,6 +24,7 @@ extension SIWCStore {
             if failure.kind == .signInRequired { return .terminal }
             if failure.kind == .invalidClient { return .invalidClient }
         }
+        if let failure = error as? SubscriptionError, failure.notSent { return .notSent }
         if error is AuthBudgetExhausted || error is SendBudgetExhausted { return .notSent }
         return .ambiguous
     }

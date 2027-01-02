@@ -38,6 +38,8 @@ enum RoutePicker {
         var rows: [Row] = []
         var active: String?
         var basis = OpenRouterPinMap.sha256("route_picker_v1:unavailable")
+        /// Who runs each OpenRouter model, as saved. The basis covers it.
+        var hosts: [String: PickerModel] = [:]
         var official: SIWCSettingsOp?
         var legacy: SettingsSubscriptionExpectation?
         /// The shared ChatGPT account, for an additional assistant that has
@@ -49,8 +51,15 @@ enum RoutePicker {
         var json: Object {
             var out: Object = ["providers": rows.map(\.json), "basis": basis]
             if let active { out["active"] = active }
+            if !hosts.isEmpty { out["hosts"] = hosts.mapValues(RoutePicker.hostFields) }
             return out
         }
+    }
+
+    static func hostFields(_ model: PickerModel) -> Object {
+        var out: Object = ["host": (model.host ?? .automatic).value]
+        if let preset = model.preset { out["preset"] = preset }
+        return out
     }
 
     /// The caller-id handler checks the id itself. Reject duplicate JSON
@@ -473,6 +482,11 @@ enum RoutePicker {
                 result.legacy = nil
                 if !result.rows.contains(where: { $0.id == active }) { result.active = nil }
             }
+            for model in result.rows.first(where: { $0.id == Profile.openrouter.rawValue })?.models ?? [] {
+                // It names the model in a request to OpenRouter. Something private pasted into it must not go out with that.
+                guard PickerService.safe(model.id, store: stored) else { continue }
+                result.hosts[model.id] = try? PickerService.routerModel(model.id, stored, tables: tables)
+            }
             return result
         }
     }
@@ -485,7 +499,8 @@ enum RoutePicker {
     /// any provider helper. The writer validates the capture again at idle.
     @MainActor static func apply(_ request: Object) async throws -> OpenRouterProviderPin.PinOutcome? {
         guard let capture = SettingsCapture.current, !capture.readOnly, request.count == 1,
-              let choice = request["route_picker"] as? [String: String], choice.count == 4,
+              let choice = request["route_picker"] as? [String: String],
+              choice.count == 4 || (choice.count == 5 && choice["host"] != nil),
               let basis = choice["basis"], SIWCStore.wellFormedMAC(basis),
               let provider = choice["provider"], let model = choice["model"], let effort = choice["effort"]
         else { throw invalid }
@@ -498,8 +513,68 @@ enum RoutePicker {
         guard let pending = try? SettingsPendingStore.read(), pending.slots.values.allSatisfy(\.isEmpty) else {
             throw SetupAPICore.APIError(code: "conflict", message: SettingsWriter.pickerPendingMessage)
         }
+        if let host = choice["host"] {
+            // Only a model whose company the status names is asked about at OpenRouter.
+            guard current.hosts[model] != nil else { throw invalid }
+            try await captureHost(host, provider: provider, model: model, effort: effort,
+                                  base: base, stored: stored, capture: capture)
+            return nil
+        }
         return try await captureRoute(row, model: model, effort: effort, current: current,
                                       base: base, stored: stored, capture: capture)
+    }
+
+    /// The same exact choice of company as for several assistants. OpenRouter
+    /// must list the company now, and nothing else is chosen in its place.
+    @MainActor private static func captureHost(_ value: String, provider: String, model: String, effort: String,
+                                               base: [String: String], stored: [String: String],
+                                               capture: SettingsCaptureBox) async throws {
+        guard provider == Profile.openrouter.rawValue, let level = PickerEffort(rawValue: effort),
+              let host = try? PickerHost(value: value),
+              let selection = try? PickerSelection(provider: provider, model: model, effort: level, host: host)
+        else { throw invalid }
+        let endpoints = try await listed(model, stored)
+        try Task.checkCancellation()
+        capture.recordRoutePicker(provider)
+        do {
+            let offered = try PickerService.offer(model, endpoints, store: stored, tables: Levels())
+            if base != stored { try KeychainHelper.transaction { $0 = stored } }
+            try PickerService.captureRouter(selection, model: offered.model, rows: offered.rows, endpoints: endpoints,
+                                            stored: stored, tables: Levels())
+        } catch let refusal as PickerService.Refusal {
+            throw refusal.code == .invalid ? invalid : unlisted
+        } catch is OpenRouterProviderPin.PendingLegacyRefusal {
+            throw SetupAPICore.APIError(code: "pending_legacy_pin", message: "Choose a host for the current model first.")
+        } catch let failure as OpenRouterPinMap.PinMapError {
+            throw SetupAPICore.APIError(code: "invalid_value", message: failure.localizedDescription,
+                                        detail: failure == .capacity ? "hosts_full" : nil)
+        } catch is OpenRouterProviderPin.StaleBasis { throw stale }
+    }
+
+    private static let unlisted = SetupAPICore.APIError(code: "host_unavailable", message: "OpenRouter does not list this host for the model. Nothing was saved.")
+
+    private static func listed(_ model: String, _ stored: [String: String],
+                               isolation: isolated (any Actor)? = #isolation) async throws -> [OpenRouterProviderPin.Endpoint] {
+        guard let key = HostStoredState.nonEmpty(stored, KeychainHelper.openRouterApiKeyKey) else { throw unlisted }
+        switch await PhoneStateSnapshot.fetchListing(model: model, apiKey: key) {
+        case .ok(let list)? where !list.isEmpty && list.count <= OpenRouterProviderPin.HostListing.maxEndpoints: return list
+        case .timeout?: throw SetupAPICore.APIError(code: "timeout", message: "OpenRouter did not answer in time.")
+        case nil: throw CancellationError()
+        default: throw SetupAPICore.APIError(code: "listing_failed", message: "Could not read the OpenRouter hosts.")
+        }
+    }
+
+    /// Who runs one of the listed models now. Reads only, with the saved key.
+    @MainActor static func hostsReply(_ model: String) async throws -> Object {
+        let base = try KeychainHelper.strictSnapshot()
+        let (stored, current) = selection(projectedStore(base), from: base, tables: Levels())
+        guard current.hosts[model] != nil else { throw invalid }
+        let endpoints = try await listed(model, stored)
+        guard let offered = try? PickerService.offer(model, endpoints, store: stored, tables: Levels()) else { throw unlisted }
+        let rows = offered.rows.map { ["slug": $0.slug, "name": $0.name, "degraded": $0.degraded] as Object }
+        guard PickerService.safe(rows.map { "\($0["slug"] ?? "") \($0["name"] ?? "")" }.joined(separator: "\n"), store: stored)
+        else { throw unlisted }
+        return hostFields(offered.model).merging(["model": model, "basis": current.basis, "rows": rows]) { $1 }
     }
 
     /// Both pickers use the same validated profile activation and login

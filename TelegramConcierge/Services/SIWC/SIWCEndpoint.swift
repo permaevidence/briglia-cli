@@ -134,6 +134,7 @@ struct SIWCError: Error, LocalizedError, Equatable {
     static let loginChangedMessage = "The ChatGPT login changed while this request was running; start a new request."
     static let signInMessage = "ChatGPT sign-in for Briglia has expired or was revoked. Sign in again."
     static let signedOutMessage = "Signed out of ChatGPT."
+    static let renewedMessage = "ChatGPT asked for a renewed login. That is done now."
     static let limitMessage = "ChatGPT usage limit reached for Briglia. Review your plan or this app's limit in ChatGPT settings (Manage usage: chatgpt.com/settings/usage). No API billing fallback was attempted."
     static let notEnabledMessage = "OpenAI has not enabled Briglia for plan sharing. Nothing will be retried."
     static let notEligibleMessage = "ChatGPT says this account or workspace can't use its plan in Briglia. Nothing will be retried."

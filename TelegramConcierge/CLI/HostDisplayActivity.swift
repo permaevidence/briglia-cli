@@ -136,7 +136,8 @@ enum HostDisplayActivity {
 
     /// The actor pins only existing in-memory admission. File and process
     /// checks, including verification of both local leases, run on the worker.
-    @MainActor static func live(_ manager: ConversationManager) -> Session? {
+    /// `quietAt`: see `DirectoryActivity.extra`.
+    @MainActor static func live(_ manager: ConversationManager, quietAt work: UInt64? = nil) -> Session? {
         guard let initial = owner(manager), let lease = manager.upgradeOwner,
               let image = LiveEnrollment.registeredImage, let member = MemberEntry.current,
               let writer = manager.settingsWriterStorage else { return nil }
@@ -158,7 +159,7 @@ enum HostDisplayActivity {
             return MemberEntry.current === member && member.held && ticket.current
         }, read: { try AssistantRegistry.read(.live) },
         executable: { UpgradeService.executableURL.path },
-        activity: { DirectoryActivity.extra($0, executable: $1) })
+        activity: { DirectoryActivity.extra($0, executable: $1, quietAt: work) })
         return Session(owner: initial, current: { [weak lease] in
             ticket.current && owner(manager) == initial && manager.upgradeOwner === lease &&
                 manager.settingsWriterStorage === writer && manager.upgradeMonitorTask == monitor &&
@@ -186,7 +187,9 @@ enum HostDisplayActivity {
     // Only the worker returns the slot once dispatched. A stalled read
     // disables further samples without holding up any more status replies.
     private static let slot = DispatchSemaphore(value: 1)
-    private static func claim() -> Bool { slot.wait(timeout: .now()) == .success }
+    private static func claim(_ slot: DispatchSemaphore) -> Bool { slot.wait(timeout: .now()) == .success }
+    /// Its own, so that a slow display sample doesn't stand in for an answer that something depends on.
+    private static let strictSlot = DispatchSemaphore(value: 1)
 
     private final class Pending: @unchecked Sendable {
         private let lock = NSLock()
@@ -216,12 +219,24 @@ enum HostDisplayActivity {
     @MainActor static func reply(session: () -> Session?, status: () -> Object,
                                  runtime: Runtime = .live) async -> Object {
         let deadline = runtime.now() + .milliseconds(50)
-        guard !Task.isCancelled, claim() else { return status() }
+        guard !Task.isCancelled, claim(slot) else { return status() }
         guard let session = session(), !Task.isCancelled, runtime.now() < deadline else {
             slot.signal()
             return status()
         }
 
+        let sample = await take(session, slot: slot, deadline: deadline, runtime: runtime)
+
+        var reply = status()
+        guard let sample, !Task.isCancelled, runtime.now() < deadline, session.current(),
+              session.owner.matches(reply, generation: sample.generation),
+              !Task.isCancelled, runtime.now() < deadline else { return reply }
+        reply["display_activity"] = sample.payload
+        return reply
+    }
+
+    /// The slot is taken already. It is free again when the read is over.
+    private static func take(_ session: Session, slot: DispatchSemaphore, deadline: Instant, runtime: Runtime) async -> Sample? {
         let pending = Pending()
         let disarm = runtime.arm(deadline) { pending.finish(nil) }
         let sample: Sample? = await withTaskCancellationHandler {
@@ -239,12 +254,16 @@ enum HostDisplayActivity {
             }
         } onCancel: { pending.finish(nil) }
         disarm()
-
-        var reply = status()
-        guard let sample, !Task.isCancelled, runtime.now() < deadline, session.current(),
-              session.owner.matches(reply, generation: sample.generation),
-              !Task.isCancelled, runtime.now() < deadline else { return reply }
-        reply["display_activity"] = sample.payload
-        return reply
+        return sample
     }
+
+    #if os(macOS)
+    /// Every other assistant is known, and nothing of it runs at this work generation, or it is off. Anything else is no.
+    @MainActor static func othersAreFree(_ manager: ConversationManager, at work: UInt64) async -> Bool {
+        guard let session = live(manager, quietAt: work), claim(strictSlot) else { return false }
+        let sample = await take(session, slot: strictSlot, deadline: .now + .seconds(1), runtime: .live)
+        guard let sample, session.current() else { return false }
+        return sample.extras.allSatisfy { ["free", "off", "failed"].contains($0["state"]) }
+    }
+    #endif
 }

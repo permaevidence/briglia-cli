@@ -205,12 +205,14 @@ HISTORY_NEEDLE = ".github/scripts/release_security.py fetch-history"
 
 
 def history_errors(text):
-    """The Authorize job's release-history download sees this run's token."""
+    """Both release-history downloads see this run's token: the one of the
+    Authorize job, and the one inside the publish lock, where the whole
+    authorization is made again."""
     errs = []
     inv = invocations(text, HISTORY_NEEDLE)
     jobs = [job_id for job_id, _, _, _ in inv]
-    if jobs != ["authorize"]:
-        errs.append(f"expected exactly one release-history download, in authorize; found {jobs}")
+    if jobs != ["authorize", "publish"]:
+        errs.append(f"expected exactly two release-history downloads, in authorize and in publish; found {jobs}")
     for job_id, step, env, cmd in inv:
         raw = env_block(step, 8)
         for k, v in raw.items():
@@ -337,17 +339,19 @@ def main():
         print(f"\n{FAILED} FAILED, {PASSED} passed")
         return 1
 
-    sign_line = "          GITHUB_TOKEN: ${{ github.token }}\n"
+    # The publish step has the same line, so the one of the sign step is found by the line before it.
+    issues_line = "          BRIGLIA_PIN_GATE_ISSUES_TOKEN: ${{ secrets.BRIGLIA_PIN_GATE_ISSUES_TOKEN }}\n"
+    sign_line = issues_line + "          GITHUB_TOKEN: ${{ github.token }}\n"
     auth_line = "          PIN_GATE_GITHUB_TOKEN: ${{ github.token }}\n"
     prefix = 'GITHUB_TOKEN="$PIN_GATE_GITHUB_TOKEN" python3 scripts/pin_gate.py --mode precheck'
     for needle in (sign_line, auth_line, prefix):
         if text.count(needle) != 1:
             check(f"break anchor present exactly once: {needle.strip()!r}", False)
     breaks = [
-        ("sign step GITHUB_TOKEN removed", text.replace(sign_line, "", 1)),
+        ("sign step GITHUB_TOKEN removed", text.replace(sign_line, issues_line, 1)),
         ("sign step GITHUB_TOKEN bound to a secret",
-         text.replace(sign_line, "          GITHUB_TOKEN: ${{ secrets.BRIGLIA_PIN_GATE_ISSUES_TOKEN }}\n", 1)),
-        ("sign step GITHUB_TOKEN empty", text.replace(sign_line, "          GITHUB_TOKEN: ''\n", 1)),
+         text.replace(sign_line, issues_line + "          GITHUB_TOKEN: ${{ secrets.BRIGLIA_PIN_GATE_ISSUES_TOKEN }}\n", 1)),
+        ("sign step GITHUB_TOKEN empty", text.replace(sign_line, issues_line + "          GITHUB_TOKEN: ''\n", 1)),
         ("sign step issues token removed", text.replace(
             "          BRIGLIA_PIN_GATE_ISSUES_TOKEN: ${{ secrets.BRIGLIA_PIN_GATE_ISSUES_TOKEN }}\n", "", 1)),
         ("authorize env line removed", text.replace(auth_line, "", 1)),
@@ -370,7 +374,7 @@ def main():
 
     print("— release-signed.yml: release-history download authenticated —")
     herrs = history_errors(text)
-    check("the authorize release-history download sees this run's github.token", not herrs, "\n".join(herrs))
+    check("both release-history downloads (authorize, publish) see this run's github.token", not herrs, "\n".join(herrs))
     history_code_path_checks()
     if herrs:
         print("  (history deliberate breaks skipped: the real workflow is not valid)")
@@ -378,7 +382,10 @@ def main():
         return 1
     h_line = "          RELEASE_HISTORY_GITHUB_TOKEN: ${{ github.token }}\n"
     h_prefix = 'GITHUB_TOKEN="$RELEASE_HISTORY_GITHUB_TOKEN" python3 .github/scripts/release_security.py fetch-history'
-    for needle in (h_line, h_prefix):
+    p_line = "          REPO: ${{ github.repository }}\n          GITHUB_TOKEN: ${{ github.token }}\n"
+    p_repo = "          REPO: ${{ github.repository }}\n"
+    p_command = 'HISTORY="$(mktemp -d)"\n          python3 .github/scripts/release_security.py fetch-history'
+    for needle in (h_line, h_prefix, p_line, p_command):
         if text.count(needle) != 1:
             check(f"break anchor present exactly once: {needle.strip()!r}", False)
     hbreaks = [
@@ -392,6 +399,13 @@ def main():
         ("history prefix clears the token", text.replace(h_prefix, 'GITHUB_TOKEN="" python3 .github/scripts/release_security.py fetch-history', 1)),
         ("history download moved out of authorize (duplicated into a second command)",
          text.replace(h_prefix, "python3 .github/scripts/release_security.py fetch-history --dry\n          " + h_prefix, 1)),
+        ("publish token removed", text.replace(p_line, p_repo, 1)),
+        ("publish token bound to a secret", text.replace(p_line, p_repo + "          GITHUB_TOKEN: ${{ secrets.SOMETHING }}\n", 1)),
+        ("publish token empty", text.replace(p_line, p_repo + "          GITHUB_TOKEN: ''\n", 1)),
+        ("publish command clears the token",
+         text.replace(p_command, p_command.replace("python3", 'GITHUB_TOKEN="" python3'), 1)),
+        ("history not read again inside the publish lock",
+         text.replace(p_command, p_command.replace("fetch-history", "no-history"), 1)),
     ]
     hcaught = 0
     for label, mutated in hbreaks:

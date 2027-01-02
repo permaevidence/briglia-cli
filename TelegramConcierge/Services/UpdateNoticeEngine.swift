@@ -109,6 +109,23 @@ enum UpdateNotice {
         }
     }
 
+    /// Somebody's own check answered. An older release than the one seen here means that that one isn't offered now,
+    /// so no notice may recommend it. The same one again puts that right, unless that look is the older one.
+    /// `now`: when it looked.
+    static func observeAsked(_ s: inout UpdateNoticeState, _ found: UpgradeObservation, now: Date) {
+        let sequence = found.latest?.sequence
+        guard found.check == "ok" ? sequence != nil : found.failure == "older_feed" else { return }
+        s.withDomain(found.domain, now: now) { d in
+            guard let seen = d.observed else { return }
+            if let sequence, sequence >= seen.sequence {
+                if sequence == seen.sequence, found.latest?.contentDigest == seen.contentId, d.lowerSince.map({ $0 <= now }) == true { d.lowerSince = nil }
+                return
+            }
+            if d.lowerSince == nil { d.lowerSince = now }
+            if let sequence { d.lastLowerSequence = sequence }
+        }
+    }
+
     // MARK: - State-only pass
 
     /// Installed-sequence / domain reconciliation (§5.4.2 rule 5).
@@ -296,9 +313,10 @@ enum UpdateNotice {
 
     /// Delivery preconditions shared by every notice (§5.5 step 2): the
     /// observed record is not expired, `lastSuccess` and `lastConfirmedAt`
-    /// are ≤ 48 h old, and a build exists for this platform.
+    /// are ≤ 48 h old, and a build exists for this platform. A release that
+    /// the newest check no longer offers was probably withdrawn.
     static func deliverable(_ s: UpdateNoticeState, _ o: ObservedRelease, env: Env) -> Bool {
-        guard o.expires > env.now, o.hasBuild,
+        guard o.expires > env.now, o.hasBuild, s.domain(env.domain)?.lowerSince == nil,
               let success = s.lastSuccess, env.now.timeIntervalSince(success) <= freshness,
               env.now.timeIntervalSince(o.lastConfirmedAt) <= freshness else { return false }
         return true
@@ -555,6 +573,7 @@ enum UpdateNotice {
 
     static func checkDue(_ s: UpdateNoticeState, now: Date) -> Bool {
         guard let next = s.nextCheckAt else { return s.lastAttempt == nil }
-        return now >= next
+        // Later than any check is ever planned: the clock was set back since.
+        return now >= next || next.timeIntervalSince(now) > checkInterval + checkJitter + 3600
     }
 }

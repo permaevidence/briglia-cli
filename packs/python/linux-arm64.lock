@@ -1,7 +1,7 @@
 # briglia-python-pack-lock v1
 # platform: linux-arm64 (aarch64-manylinux_2_28), CPython 3.14
 # input: packs/python/requirements.in sha256 62e28a4254ebe4cd270ac5c44d0c1653c57cabc8a69ff4726bd8afaf2b259419
-# resolved by: uv 0.13.5 (Homebrew 2026-10-22 aarch64-apple-darwin) pip compile --python-version 3.14 --python-platform aarch64-manylinux_2_28 --only-binary :all: --exclude-newer 2026-12-01T00:00:00Z
+# resolved by: uv 0.13.5 (Homebrew 2026-10-22 aarch64-apple-darwin) pip compile --python-version 3.14 --python-platform aarch64-manylinux_2_28 --only-binary :all: --exclude-newer 2026-12-01T00:00:00Z --exclude-newer-package pillow=2027-01-02T10:00:00Z
 # one wheel per package: the one pip on this platform prefers, fetched by Briglia and installed offline
 certifi==2026.11.20 --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
 click==8.5.1 --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
@@ -18,7 +18,7 @@ numpy-financial==1.0.0 --hash=sha256:bae534b357516f12258862d1f0181d911032d0467f2
 openpyxl==3.1.5 --hash=sha256:5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2
 packaging==26.4 --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
 pandas==3.1.2 --hash=sha256:e2ef8bcd84308f83a1e3e4f7076b1c8201fa25a17481c3725b030164afe4f7ca
-pillow==13.0.0 --hash=sha256:5933fcea5a5ba64c686f55c886a115cbfd92f2900460784a1e79909fdbafd7b6
+pillow==13.1.0 --hash=sha256:ce7d9df30b11814df9f3c7e120cd5268fbcf54e1bc2bdaa8fb99011ad3969569
 pyparsing==3.3.3 --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
 pypdfium2==5.15.2 --hash=sha256:dd46e93c0c3a73f6cea8489baff6d77a5d0759dd53fbbce0aeb49c91830176fc
 python-dateutil==4.0.0 --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c

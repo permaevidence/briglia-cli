@@ -59,17 +59,20 @@ enum HostUpdateRequest {
 extension ConversationManager {
     /// Called only by the same-uid socket. Authentication uses the accepted
     /// descriptor, never any credential supplied by the request.
-    func updateRequest(_ type: String, _ object: [String: Any], fd: Int32) -> [String: Any] {
-        receiveUpdateRequest(type, object, store: .live) { HostPeer.authenticated(fd) }
+    /// `freeAt`: nobody had anything to do at this work generation, looked at just now. Only for one that nobody asked for.
+    func updateRequest(_ type: String, _ object: [String: Any], fd: Int32, freeAt work: UInt64? = nil) -> [String: Any] {
+        receiveUpdateRequest(type, object, store: .live, freeAt: work) { HostPeer.authenticated(fd) }
     }
 
-    func updateRequestForTesting(_ type: String, _ object: [String: Any], store: UpgradeIntentStore) -> [String: Any] {
+    /// `work`: the generation of a look that was made earlier.
+    func updateRequestForTesting(_ type: String, _ object: [String: Any], store: UpgradeIntentStore, app: Bool = true,
+                                 everyoneFree: Bool = true, work: UInt64? = nil) -> [String: Any] {
         precondition(adaCLIVersion.hasSuffix("-dev") && store.hostUpdates !== HostUpdates.shared &&
                      store.root != UpgradeIntentStore.live.root)
-        return receiveUpdateRequest(type, object, store: store) { true }
+        return receiveUpdateRequest(type, object, store: store, freeAt: everyoneFree ? work ?? UpgradeWork.shared.free ?? 0 : nil) { app }
     }
 
-    private func receiveUpdateRequest(_ type: String, _ object: [String: Any], store: UpgradeIntentStore,
+    private func receiveUpdateRequest(_ type: String, _ object: [String: Any], store: UpgradeIntentStore, freeAt work: UInt64?,
                                       authenticated: () -> Bool) -> [String: Any] {
         let now = upgradeClock()
         func refuse(_ code: String) -> [String: Any] { ["ok": false, "refused": code] }
@@ -79,7 +82,8 @@ extension ConversationManager {
         guard let generation = HostUpdateRequest.generation(object, fromApp: fromApp, report: report) else {
             return refuse("stale_generation")
         }
-        if report || type == "upgrade_authorize" || fromApp {
+        // Only the Mac app starts one by itself, so only it may take one back as such.
+        if report || type == "upgrade_authorize" || type == "upgrade_permit" || fromApp || object["automatic"] != nil {
             guard authenticated() else { return refuse("revoked") }
         }
         let id = object["id"] as? String
@@ -98,6 +102,15 @@ extension ConversationManager {
                 return ["intent": UpgradeStatus.intent(found)]
             }
             guard AssistantProfile.isDefault, !upgradeWorkerClosing, !HostQuit.shared.accepted else { throw UpgradeRefusal.busy }
+            if type == "upgrade_permit" {
+                guard let view = store.read(now: now).value else { throw UpgradeRefusal.busy }
+                guard view.epoch.generation == generation else { throw UpgradeRefusal.stale }
+                guard let id, let record = view.active, record.id == id, record.automatic == true else { throw UpgradeRefusal.unknown }
+                store.hostUpdates.permit(id)
+                // It may be waiting for this word.
+                resumeUpgradeIntent()
+                return ["ok": true]
+            }
             if report {
                 let value = try HostUpdateRequest.checkedReport(object)
                 if isRestoringMind {
@@ -125,7 +138,7 @@ extension ConversationManager {
                 guard request.step_gen > 0, HostReport.identifier(request.id), HostReport.identifier(request.offer_id) else {
                     throw HostReport.Failure.invalidReport
                 }
-                let refusal = try store.authorize(request, now: now)
+                let refusal = try store.authorize(request, now: now, freeAt: work, clock: upgradeClock)
                 resumeUpgradeIntent()
                 if let refusal { return refuse(refusal.rawValue) }
                 return ["ok": true]
@@ -133,8 +146,11 @@ extension ConversationManager {
             if type == "upgrade_request", let epoch = store.read(now: now).value?.epoch,
                generation != epoch.generation { throw UpgradeRefusal.stale }
             guard let id else { throw UpgradeRefusal.token }
+            guard object["automatic"] == nil || object["automatic"] as? Bool == true else { throw UpgradeRefusal.unreadable }
+            let automatic = object["automatic"] != nil
+            guard !automatic || fromApp || type == "upgrade_cancel" else { throw UpgradeRefusal.revoked }
             if type == "upgrade_cancel" {
-                let result = try store.cancel(now: now, generation: generation, id: id)
+                let result = try store.cancel(now: now, generation: generation, id: id, automatic: automatic)
                 resumeUpgradeIntent()
                 return ["ok": true, "intent": UpgradeStatus.intent(result)]
             }
@@ -148,9 +164,15 @@ extension ConversationManager {
             guard token != nil || object["token"] is NSNull,
                   !fromApp || offer != nil || object["offer_id"] is NSNull else { throw UpgradeRefusal.unreadable }
             if let offer, !HostReport.identifier(offer) { throw HostReport.Failure.invalidReport }
+            if automatic {
+                lookAgainIfOld(store, now: now)
+                // Whoever begins to work after this look is asked again before anything of it begins.
+                guard work != nil else { throw UpgradeRefusal.busy }
+            }
             guard let result = try store.admit(now: now, generation: generation, id: id,
                     authority: fromApp ? .app : .terminal, token: token, offerID: offer,
-                    bindCurrent: !fromApp) else { throw UpgradeRefusal.busy }
+                    bindCurrent: !fromApp, automatic: automatic) else { throw UpgradeRefusal.busy }
+            // Taking an automatic one isn't the Mac app's word that it may begin: somebody may have come back since it asked.
             resumeUpgradeIntent()
             var reply: [String: Any] = ["ok": true, "intent": UpgradeStatus.intent(result.intent)]
             for kind in result.excluded { reply[kind.rawValue + "_step"] = "not_included" }
@@ -166,6 +188,18 @@ extension ConversationManager {
             return refuse("uncertain")
         } catch {
             return refuse("request_unreadable")
+        }
+    }
+
+    /// An automatic one needs a look from the last hour, and the regular ones are hours apart. It is refused now; the
+    /// Mac app asks again after a quarter of an hour, and by then there is one.
+    private func lookAgainIfOld(_ store: UpgradeIntentStore, now: Int) {
+        guard let view = store.read(now: now).value, !UpgradeObservation.current(view, now: now).fresh(now: now) else { return }
+        let at = Date(timeIntervalSince1970: TimeInterval(now))
+        _ = try? UpdateNoticeStore.transaction(.live, now: at) { setting, s in
+            guard setting.enabled else { return (false, ()) }
+            UpdateNotice.checkSoon(&s, now: at)
+            return (true, ())
         }
     }
 
@@ -193,12 +227,13 @@ extension UpgradeIntentStore {
             guard var current = view.active, current.id == expected.id,
                   current.app?.state.terminal == false else { return false }
             let prior = current.missingSince
+            current.endLateApp(now)
             let host = hostUpdates.view(generation: current.generation)
             if !host.managed || !current.matchesAdoption(host.report?.adoption_id) {
                 current.observeHost(false, now: now)
             }
             if current.transactionID == nil, current.validity(for: .app, read: { $0.validity() }) == .revoked {
-                current.endApp(.revoked, "revoked", now: now)
+                current.revokeApp(now)
             }
             if current.app?.state.terminal == true || prior != current.missingSince { try files.save(current) }
             return current.app?.state.terminal == false
@@ -239,6 +274,7 @@ extension UpgradeIntentStore {
             try files.reconcileRetired(retired, receipts: report.steps)
             var claimed: UpgradeIntent?
             for var current in view.records {
+                if current.endForeign(report, now: now) { try files.save(current) }
                 guard let prior = current.app else { continue }
                 if prior.state.terminal {
                     guard report.steps.contains(where: {
@@ -260,7 +296,8 @@ extension UpgradeIntentStore {
         }
     }
 
-    func authorize(_ request: UpgradeIntent.Authorization, now: Int) throws -> UpgradeRefusal? {
+    /// `freeAt`: see `updateRequest`. It still has to hold when the permission is stored, and so does the hour by `clock`.
+    func authorize(_ request: UpgradeIntent.Authorization, now: Int, freeAt work: UInt64? = nil, clock: (() -> Int)? = nil) throws -> UpgradeRefusal? {
         try transaction(now: now) { files, view in
             guard view.epoch.generation == request.generation else { throw UpgradeRefusal.stale }
             guard var record = view.find(request.id) else { throw UpgradeRefusal.unknown }
@@ -269,12 +306,20 @@ extension UpgradeIntentStore {
                 return record.authorizeApp(request, host: hostUpdates.view(generation: request.generation), now: now)
             }
             return try UpgradeAuthority.serialized(record.grants, for: .app) {
-                let result = record.authorizeApp(request, host: hostUpdates.view(generation: request.generation), now: now)
-                if result == nil || result == .revoked {
-                    try files.save(record)
-                    _ = try files.confirm(record, id: request.id)
+                func allow(_ now: Int) throws -> UpgradeRefusal? {
+                    let before = record.app
+                    let result = record.authorizeApp(request, host: hostUpdates.view(generation: request.generation), now: now)
+                    if result == nil || before != record.app {
+                        try files.save(record)
+                        _ = try files.confirm(record, id: request.id)
+                    }
+                    return result
                 }
-                return result
+                guard record.automatic == true else { return try allow(now) }
+                // Nobody has begun anything since the look, and nobody can until this is stored. The Mac app asks again
+                // until its time is over.
+                let answer: UpgradeRefusal?? = try UpgradeWork.shared.withFree { $0 == work ? try allow(clock?() ?? now) : .busy }
+                return answer ?? .busy
             }
         }
     }

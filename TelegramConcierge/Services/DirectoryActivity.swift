@@ -9,12 +9,16 @@ import Darwin
 /// The manager owns the turn slot. Main reads its local value. Extras
 /// expose one byte and a member UUID only for the life of a held flock.
 /// A stale byte, the room board and supervisor intent cannot prove activity.
+/// Behind them an extra says when nothing of it runs, not even what outlives
+/// its turn (`nothingRuns`). The tile shows the turn alone.
 final class DirectoryActivity: @unchecked Sendable {
     typealias State = ComputerDirectory.State
     private static let file = "directory-activity"
     private let lock: HostContext.LaunchLock
     private var state: State = .unknown
     @MainActor private var writer: ProfileFileLock?
+    @MainActor private var quiet: UInt64?
+    @MainActor static var failWithdrawalForTesting = false
 
     init(lock: HostContext.LaunchLock = .init()) { self.lock = lock }
 
@@ -49,11 +53,27 @@ final class DirectoryActivity: @unchecked Sendable {
             } catch {}
         }
         guard let writer else { return }
+        quiet = nil
         let bytes = Array((member.uuid + (working ? "W" : "F")).utf8)
         guard ftruncate(writer.fd, 0) == 0,
               bytes.withUnsafeBytes({ pwrite(writer.fd, $0.baseAddress!, $0.count, 0) }) == bytes.count
         else { self.writer = nil; return }
     }
+
+    /// At this work generation (`UpgradeWork`) nothing of this extra runs. What begins later changes the generation, apart
+    /// from a few short states (a message just being received, one that waits to be sent): there this can be as old as
+    /// the monitor's last look. nil: something runs, or it can't be told.
+    @MainActor func nothingRuns(at work: UInt64?) {
+        guard let writer, work != quiet else { return }
+        // Until what it said before is gone, each look tries again to take it back.
+        guard !(adaCLIVersion.hasSuffix("-dev") && Self.failWithdrawalForTesting), ftruncate(writer.fd, 37) == 0 else { return }
+        quiet = nil
+        guard let work else { return }
+        let bytes = Self.digits(work)
+        if bytes.withUnsafeBytes({ pwrite(writer.fd, $0.baseAddress!, $0.count, 37) }) == bytes.count { quiet = work }
+    }
+
+    private static func digits(_ work: UInt64) -> [UInt8] { Array(String(format: "%016llx", work).utf8) }
 
     @MainActor private func takeWriter() {
         lock.read()
@@ -62,15 +82,17 @@ final class DirectoryActivity: @unchecked Sendable {
         if writer == nil, now != .unknown { update(polling: true, working: now == .working) }
     }
 
-    static func extra(_ owner: DirectoryIdentity, executable: String) -> State {
-        let state = observe(owner, executable: executable)
+    /// `quietAt`: for a decision, not for the tile. Free is then only one that says that nothing of it runs at this work
+    /// generation.
+    static func extra(_ owner: DirectoryIdentity, executable: String, quietAt work: UInt64? = nil) -> State {
+        let state = observe(owner, executable: executable, quietAt: work)
         // An extra that never got as far as its lock reads as unknown here.
         guard state == .off || state == .unknown, ExtrasRunner.NotStarted.contains(owner.generation),
               UnleasedInstances.probe(owner.data) == .free else { return state }
         return .failed
     }
 
-    private static func observe(_ owner: DirectoryIdentity, executable: String) -> State {
+    private static func observe(_ owner: DirectoryIdentity, executable: String, quietAt work: UInt64?) -> State {
         do {
             let instance = owner.data.appendingPathComponent("instance.lock")
             let signal = owner.data.appendingPathComponent(file)
@@ -82,7 +104,7 @@ final class DirectoryActivity: @unchecked Sendable {
                 return try PhoneEnrollmentOwners.held(instance, alone: true) == nil ? .off : .unknown
             }
             guard let live = try PhoneEnrollmentOwners.held(signal, alone: true),
-                  let bytes = try PhonePrivateFile.read(signal, limit: 37), bytes.count == 37,
+                  let bytes = try PhonePrivateFile.read(signal, limit: 53), bytes.count == 37 || bytes.count == 53,
                   let uuid = String(data: bytes.prefix(36), encoding: .utf8), MachineDirectory.validGeneration(uuid)
             else { return .unknown }
             let folder = MemberLeases.extraDirectory(owner.profile, generation: owner.generation)
@@ -99,11 +121,11 @@ final class DirectoryActivity: @unchecked Sendable {
                   s.processStartTime == ProcessIdentity.startTime(s.pid), ProcessIdentity.executable(s.pid) == s.executable,
                   try PhonePrivateFile.read(instance, limit: 128) == Data("\(s.pid) \(s.sessionKind)\n".utf8),
                   try PhoneEnrollmentOwners.held(instance, alone: true) == stamp, try PhoneEnrollmentOwners.held(lease, alone: true) == held,
-                  try PhonePrivateFile.read(signal, limit: 37) == bytes, try PhoneEnrollmentOwners.held(signal, alone: true) == live
+                  try PhonePrivateFile.read(signal, limit: 53) == bytes, try PhoneEnrollmentOwners.held(signal, alone: true) == live
             else { return .unknown }
-            switch bytes.last {
+            switch bytes.dropFirst(36).first {
             case 87: return .working
-            case 70: return .free
+            case 70: return work.map { bytes.dropFirst(37).elementsEqual(digits($0)) } ?? true ? .free : .working
             default: return .unknown
             }
         } catch { return .unknown }

@@ -394,6 +394,22 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: ./.github/scripts/check-supersession.sh
+      - name: Re-check every published release inside the publish lock
+        # The step above looks at `latest` only. After a withdrawal that
+        # points below the highest release, whose sequence stays taken. And
+        # a re-run of this job alone must not publish on an old
+        # authorization: another release may have named more fixes or raised
+        # a floor since, so the whole authorization is made again here.
+        env:
+          SEQUENCE: ${{ needs.authorize.outputs.sequence }}
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          HISTORY="$(mktemp -d)"
+          python3 .github/scripts/release_security.py fetch-history \
+            --repo "$REPO" --pubkey "$EXPECTED_PUBKEY" --out "$HISTORY" --above "$SEQUENCE"
+          python3 .github/scripts/release_security.py authorize \
+            --file RELEASE_SECURITY.json --sequence "$SEQUENCE" --history "$HISTORY"
       - name: Assemble draft, envelope last, publish once (confirmed by re-read)
         env:
           GH_TOKEN: ${{ github.token }}

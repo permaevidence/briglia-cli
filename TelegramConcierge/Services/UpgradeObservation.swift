@@ -14,13 +14,48 @@ struct UpgradeObservation: Codable, Equatable {
     // Keep platform availability separate from this image's host gate.
     var eligible = false
     var minimumHostAPI: Int?
-    var needsHost: Bool { (minimumHostAPI ?? 1) > HostContext.hostMaximum }
+    var needsHost: Bool { needsApp(above: HostContext.hostMaximum) }
+    func needsApp(above maximum: Int) -> Bool { (minimumHostAPI ?? 1) > maximum }
     var installable: Bool { eligible && !needsHost }
     var expires: Int?
     var failure: String?
     /// A later check got no answer. What this one found is still offered, for `keptFor` after it.
     var failedAt: Int?
     static let keptFor = 86400
+    /// The signed release time, the hours to wait after it, and when this computer first saw the version: the later
+    /// one of its own clock and the server's. Nil: the server didn't say its time, so that look proves nothing.
+    var published: Int?
+    var waitHours: Int?
+    var firstSeen: Int?
+    /// By how much this computer's clock was ahead of the server's when it looked. Nil as above.
+    var clockAhead: Int?
+
+    /// From when on this version may be installed without anybody asking for it. Nil: not at all for now.
+    /// The release time is signed before the owner approves the release, so it can be hours early. A version this
+    /// computer has seen for the shortest wait was public for at least that long. Nobody saw it before it was signed:
+    /// then the clock was slow. Also named when it needs a newer Mac app first, because an update of both includes it.
+    /// Both clocks have to say that it is over, this computer's and the server's: one that was wrong alone, then or
+    /// now, only makes it longer. By this computer's clock:
+    var automaticAt: Int? { automaticFrom.flatMap { from in clockAhead.map { from + $0 } } }
+    /// By the server's, for the Mac app: that knows both times itself.
+    var automaticFrom: Int? {
+        let times = 0...(1 << 40)
+        guard selection.cli != nil, failedAt == nil, let published, let waitHours, let firstSeen, let clockAhead,
+              times.contains(published), times.contains(firstSeen), times.contains(clockAhead),
+              UpgradeService.waits.contains(waitHours) else { return nil }
+        return max(published + waitHours * 3600, max(published, firstSeen) + UpgradeService.shortestWait * 3600)
+    }
+
+    /// Seeing the same version again doesn't start its wait again. A check from the future doesn't count: the clock
+    /// was set back since.
+    func seen(since earlier: [Self]) -> Self {
+        guard check == "ok", let latest else { return self }
+        var result = self
+        result.firstSeen = earlier.filter { $0.check == "ok" && $0.latest == latest && $0.domain == domain && $0.baseline == baseline
+            && $0.checkedAt <= checkedAt }
+            .compactMap(\.firstSeen).min().map { min($0, firstSeen ?? $0) } ?? firstSeen
+        return result
+    }
 
     var newer: Bool { (latest?.sequence ?? 0) > baseline }
     var noBuild: Bool { check == "ok" && newer && !eligible }
@@ -63,21 +98,27 @@ struct UpgradeObservation: Codable, Equatable {
                               } ?? "")
         result.expires = Int(manifest.expires.timeIntervalSince1970)
         result.eligible = artifact != nil
+        result.published = Int(manifest.published.timeIntervalSince1970)
+        result.waitHours = UpgradeService.automaticWait(manifest)
+        if let served = manifest.servedAt.map({ Int($0.timeIntervalSince1970) }) {
+            result.firstSeen = max(served, now)
+            result.clockAhead = max(0, now - served)
+        }
         return result
     }
 
     /// The last word of several checks; of two in the same second, the first
     /// named. One that got no answer doesn't take back the release an earlier
-    /// one found.
+    /// one found. One from the future is from before the clock was set back.
     static func last(of choices: [Self], now: Int) -> Self? {
         let domain = UpdateNoticeService.noticeDomain(.effective)
         let mine = choices.filter { $0.domain == domain && $0.platform == UpgradeService.platformKey
-            && $0.baseline == adaCLIReleaseSequence }
+            && $0.baseline == adaCLIReleaseSequence && $0.checkedAt <= now + 300 }
         let failures = mine.compactMap { choice -> Self? in
             guard choice.check == "ok" else { return choice }
             return choice.failedAt.map { Self(checkedAt: $0, check: "failed", failure: "offline") }
         }
-        let good = mine.filter { $0.check == "ok" }.max { $0.checkedAt < $1.checkedAt }
+        let good = mine.filter { $0.check == "ok" }.max { $0.checkedAt < $1.checkedAt }?.seen(since: mine)
         guard let failed = failures.max(by: { $0.checkedAt < $1.checkedAt }) else { return good }
         guard var good else { return failed }
         good.failedAt = nil
@@ -204,9 +245,19 @@ extension ConversationManager {
                 try files.write(UpgradeObservation.last(of: [result, view.observation].compactMap { $0 }, now: result.checkedAt) ?? result, "check.json")
             }
         } catch UpgradeRefusal.busy { Self.phoneUpgradeCode("busy"); return oneOff }
+        tellNotices(result)
         checkSoonAfterFailure(result)
         sendPhoneStateChanged()
         return result.message
+    }
+
+    func tellNotices(_ result: UpgradeObservation) {
+        let now = Date(timeIntervalSince1970: TimeInterval(result.checkedAt))
+        _ = try? UpdateNoticeStore.transaction(.live, now: now) { setting, s in
+            guard setting.enabled else { return (false, ()) }
+            UpdateNotice.observeAsked(&s, result, now: now)
+            return (true, ())
+        }
     }
 
     /// The automatic check looks again soon, so a failed "Check now" doesn't stand for hours. A refused answer
@@ -291,6 +342,7 @@ extension ConversationManager {
             return authority == .unknown
         }
         uncommittedUpgradeCheck = nil
+        tellNotices(result)
         sendPhoneStateChanged()
         if suspended { throw UpgradeRefusal.busy }
     }

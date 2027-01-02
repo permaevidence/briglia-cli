@@ -70,6 +70,7 @@ enum HostContractRoutePicker {
             try catalogs(log, local, keyed)
             try refusals(log)
             try await router(log)
+            try await hosts(log)
             try await switches(log, local, keyed)
             try await legacy(log, login)
             try await official(log)
@@ -224,6 +225,147 @@ enum HostContractRoutePicker {
         let selected = OpenRouterPinMap.state(try KeychainHelper.strictSnapshot()).map?.models[preset.id]
         log.check("RP14b the destination's saved host takes priority over its preset",
                   restored.state == .applied && selected?.hosts == ["lab-choice"] && selected?.by == .user)
+    }
+
+    /// Choosing the company that runs an OpenRouter model, for one assistant.
+    static func hosts(_ log: HostCheckLog) async throws {
+        guard let preset = OpenRouterPresets.picker.first, let usual = preset.autoHost,
+              let second = OpenRouterPresets.picker.dropFirst().first else {
+            throw SettingsCommitError.refused("missing preset fixtures")
+        }
+        let original = try KeychainHelper.strictSnapshot()
+        // A model outside the catalog is on offer only while it is the saved one.
+        func own() throws {
+            try ProviderProfiles.saveProfile(.openrouter, apiKey: "rp-router-secret", baseURL: nil,
+                                             model: custom, effort: "max", textOnly: true)
+            try ProviderProfiles.activate(.openrouter)
+        }
+        try own()
+        let start = try KeychainHelper.strictSnapshot()
+        let savedFetch = OpenRouterProviderPin.fetchOverride
+        defer { OpenRouterProviderPin.fetchOverride = savedFetch }
+        var asked = [String]()
+        func serve(_ list: [Object]) {
+            OpenRouterProviderPin.fetchOverride = { model, _ in
+                asked.append(model)
+                return try JSONSerialization.data(withJSONObject: ["data": ["endpoints": list]])
+            }
+        }
+        let companies: [Object] = [["tag": usual, "provider_name": "Usual", "pricing": ["prompt": "0.000001"]],
+                                   ["tag": "lab-choice/fp8", "provider_name": "Lab Choice"],
+                                   ["tag": "lab-slow", "provider_name": "Lab Slow", "status": -2]]
+        serve(companies)
+        func pins() throws -> [String: OpenRouterPinMap.Entry] {
+            OpenRouterPinMap.state(try KeychainHelper.strictSnapshot()).map?.models ?? [:]
+        }
+        func saved(_ model: String) -> Object { (status()["hosts"] as? [String: Object])?[model] ?? [:] }
+        func choose(_ id: String, _ host: String, provider: String = "openrouter", model: String? = nil,
+                    effort: String = "high") async throws -> SettingsCommitResult {
+            var body = request(id, provider, model ?? preset.id, effort, from: status())
+            var fields = body["route_picker"] as? Object ?? [:]
+            fields["host"] = host
+            body["route_picker"] = fields
+            return await OfflineOwner.writer.commit(try await prepare(body))
+        }
+        func refusal(_ host: String, provider: String = "openrouter", model: String? = nil) async throws -> String? {
+            var fields = request("rp-host-no", provider, model ?? preset.id, "high", from: status())["route_picker"] as? Object ?? [:]
+            fields["host"] = host
+            let before = try KeychainHelper.strictSnapshot()
+            let result = await SettingsCapture.prepare(origin: "setup-api", label: "AI model") {
+                await SetupAPICore.apply(["route_picker": fields], ownsLease: true)
+            }
+            guard result.change == nil, try KeychainHelper.strictSnapshot() == before else { return nil }
+            return API.code(result.reply)
+        }
+
+        log.check("RPH1 the status names who runs each OpenRouter model",
+                  saved(custom)["host"] as? String == "lab-host" && saved(custom)["preset"] == nil
+                  && saved(preset.id)["host"] as? String == "lab-choice" && saved(preset.id)["preset"] as? String == usual
+                  && saved(second.id)["host"] as? String == "automatic"
+                  && Set((status()["hosts"] as? Object ?? [:]).keys)
+                    == Set((row(status(), "openrouter")["models"] as? [Object] ?? []).compactMap { $0["id"] as? String }))
+        let list = await SetupAPICore.probe(["kind": "route_hosts", "model": preset.id])
+        let rows = list["rows"] as? [Object] ?? []
+        let text = PreparedChange.jsonText(list) ?? "rp-"
+        log.check("RPH2 the list has every company once, without prices or the key, and writes nothing",
+                  list["ok"] as? Bool == true && list["model"] as? String == preset.id
+                  && list["basis"] as? String == status()["basis"] as? String
+                  && rows.compactMap { $0["slug"] as? String } == [usual, "lab-choice", "lab-slow"]
+                  && rows.compactMap { $0["name"] as? String } == ["Usual", "Lab Choice", "Lab Slow"]
+                  && rows.compactMap { $0["degraded"] as? Bool } == [false, false, true]
+                  && rows.allSatisfy { $0.count == 3 } && !text.contains("rp-") && !text.contains("pric")
+                  && (try? KeychainHelper.strictSnapshot()) == start)
+        asked = []
+        let unknown = await SetupAPICore.probe(["kind": "route_hosts", "model": "lab/not-offered"])
+        log.check("RPH3 a model that is not in the list is not looked up", API.code(unknown) == "invalid_value" && asked.isEmpty)
+
+        let others = try pins().filter { $0.key != preset.id }
+        let slow = try await choose("rp-host-company", "lab-slow", effort: "low")
+        let chosen = try pins()
+        log.check("RPH4 a chosen company is saved for this model only, with the effort",
+                  slow.state == .applied && chosen[preset.id]?.hosts == ["lab-slow"] && chosen[preset.id]?.by == .user
+                  && chosen.filter { $0.key != preset.id } == others && saved(preset.id)["host"] as? String == "lab-slow"
+                  && KeychainHelper.load(key: KeychainHelper.openRouterReasoningEffortKey) == "low")
+        let auto = try await choose("rp-host-auto", "automatic")
+        let released = try pins()[preset.id]
+        log.check("RPH5 automatic leaves the choice to OpenRouter", auto.state == .applied && released?.hosts == []
+                  && released?.by == .user && saved(preset.id)["host"] as? String == "automatic")
+        let back = try await choose("rp-host-default", "default")
+        let pinned = OpenRouterPinMap.effectivePin(try KeychainHelper.strictSnapshot(), model: preset.id)
+        log.check("RPH6 the recommended company can be chosen again", back.state == .applied
+                  && saved(preset.id)["host"] as? String == "default" && pinned == [usual])
+        try own()
+        let other = try await choose("rp-host-own", "lab-choice", model: custom)
+        let kept = try KeychainHelper.strictSnapshot()
+        log.check("RPH7 a model outside the catalog gets the chosen company too, and stays text-only", other.state == .applied
+                  && row(status(), "openrouter")["model"] as? String == custom && saved(custom)["host"] as? String == "lab-choice"
+                  && kept[KeychainHelper.textOnlyModelEnabledKey] == "true" && kept[ProviderProfiles.openrouterTextOnlyKey] == "true")
+
+        log.check("RPH8 a company that does not run the model is refused", try await refusal("lab-gone") == "host_unavailable")
+        let uncatalogued = try await refusal("default", model: custom)
+        log.check("RPH9 no recommended company for a model outside the catalog",
+                  saved(custom)["host"] != nil && uncatalogued == "invalid_value")
+        asked = []
+        let words = try await [refusal("off"), refusal("Lab-Choice"), refusal(""), refusal("lab-choice", provider: "opencode"),
+                               refusal("lab-choice", model: "lab/not-offered")]
+        log.check("RPH10 a word that is no company, another provider or model never asks OpenRouter",
+                  words.allSatisfy { $0 == "invalid_value" } && asked.isEmpty)
+        serve([])
+        log.check("RPH11 an empty list saves nothing", try await refusal("lab-choice") == "listing_failed")
+        OpenRouterProviderPin.fetchOverride = { _, _ in throw OpenRouterProviderPin.FetchError(description: "down", kind: .network) }
+        let failed = await SetupAPICore.probe(["kind": "route_hosts", "model": preset.id])
+        log.check("RPH12 without an answer nothing is saved", try await refusal("automatic") == "listing_failed"
+                  && API.code(failed) == "listing_failed")
+        serve([["tag": usual, "provider_name": start[KeychainHelper.openRouterApiKeyKey] ?? ""]])
+        log.check("RPH13 a name that repeats a saved key is not shown",
+                  API.code(await SetupAPICore.probe(["kind": "route_hosts", "model": preset.id])) == "host_unavailable")
+        serve(companies)
+        let both = try await choose("rp-host-model", "lab-slow", model: second.id)
+        let moved = try KeychainHelper.strictSnapshot()
+        let hosts = try pins()
+        log.check("RPH14 model and company change together, and the other model keeps its company", both.state == .applied
+                  && row(status(), "openrouter")["model"] as? String == second.id && saved(second.id)["host"] as? String == "lab-slow"
+                  && hosts[custom]?.hosts == ["lab-choice"] && moved[KeychainHelper.textOnlyModelEnabledKey] == "false")
+        // A saved name that the list shows, but that would lead to another address at OpenRouter.
+        try ProviderProfiles.saveProfile(.openrouter, apiKey: "rp-router-secret", baseURL: nil,
+                                         model: "lab/..", effort: "high", textOnly: false)
+        try ProviderProfiles.activate(.openrouter)
+        asked = []
+        let odd = try await refusal("lab-choice", model: "lab/..")
+        log.check("RPH15 a saved model with no company of its own is not looked up", row(status(), "openrouter")["model"] as? String == "lab/.."
+                  && saved("lab/..").isEmpty && odd == "invalid_value" && asked.isEmpty)
+        // Somebody pasted a key into the model's name.
+        for (name, model) in [("alone", "lab/rp-router-secret"), ("inside a longer name", "lab/x-rp-router-secret-y")] {
+            try ProviderProfiles.saveProfile(.openrouter, apiKey: "rp-router-secret", baseURL: nil,
+                                             model: model, effort: "high", textOnly: false)
+            try ProviderProfiles.activate(.openrouter)
+            asked = []
+            let looked = await SetupAPICore.probe(["kind": "route_hosts", "model": model])
+            let refused = try await refusal("lab-choice", model: model)
+            log.check("RPH16 a saved key in the model's name (\(name)) never leaves in a request to OpenRouter",
+                      saved(model).isEmpty && looked["ok"] as? Bool != true && refused != nil && asked.isEmpty)
+        }
+        try KeychainHelper.transaction { $0 = original }
     }
 
     static func switches(_ log: HostCheckLog, _ local: ProviderServers.Server, _ keyed: ProviderServers.Server) async throws {

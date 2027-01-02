@@ -381,7 +381,7 @@ enum UpgradeCoordinator {
             switch UpgradeJournal.recover(current, allowStuck: true, paths: paths) {
             case .cancelled(let why):
                 barrier = UpgradeBarrier.current(paths) ?? barrier
-                _ = cancel("\(error); \(why)", .unwritable, ordinary: barrier.rolledBack == nil ? nil : .rolledBack)
+                _ = cancel("\(error); \(why)", .unwritable, ordinary: barrier.rolledBack == nil || barrier.untouched == true ? nil : .rolledBack)
                 return .cancelled("install failed (\(error)); the previous version is still installed")
             case .committed: barrier = UpgradeBarrier.current(paths) ?? barrier
             case .stuck(let why), .malformed(let why): return .stuck(why)
@@ -474,6 +474,7 @@ enum UpgradeCoordinator {
             print("[upgrade] closed the update to \(barrier.targetVersion); not restarted: \(barrier.notRestarted!.joined(separator: ", "))")
         }
         guard (try? UpgradeBarrier.writeBarrier(barrier, settings.paths)) != nil else { return .waiting }
+        UpgradeJournal.killPoint("closing")
         UpgradeJournal.cleanup(settings.paths)
         UpgradeJournal.killPoint("closed")
         UpgradeBarrier.clearAcks(settings.paths)

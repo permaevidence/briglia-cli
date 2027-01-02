@@ -58,7 +58,7 @@ enum HostContractProviderOps {
         #if os(macOS)
         wanted.append("responder_cdhash")
         #endif
-        wanted.append("route_picker_v1")
+        wanted += ["route_picker_v1", "route_picker_hosts"]
         log.check("PO1a `status` lists the capabilities, exactly (twelve, and responder_cdhash on macOS)",
                   status?["capabilities"] as? [String] == wanted, "\(String(describing: status?["capabilities"]))")
         let discover = setupAPI("discover")

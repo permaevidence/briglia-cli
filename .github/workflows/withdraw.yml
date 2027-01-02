@@ -1,0 +1,50 @@
+name: Withdraw a release
+# Takes back the newest release of the CLI: the one before it is offered
+# again. One approval by the owner. Run it on a release tag, for example
+#   gh workflow run withdraw.yml --ref v0.2.90 -f withdraw=0.2.90 -f offer=0.2.89
+run-name: Withdraw Briglia CLI ${{ inputs.withdraw }}, offer ${{ inputs.offer }} again
+
+on:
+  workflow_dispatch:
+    inputs:
+      withdraw:
+        description: The newest version, for example 0.2.90
+        required: true
+        type: string
+      offer:
+        description: The version to offer again, for example 0.2.89
+        required: true
+        type: string
+
+# The release workflow's own group: a withdrawal and a release never overlap,
+# or one could put its version over the other's. While a release still waits
+# for its approval, the withdrawal waits too: reject that release first.
+concurrency:
+  group: briglia-cli-release-signed
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  withdraw:
+    name: Withdraw Briglia CLI ${{ inputs.withdraw }}, offer ${{ inputs.offer }} again (1 tap)
+    if: vars.RELEASE_CHANNEL_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The environment that asks the owner. This job uses none of its secrets.
+    environment: release-sign
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Offer the earlier version again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WITHDRAW: ${{ inputs.withdraw }}
+          OFFER: ${{ inputs.offer }}
+          EXPECTED_PUBKEY: .github/release-keys/briglia-cli-release.pub.pem
+        run: ./.github/scripts/withdraw-release.sh

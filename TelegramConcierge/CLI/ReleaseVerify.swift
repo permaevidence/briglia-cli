@@ -181,6 +181,8 @@ enum ReleaseSigning {
         /// the CLI's security block and its update notice's content
         /// identity).
         var payload = Data()
+        /// Not signed: the server's clock when it answered.
+        var servedAt: Date?
     }
 
     private struct RawManifest: Decodable {
@@ -595,6 +597,7 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
     private var received: Int64 = 0
     private var buffer = Data()
     private var httpStatus = 0
+    private var servedAt: Date?
     private var overLimit = false
     private var writeError: Error?
 
@@ -605,9 +608,25 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
 
     /// Small metadata fetch fully into memory, hard byte cap.
     static func fetchData(url: URL, maxBytes: Int, timeout: TimeInterval = 60) async throws -> Data {
+        try await fetchDated(url: url, maxBytes: maxBytes, timeout: timeout).0
+    }
+
+    /// The same, with the server's clock when it answered.
+    static func fetchDated(url: URL, maxBytes: Int, timeout: TimeInterval = 60) async throws -> (Data, Date?) {
         let fetcher = BoundedHTTP(maxBytes: Int64(maxBytes), destination: nil)
         _ = try await fetcher.run(url: url, timeout: timeout)
-        return fetcher.buffer
+        return (fetcher.buffer, fetcher.servedAt)
+    }
+
+    /// The answer's `Date`. GitHub's cache sets it anew for every answer and still says in `Age` how long it has kept it, so that
+    /// isn't added: the server's clock would be ahead by it. From a cache that keeps the first `Date` it is too early, which waits longer.
+    static func served(_ answer: HTTPURLResponse?) -> Date? {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "GMT")
+        format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = answer?.value(forHTTPHeaderField: "Date").flatMap(format.date(from:)), date.timeIntervalSince1970 > 0 else { return nil }
+        return date
     }
 
     /// Streams an artifact to `file`, enforcing the authenticated exact size
@@ -659,7 +678,9 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
     }
 
     fileprivate func handleResponse(_ response: URLResponse) {
-        httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let answer = response as? HTTPURLResponse
+        httpStatus = answer?.statusCode ?? 0
+        servedAt = Self.served(answer)
     }
 
     /// Returns false when the task must be cancelled (budget exceeded or the

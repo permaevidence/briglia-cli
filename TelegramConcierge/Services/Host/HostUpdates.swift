@@ -154,6 +154,9 @@ final class HostUpdates: @unchecked Sendable {
 
     private let lock = HostContext.LaunchLock()
     private var latest: (HostReport, Int, ContinuousClock.Instant)?
+    private var permission: (id: String, at: ContinuousClock.Instant)?
+    /// The Mac app renews it about every second. Changed only by selftests, which can be slower than that.
+    nonisolated(unsafe) static var permissionLasts = Duration.seconds(5)
     struct View {
         var kind = "none"
         var report: HostReport?
@@ -170,6 +173,20 @@ final class HostUpdates: @unchecked Sendable {
     func record(_ report: HostReport, now: Int, instant: ContinuousClock.Instant = .now) {
         lock.write(); defer { lock.unlock() }
         latest = (report, now, instant)
+    }
+
+    /// The Mac app says that the update it started by itself may still begin: it is switched on, and nobody has come back
+    /// to the Mac. Only it knows that. Without a fresh word the engine doesn't begin; what has begun goes on. The first one
+    /// comes after the engine has taken the update.
+    func permit(_ id: String, instant: ContinuousClock.Instant = .now) {
+        lock.write(); defer { lock.unlock() }
+        permission = (id, instant)
+    }
+
+    func permitted(_ id: String, instant: ContinuousClock.Instant = .now) -> Bool {
+        lock.read(); defer { lock.unlock() }
+        guard let permission, permission.id == id, instant >= permission.at else { return false }
+        return instant - permission.at <= Self.permissionLasts
     }
 
     func view(generation: Int?, instant: ContinuousClock.Instant = .now) -> View {
@@ -200,6 +217,7 @@ final class HostUpdates: @unchecked Sendable {
     func invalidate() {
         lock.write(); defer { lock.unlock() }
         latest = nil
+        permission = nil
     }
 
     var current: View {

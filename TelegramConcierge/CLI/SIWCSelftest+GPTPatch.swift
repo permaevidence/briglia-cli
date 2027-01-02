@@ -44,9 +44,9 @@ extension SIWCSelftest {
         let patch = "*** Begin Patch\n*** Update File: /tmp/siwc.txt\n@@\n-a\n+b\n*** End Patch\n"
         let service = OpenRouterService()
         let human = Message(role: .user, content: "edit it")
-        func send(_ rounds: [ToolInteraction]? = nil, run: EditingRun) async throws -> LLMResponse {
+        func send(_ rounds: [ToolInteraction]? = nil, run: EditingRun, patientRetry: PatientRetry? = nil) async throws -> LLMResponse {
             try await service.generateResponse(messages: [human], imagesDirectory: root, documentsDirectory: root, tools: tools,
-                                               toolResultMessages: rounds, execution: context, lane: .main, editingRun: run)
+                                               toolResultMessages: rounds, execution: context, lane: .main, editingRun: run, patientRetry: patientRetry)
         }
         func namespaceTools(_ body: [String: JSONValue]) -> [[String: JSONValue]] {
             guard let top = body["tools"]?.responsesArray, top.count == 1, let ns = top[0].responsesObject,
@@ -147,6 +147,15 @@ extension SIWCSelftest {
                 run2.config == .gptJSON && notes == [GPTPatchRoute.transitionNotice]
                 && GPTPatchFormStore.shared.records().keys.contains { $0.hasPrefix("siwc|") }
                 && EditingConfig.resolveAtRunStart(context) == .gptJSON, "\(notes)")
+        // The JSON resend is the same main request: it waits for the network too.
+        try? GPTPatchFormStore.shared.deleteAll()
+        PatientRetry.sleepScaleForTesting = 0.01
+        wire.replies = [.success(terminal)] + Array(repeating: .failure(URLError(.cannotFindHost)), count: 6) + [.success(completed(text: "after the outage"))]
+        let beforeOutage = wire.count
+        let late = try? await send(run: EditingRun.start(context), patientRetry: PatientRetry(admission: { nil }))
+        PatientRetry.sleepScaleForTesting = 1
+        c.check("gpt-patch: an outage right after the refusal is waited out by the JSON resend",
+                { if case .text("after the outage", _, _, _, _, _, _, _)? = late { return true }; return false }() && wire.count == beforeOutage + 8)
         // The route's own empty `response.incomplete` (probe P2 R5) is NOT a
         // refusal (Codex S3 R1 F1): ordinary error, no resend, nothing recorded.
         try? GPTPatchFormStore.shared.deleteAll()

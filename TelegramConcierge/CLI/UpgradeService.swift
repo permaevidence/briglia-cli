@@ -278,9 +278,11 @@ enum UpgradeService {
     /// write — the notice path is read-only; only a user-started upgrade
     /// moves the anti-rollback floor.
     static func fetchVerifiedManifest(policy: ReleasePolicy = .effective) async throws -> ReleaseSigning.Manifest {
-        let raw = try await BoundedHTTP.fetchData(
+        let (raw, served) = try await BoundedHTTP.fetchDated(
             url: URL(string: envelopeURL)!, maxBytes: ReleaseSigning.maxEnvelopeBytes, timeout: 30)
-        return try ReleaseSigning.verifyEnvelope(raw, policy: policy)
+        var manifest = try ReleaseSigning.verifyEnvelope(raw, policy: policy)
+        manifest.servedAt = served
+        return manifest
     }
 
     /// Pure decision core over an already-AUTHENTICATED manifest — separated
@@ -406,10 +408,22 @@ enum UpgradeService {
         proceed: () throws -> Void = {},
         progress: (String) -> Void
     ) async throws {
+        try await place(update, allowSudo: allowSudo, publication: publication, proceed: proceed, progress: progress)
+        UpgradeBarrier.tookIn(update.sequence)
+    }
+
+    private static func place(
+        _ update: Update,
+        allowSudo: Bool,
+        publication: () throws -> Void,
+        proceed: () throws -> Void,
+        progress: (String) -> Void
+    ) async throws {
+        func first(_ move: () throws -> Void) throws { try UpgradeBarrier.noting(update.version, update.sequence, firstMove: move) }
         if adaCLIVersion.hasSuffix("-dev"), let (pair, exe) = standalonePairForTesting {
             try installVerified(newBinary: pair.binary, newBundle: pair.bundle, executable: exe,
                                 installedBundle: exe.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName),
-                                allowSudo: false, proceed: proceed, publication: publication, progress: progress)
+                                allowSudo: false, proceed: proceed, publication: publication, firstMove: first, progress: progress)
             return
         }
         if adaCLIVersion.hasSuffix("-dev"), let override = installOverrideForTesting {
@@ -426,7 +440,7 @@ enum UpgradeService {
         defer { if let tmp = staged.tempDirectory { try? FileManager.default.removeItem(at: tmp) } }
         try installVerified(newBinary: staged.binary, newBundle: staged.bundle, executable: executableURL,
                             installedBundle: installDir.appendingPathComponent(BundleCheck.bundleName),
-                            allowSudo: allowSudo, proceed: proceed, publication: publication, progress: progress)
+                            allowSudo: allowSudo, proceed: proceed, publication: publication, firstMove: first, progress: progress)
     }
 
     /// The tail of `downloadAndInstall`, after the download and its
@@ -434,19 +448,21 @@ enum UpgradeService {
     /// the installation as it was), then the swap. One function so the
     /// decision before the swap is exercised by a selftest on a scratch
     /// installation (stage S8, Codex round 3 note); its behaviour is the
-    /// previous inline code's.
+    /// previous inline code's. `firstMove` makes the first move, and may
+    /// note something before it.
     static func installVerified(newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL,
-                                allowSudo: Bool, proceed: () throws -> Void, publication: () throws -> Void = {}, progress: (String) -> Void) throws {
+                                allowSudo: Bool, proceed: () throws -> Void, publication: () throws -> Void = {},
+                                firstMove: (() throws -> Void) throws -> Void = { try $0() }, progress: (String) -> Void) throws {
         let dir = executable.deletingLastPathComponent()
         try proceed()
         progress("Installing to \(dir.path)…")
         if FileManager.default.isWritableFile(atPath: dir.path) {
             try atomicSwap(newBinary: newBinary, newBundle: newBundle,
-                           executable: executable, installedBundle: installedBundle, proceed: { try proceed(); try publication() })
+                           executable: executable, installedBundle: installedBundle, proceed: { try proceed(); try publication() }, firstMove: firstMove)
         } else if allowSudo {
             progress("(\(dir.path) is not writable — sudo may ask for your password)")
             try sudoSwap(newBinary: newBinary, newBundle: newBundle,
-                         executable: executable, installedBundle: installedBundle)
+                         executable: executable, installedBundle: installedBundle, firstMove: firstMove)
         } else {
             throw UpgradeError(message: "\(dir.path) is not writable and sudo is not available here — nothing was changed", reason: .refused(.unwritable))
         }
@@ -509,7 +525,8 @@ enum UpgradeService {
     /// fails. Delete-then-copy was the old approach — a failure mid-way left
     /// no working install at all.
     private static func atomicSwap(
-        newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL, proceed: () throws -> Void
+        newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL, proceed: () throws -> Void,
+        firstMove: (() throws -> Void) throws -> Void
     ) throws {
         let fm = FileManager.default
         let dir = executable.deletingLastPathComponent()
@@ -544,8 +561,10 @@ enum UpgradeService {
         var newBinaryPlaced = false
         var newBundlePlaced = false
         do {
-            try standaloneFault("binary-aside")
-            try fm.moveItem(at: executable, to: oldBinary)
+            try firstMove {
+                try standaloneFault("binary-aside")
+                try fm.moveItem(at: executable, to: oldBinary)
+            }
             movedBinaryAside = true
             if fm.fileExists(atPath: installedBundle.path) {
                 try fm.moveItem(at: installedBundle, to: oldBundle)
@@ -590,7 +609,7 @@ enum UpgradeService {
     /// credential expiry re-prompts — acceptable, since a human is present on
     /// this path by definition.
     private static func sudoSwap(
-        newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL
+        newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL, firstMove: (() throws -> Void) throws -> Void
     ) throws {
         // interactive: sudo may prompt at any step (initial password, or a
         // mid-sequence credential expiry) and must own the terminal to do it.
@@ -621,7 +640,7 @@ enum UpgradeService {
         var newBinaryPlaced = false
         var newBundlePlaced = false
         do {
-            try sudo(["mv", executable.path, oldBinary.path])
+            try firstMove { try sudo(["mv", executable.path, oldBinary.path]) }
             movedBinaryAside = true
             if fm.fileExists(atPath: installedBundle.path) {
                 try sudo(["mv", installedBundle.path, oldBundle.path])

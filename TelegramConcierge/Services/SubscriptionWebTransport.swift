@@ -97,7 +97,7 @@ enum SubscriptionWebTransport {
         subscriptionLogin.store = authStore
         let generation = try await SubscriptionSharing.resolveGeneration(captured, store: authStore)
         var request = try buildRequest(body: body, generation: generation, lane: lane, timeout: timeout)
-        var usedAccess: String?
+        var usedAccess: String?, rejectedAccess: String?
         var didRefreshAfter401 = false
         var attempt = 0
         while true {
@@ -110,7 +110,8 @@ enum SubscriptionWebTransport {
                     return try validatedTerminal(try await sendOverride(request))
                 }
                 let login = subscriptionLogin
-                let credential = try await login.store.credential(generation: generation, refresh: login.refresh)
+                let credential = try await login.store.credential(generation: generation, rejectedAccess: rejectedAccess, refresh: login.refresh)
+                rejectedAccess = nil
                 try Task.checkCancellation()
                 try login.store.validate(generation: generation)
                 request.setValue("Bearer " + credential.access, forHTTPHeaderField: "Authorization")
@@ -133,8 +134,7 @@ enum SubscriptionWebTransport {
                         throw SubscriptionError(SubscriptionSharing.decorateRevocation("ChatGPT rejected the refreshed login; sign in again"))
                     }
                     didRefreshAfter401 = true
-                    let login = subscriptionLogin
-                    _ = try await login.store.credential(generation: generation, rejectedAccess: usedAccess, refresh: login.refresh)
+                    rejectedAccess = usedAccess   // renewed in the next pass, where an outage is retried
                     continue
                 }
                 var delay = Double(1 << attempt)
@@ -142,11 +142,7 @@ enum SubscriptionWebTransport {
                 if case ResponsesFailure.http(let code, let after) = error {
                     retry = [408, 409, 429, 500, 502, 503, 504].contains(code)
                     if let after { delay = after }
-                } else if let e = error as? URLError {
-                    retry = [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(e.code)
-                } else if case ResponsesFailure.disconnected = error {
-                    retry = true
-                } else { retry = false }
+                } else { retry = ModelRetry.isTransport(error) }
                 guard retry, attempt < 3 else { throw error }
                 if let deadline, min(30, max(0, delay)) >= deadline.remaining { throw deadline.exceeded(requestInFlight: false) }
                 try await Task.sleep(nanoseconds: UInt64(min(30, max(0, delay)) * 1_000_000_000))

@@ -12,6 +12,7 @@ extension UpdateNoticeSelftest {
     static func observationGroup(_ t: Tally) {
         obsReplay(t)
         obsUnseenOlder(t)
+        obsWithdrawn(t)
         obsFirstReplay(t)
         obsRenewalConflict(t)
         obsExpiry(t)
@@ -30,12 +31,68 @@ extension UpdateNoticeSelftest {
             t.check("4a 130→135→130\(tag): lower observation, no message", effect == .lower && after.isEmpty)
             t.check("4a\(tag): 135 kept as observed", w.s.domain(dom)?.observed?.sequence == 135)
             let st = status(w)
-            t.check("4a\(tag): Security line keeps 'available', never 'up to date'", st.part.contains("0.3.135 is available") && !st.part.contains("up to date"), st.part)
+            // Not "available" since 0.2.90: the engine doesn't offer it then, and it may have been withdrawn.
+            t.check("4a\(tag): Security line names 135 as seen and not offered, never as available or 'up to date'",
+                    st.part.contains("0.3.135 was seen on") && st.part.contains("not offered at the moment") && !st.part.contains("available")
+                        && !st.part.contains("/upgrade") && !st.part.contains("up to date"), st.part)
             w.advance(25 * hour)
             _ = w.observe(130)
             t.check("4a\(tag): attention after 24 h of lower observations",
                     status(w).reasons.contains { $0.en.contains("older than what it already saw") })
         }
+    }
+
+    /// The newest version was withdrawn before its notice went out.
+    static func obsWithdrawn(_ t: Tally) {
+        var w = World(installed: 130)
+        _ = w.observe(135)
+        _ = w.observe(133)
+        t.check("a withdrawn version is not announced", w.step().isEmpty)
+        w.advance(6 * hour)
+        _ = w.observe(135)
+        t.check("…and is again once the newest check offers it", w.step().map(\.proposal.sequence) == [135])
+        t.check("…and the status says that it is available", status(w).part.contains("0.3.135 is available"), status(w).part)
+
+        // Somebody's own check finds it out before the next scheduled one.
+        func asked(_ w: inout World, _ sequence: Int?, digest: String = "") {
+            var found = UpgradeObservation(checkedAt: Int(w.now.timeIntervalSince1970), check: sequence == nil ? "failed" : "ok", domain: dom)
+            if let sequence { found.latest = .init(version: "0.3.\(sequence)", sequence: sequence, contentDigest: digest, artifactDigest: "") }
+            else { found.failure = "older_feed" }
+            UpdateNotice.observeAsked(&w.s, found, now: w.now)
+        }
+        for lower in [133, nil] as [Int?] {
+            var w = World(installed: 130)
+            _ = w.observe(135)
+            let success = w.s.lastSuccess
+            asked(&w, lower)
+            t.check("/upgrade check finds \(lower.map(String.init) ?? "a release older than this one"): the newer one is not announced any more",
+                    w.step().isEmpty && status(w).part.contains("not offered at the moment") && w.s.lastSuccess == success, status(w).part)
+            asked(&w, 135, digest: "another")
+            t.check("…another release under the same number changes nothing", w.step().isEmpty)
+            asked(&w, 135, digest: w.s.domain(dom)?.observed?.contentId ?? "")
+            t.check("…and it is announced once the same one is offered again", w.step().map(\.proposal.sequence) == [135])
+        }
+        // An answer from before the withdrawal is only written down now.
+        var delayed = World(installed: 130)
+        _ = delayed.observe(135)
+        let before = delayed.now
+        delayed.advance(hour)
+        asked(&delayed, 133)
+        var old = UpgradeObservation(checkedAt: Int(before.timeIntervalSince1970), check: "ok", domain: dom)
+        old.latest = .init(version: "0.3.135", sequence: 135, contentDigest: delayed.s.domain(dom)?.observed?.contentId ?? "", artifactDigest: "")
+        UpdateNotice.observeAsked(&delayed.s, old, now: before)
+        t.check("an older answer doesn't take back that a version was withdrawn", delayed.step().isEmpty)
+
+        var failed = World(installed: 130)
+        _ = failed.observe(135)
+        UpdateNotice.observeAsked(&failed.s, .init(checkedAt: Int(failed.now.timeIntervalSince1970), check: "failed", domain: dom, failure: "offline"), now: failed.now)
+        t.check("/upgrade check without an answer says nothing against it", failed.step().map(\.proposal.sequence) == [135])
+
+        var s = UpdateNoticeState()
+        UpdateNotice.scheduleNextCheck(&s, now: t0.addingTimeInterval(40 * day), jitter: 0)
+        t.check("the clock was set back: the next check doesn't wait for the old date", UpdateNotice.checkDue(s, now: t0))
+        UpdateNotice.scheduleNextCheck(&s, now: t0, jitter: 1800)
+        t.check("…but an ordinary wait stays", !UpdateNotice.checkDue(s, now: t0) && !UpdateNotice.checkDue(s, now: t0.addingTimeInterval(6 * hour)))
     }
 
     static func obsUnseenOlder(_ t: Tally) {

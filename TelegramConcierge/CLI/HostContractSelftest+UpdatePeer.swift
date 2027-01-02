@@ -4,7 +4,7 @@ extension HostContractSocket {
     @MainActor static func checkUpdateFraming(_ log: HostCheckLog, id: String, generation: Int, now: Int) async {
         // HostContractLab.request adds a ref. These frames intentionally
         // bypass that convenience, but still use the real accepted socket.
-        for verb in ["host_updates_report", "upgrade_request", "upgrade_cancel", "upgrade_get", "upgrade_authorize"] {
+        for verb in ["host_updates_report", "upgrade_request", "upgrade_cancel", "upgrade_permit", "upgrade_get", "upgrade_authorize"] {
             for malformed in [false, true] {
                 let rejected = await Task.detached {
                     guard var client = TestChatClient.connect(path: AppChatSocketServer.socketURL.path) else { return false }

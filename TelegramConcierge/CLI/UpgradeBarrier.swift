@@ -25,6 +25,7 @@ enum UpgradeBarrier {
         func ack(_ leaseUUID: String) -> URL { ackDir.appendingPathComponent("\(leaseUUID).json") }
         var journal: URL { root.appendingPathComponent("journal.json") }
         var installed: URL { root.appendingPathComponent("installed.json") }
+        var putBack: URL { root.appendingPathComponent("put-back.json") }
 
         static var live: Paths { Paths(root: MachinePaths.machineDir().appendingPathComponent("upgrade", isDirectory: true)) }
     }
@@ -67,6 +68,8 @@ enum UpgradeBarrier {
         var executable: String?
         var intentID: String?
         var rolledBack: Identity?
+        /// With `rolledBack`: it stopped before the first file was moved, so nothing had to be put back.
+        var untouched: Bool?
         /// Signed reinstall receipt, independent of any surviving journal.
         var replacement: Installed?
         /// Only the journal present at verification can be retired on retry.
@@ -124,6 +127,14 @@ enum UpgradeBarrier {
         var bundleHash: String
     }
 
+    /// The version whose files were last moved in here and that isn't in place: it was put back, or its update broke
+    /// off. It never starts by itself again, whoever had asked for it. Kept apart from the barrier, which the next
+    /// attempt replaces, also one that ends before anything is moved.
+    struct PutBack: Codable, Equatable {
+        var version: String
+        var sequence: Int
+    }
+
     // MARK: IO
 
     static func encoder() -> JSONEncoder {
@@ -177,6 +188,50 @@ enum UpgradeBarrier {
     }
 
     static func writeBarrier(_ record: Record, _ paths: Paths = .live) throws { try writeFile(record, to: paths.barrier) }
+
+    /// One note is enough for all up to its version (`automaticRefusal`), so that of a newer one stays.
+    static func wasPutBack(_ version: String, _ sequence: Int, _ paths: Paths = .live) throws {
+        if case .value(let last) = readFile(paths.putBack, as: PutBack.self), last.sequence > sequence { return }
+        try writeFile(PutBack(version: version, sequence: sequence), to: paths.putBack)
+    }
+
+    /// Makes the first move of an update, and notes the version before that: from then on nothing can lose it, whatever
+    /// interrupts the update or its rollback. If nothing is moved, only what an earlier attempt left here stays, unless that
+    /// can't be read or brought back: then this version waits for a person.
+    static func noting(_ version: String, _ sequence: Int, _ paths: Paths = .live, firstMove: () throws -> Void) throws {
+        let earlier = readFile(paths.putBack, as: PutBack.self)
+        do {
+            try wasPutBack(version, sequence, paths)
+            try firstMove()
+        } catch {
+            switch earlier {
+            case .absent: tookIn(sequence, paths)
+            case .value(let last): try? writeFile(last, to: paths.putBack)
+            case .malformed: break
+            }
+            throw error
+        }
+    }
+
+    /// Once that version, or a newer one, is in place for good, it says nothing any more. Nor does one that can't be read.
+    /// As long as a recovery could still put the previous version back, it stays.
+    static func tookIn(_ sequence: Int, _ paths: Paths = .live) {
+        switch readFile(paths.putBack, as: PutBack.self) {
+        case .absent: return
+        case .value(let last) where last.sequence > sequence: return
+        case .value, .malformed: try? UpgradeFiles.remove(paths.putBack)
+        }
+    }
+
+    /// Why nobody but a person may start this version, if so: it was put back, or a newer one was. Without a readable answer
+    /// it isn't started either.
+    static func automaticRefusal(_ sequence: Int, _ paths: Paths = .live) -> UpgradeRefusal? {
+        switch readFile(paths.putBack, as: PutBack.self) {
+        case .absent: return nil
+        case .value(let last): return last.sequence >= sequence ? .putBack : nil
+        case .malformed: return .busy
+        }
+    }
 
     static func readAck(_ uuid: String, _ paths: Paths = .live) -> Ack? {
         guard !uuid.contains("/") else { return nil }

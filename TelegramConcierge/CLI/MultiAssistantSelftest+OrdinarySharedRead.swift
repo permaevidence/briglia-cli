@@ -56,7 +56,7 @@ extension ProfileHarness {
         let unavailable = try wire(absent.host)
         let phone = absent.phone
         let nulls = ["generation", "token", "upgrade_token", "active", "app_step_wanted"]
-        let hostKeys = Set(nulls + ["schema", "managed", "check_enabled", "executable", "cli", "notices", "host_report_at"])
+        let hostKeys = Set(nulls + ["schema", "managed", "check_enabled", "executable", "cli", "notices", "host_report_at", "automatic_requests"])
         func unknown() throws -> Bool {
             guard case .notKnown = store.read(now: now) else { return false }
             let value = status()
@@ -65,6 +65,7 @@ extension ProfileHarness {
         guard case .absent = store.read(now: now) else { throw ExtrasRunner.Failure.invalid }
         check("SHR01 absence creates nothing and preserves schema 1 with null evidence",
               !fm.fileExists(atPath: folder.path) && !absent.available && unavailable.member("schema") == .integer(1) &&
+              unavailable.member("automatic_requests") == .integer(1) &&
               Set(unavailable.members?.map(\.name) ?? []) == hostKeys && nulls.allSatisfy { unavailable.member($0) == .null })
         check("SHR02 unavailable phone status has no actions or busy signal",
               phone?.member("snapshot_busy") == nil && phone?.member("active") == .null &&

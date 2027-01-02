@@ -1407,8 +1407,8 @@ final class MenuWorkflow {
             }
             security = nil
             return (true, on
-                ? L("Update checks are on: every 6 hours Briglia looks for a new version and tells you once. It never installs anything by itself.",
-                    "Controllo aggiornamenti attivo: ogni 6 ore Briglia cerca una nuova versione e te lo dice una volta. Non installa mai nulla da solo.")
+                ? L("Update checks are on: every 6 hours Briglia looks for a new version and tells you once. This check never installs anything by itself.",
+                    "Controllo aggiornamenti attivo: ogni 6 ore Briglia cerca una nuova versione e te lo dice una volta. Questo controllo non installa mai nulla da solo.")
                 : L("Automatic checks are off. Briglia sends no automatic update requests or notices. Use /upgrade check to request a check or /upgrade to update.",
                     "Controlli automatici disattivati. Briglia non invia richieste o avvisi automatici di aggiornamento. Usa /upgrade check per richiedere un controllo o /upgrade per aggiornare."))
 

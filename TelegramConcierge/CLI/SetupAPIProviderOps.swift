@@ -24,7 +24,7 @@ extension SetupAPICore {
             "siwc_attempt_ids", "telegram_remove", "unpair_checked", "unified_updates",
         ]
         if ResponderIdentity.cdhash != nil { list.append("responder_cdhash") }
-        list.append("route_picker_v1")
+        list += ["route_picker_v1", "route_picker_hosts"]
         return list
     }()
 

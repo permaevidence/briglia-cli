@@ -6,8 +6,10 @@ alias lint, componentAdvisories forward-only rules, and the fragment that
 build-manifest.sh signs. Standard library + openssl (for the signed fake
 channel). No network: OSV and GitHub are local fakes.
 """
+import contextlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -336,6 +338,13 @@ def fetch_history_test():
             check("fetch-history: only published releases (drafts, prereleases, pre-rename v0.1.x on the old channel skipped), all verified",
                   seqs == [137, 138], f"{seqs}")
             check("fetch-history: never asks for the `latest` pointer", not any("latest" in h for h in hits), f"{hits}")
+            # The publish job asks this again: `latest` alone doesn't show a withdrawn release above it.
+            for ours, rc in ((139, 0), (138, 1), (137, 1)):
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    got = rs.main(["fetch-history", "--repo", "o/r", "--pubkey", str(pem), "--out", str(out), "--above", str(ours),
+                                   "--api-base", f"http://127.0.0.1:{srv.server_port}"])
+                check(f"fetch-history --above {ours} with 138 published → {'refused' if rc else 'allowed'}",
+                      got == rc and ("highest one ever published" in said.getvalue()) == bool(rc), said.getvalue())
             files["/e/138"] = envelope(payload(138), tamper=True)
             try:
                 rs.fetch_history("o/r", str(pem), "briglia-cli", str(out), f"http://127.0.0.1:{srv.server_port}",
@@ -371,13 +380,82 @@ def emit_fragment():
         m = json.loads((Path(tmp) / "m.json").read_text()) if res.returncode == 0 else {}
         check("build-manifest.sh adds the fragment's security block to the signed manifest",
               res.returncode == 0 and "security" in m and m["sequence"] == 121, res.stdout + res.stderr)
+        check("build-manifest.sh: without autoWaitHours the manifest names no wait", "autoWaitHours" not in m)
+        # A shorter wait before the automatic update: signed, and only with a security fix.
+        fix = {"introduces": [{"id": CVE, "level": "recommended"}]}
+        urgent = spec(121, [entry(CVE, fixed=121)], autoWaitHours=4, **fix)
+        f.write_text(json.dumps(urgent))
+        rc3 = rs.main(["emit", "--file", str(f), "--sequence", "121", "--out", str(out)])
+        res = subprocess.run(["bash", str(ROOT / ".github/scripts/build-manifest.sh"), "0.3.121", "121", str(Path(tmp) / "m3.json")],
+                             cwd=tmp, env=env, capture_output=True, text=True)
+        m = json.loads((Path(tmp) / "m3.json").read_text()) if res.returncode == 0 else {}
+        check("autoWaitHours 4 with a security fix → in the signed manifest", rc3 == 0 and m.get("autoWaitHours") == 4, res.stdout + res.stderr)
+        check("autoWaitHours 4 with a security fix → authorized", run(urgent, 121, [payload(120)]) == [])
+        for label, bad_spec in {
+            "4 without a security fix": spec(121, autoWaitHours=4),
+            "4 for a problem an earlier release fixed": spec(121, [entry(CVE, fixed=119)], autoWaitHours=4, **fix),
+            "4 for a problem named twice, once as fixed earlier":
+                spec(121, [entry(CVE, fixed=119), entry(CVE, [GHSA], fixed=121)], autoWaitHours=4, **fix),
+            "4 for an earlier fix that only the introduces list ties to the new name":
+                spec(121, [entry(CVE, fixed=119), entry(GHSA, fixed=121)], autoWaitHours=4,
+                     introduces=[{"id": CVE, "aliases": [GHSA], "level": "recommended"}]),
+            "3 (below the shortest)": dict(urgent, autoWaitHours=3),
+            "721 (above the longest)": dict(urgent, autoWaitHours=721),
+            "a string": dict(urgent, autoWaitHours="4"),
+            "true": dict(urgent, autoWaitHours=True),
+            "null": dict(urgent, autoWaitHours=None),
+        }.items():
+            f.write_text(json.dumps(bad_spec))
+            check(f"autoWaitHours {label} → refused, nothing emitted",
+                  refused_with(run(bad_spec, 121, [payload(120)]), "autoWaitHours")
+                  and rs.main(["emit", "--file", str(f), "--sequence", "121", "--out", str(out)]) == 1)
+        before = [payload(119, [entry(CVE, fixed=119)]), payload(120, [entry(CVE, fixed=119)])]
+        check("autoWaitHours 4 for a problem an earlier release said it fixed, now said to be fixed here → refused",
+              refused_with(run(urgent, 121, before), "autoWaitHours"))
+        # An earlier release tied both names together in its introduces list only.
+        tied = payload(120, [entry(GHSA, fixed=119)])
+        tied["security"]["introduces"] = [{"id": GHSA, "aliases": [CVE], "level": "recommended"}]
+        check("autoWaitHours 4 for another name of a problem an earlier release fixed → refused",
+              refused_with(run(urgent, 121, [tied]), "autoWaitHours"))
+        # The old name stands only in an earlier introduces list, and only the advisory service ties the new one to it.
+        fixed = [entry(CVE, fixed=120)]
+        named = payload(120, fixed)
+        named["security"]["introduces"] = [{"id": CVE, "aliases": [GHSA], "level": "recommended"}]
+        renamed = spec(121, fixed + [entry("GHSA-qqqq-qqqq-qqqq", fixed=121)], autoWaitHours=4,
+                       introduces=[{"id": "GHSA-qqqq-qqqq-qqqq", "level": "recommended"}])
+        found = run(renamed, 121, [named], lookup=lambda ids, base: {GHSA.upper()})
+        check("autoWaitHours 4 for a new name that only the advisory service ties to an earlier fix → refused",
+              refused_with(found, "OSV aliases"), "; ".join(found))
+        check("…and without that tie → allowed", run(renamed, 121, [named], lookup=lambda ids, base: set()) == [])
+        ordinary = {k: v for k, v in urgent.items() if k != "autoWaitHours"}
+        check("…while the same correction with the normal wait → allowed", run(ordinary, 121, before) == [], str(run(ordinary, 121, before)))
+        check("autoWaitHours 168 (longer than normal) needs no security fix", run(spec(121, autoWaitHours=168), 121, [payload(120)]) == [])
+        # After a withdrawal `latest` points below the highest release. Its sequence stays taken.
+        for seq in (120, 119):
+            check(f"sequence {seq} after 120 was published (and withdrawn) → refused",
+                  refused_with(run(spec(seq), seq, [payload(118), payload(120)]), "highest one ever published"))
+        # Signed when 120 was the newest, published only after 121 came out with another fix or a higher floor.
+        signed = spec(122)
+        check("a release signed before another one came out is allowed then", run(signed, 122, [payload(120)]) == [], str(run(signed, 122, [payload(120)])))
+        check("…and refused once the other one has named a fix it doesn't know",
+              refused_with(run(signed, 122, [payload(120), payload(121, [entry(CVE, fixed=121)])]), "dropped"))
         out.write_text(json.dumps({"autoTarget": 1}))
         bad = subprocess.run(["bash", str(ROOT / ".github/scripts/build-manifest.sh"), "0.3.121", "121", str(Path(tmp) / "m2.json")],
                              cwd=tmp, env=env, capture_output=True, text=True)
         check("build-manifest.sh refuses a fragment with other keys (no autoTarget/rollback emitted)", bad.returncode != 0)
 
 
+def publish_job():
+    text = (ROOT / ".github/workflows/release-signed.yml").read_text()
+    job = text[text.index("\n  publish:\n"):text.index("\n  verify-production:\n")]
+    steps = [job.find("check-supersession.sh"), job.find('--out "$HISTORY" --above "$SEQUENCE"'),
+             job.find('--file RELEASE_SECURITY.json --sequence "$SEQUENCE" --history "$HISTORY"'), job.find("run: ./.github/scripts/publish-release.sh")]
+    check("the publish job makes the whole authorization again, on every release published by then, before it publishes",
+          -1 not in steps and steps == sorted(steps), f"{steps}")
+
+
 def main():
+    publish_job()
     reintroduction()
     alias_lint()
     item7()

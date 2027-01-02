@@ -713,6 +713,8 @@ final class WebFixtureServer: @unchecked Sendable {
         /// Send the headers (declaring a much longer body) and `body`, then
         /// close: the connection drops after the response started.
         var disconnectAfterHeaders = false
+        /// Read the request, then close without a single byte of reply.
+        var closeWithoutReply = false
         /// Stream the body in parts (delimited by connection close): each
         /// part is sent once its condition holds (polled, up to 10 s) —
         /// a server that waits for something before it continues.
@@ -905,8 +907,9 @@ final class WebFixtureServer: @unchecked Sendable {
                 return true
             }
         }
+        if response.closeWithoutReply { return }
         if response.disconnectAfterHeaders {
-            send("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\(extra)Connection: close\r\n\r\n\(response.body)")
+            send("HTTP/1.1 200 OK\r\nContent-Type: \(response.contentType)\r\nContent-Length: 1000000\r\n\(extra)Connection: close\r\n\r\n\(response.body)")
             return
         }
         if let silence = response.silentFor { Thread.sleep(forTimeInterval: silence) }

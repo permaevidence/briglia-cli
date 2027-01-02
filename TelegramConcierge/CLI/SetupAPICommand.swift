@@ -782,6 +782,8 @@ enum SetupAPICore {
                 // needs one: the key rule first, names only.
                 let target = try keyedTarget(request, defaultBase: nil)
                 return modelsReply(await MenuEnvironment.listLocalModels(baseURL: target.base, apiKey: target.key), key: target.key)
+            case "route_hosts":
+                return base(ok: true).merging(try await RoutePicker.hostsReply(try require("model"))) { $1 }
             case "local":
                 // Normalized as `server.save` does (no key is sent).
                 guard let base = ProviderServers.normalizeBase(try require("base_url")) else {

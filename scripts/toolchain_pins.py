@@ -1107,6 +1107,19 @@ def choose_wheel(platform, files, cutoff):
     return sorted(top, key=lambda f: (build_key(f["filename"]), f["filename"]), reverse=True)[0]
 
 
+def newer_flags(cfg):
+    """uv's date limit: one for every package, and a later one for a single package whose security fix can't wait for
+    the others (`excludeNewerPackage`)."""
+    flags = ["--exclude-newer", cfg["excludeNewer"]]
+    for name, date in sorted(cfg.get("excludeNewerPackage", {}).items()):
+        flags += ["--exclude-newer-package", f"{name}={date}"]
+    return flags
+
+
+def newest_for(cfg, name):
+    return cfg.get("excludeNewerPackage", {}).get(name, cfg["excludeNewer"])
+
+
 def bump_python(pack, cache_dir, run=None, pypi=None):
     """Resolves the lock per platform with uv, picks each platform's wheel
     exactly as pip there would, downloads it and checks it against PyPI's
@@ -1148,7 +1161,7 @@ def bump_python(pack, cache_dir, run=None, pypi=None):
                         if k.startswith(f"python/lib/python3.{PY_MINOR}/") and k.endswith(".py"))
         print(f"  {a['name']}: {digest} ({len(blob)} B) — {how}")
         cmd = ["uv", "pip", "compile", str(req), "--python-version", f"3.{PY_MINOR}", "--python-platform", tri["uv"],
-               "--only-binary", ":all:", "--no-header", "--no-annotate", "--exclude-newer", cfg["excludeNewer"], "--refresh", "-q"]
+               "--only-binary", ":all:", "--no-header", "--no-annotate", *newer_flags(cfg), "--refresh", "-q"]
         env = dict(os.environ)
         if tri.get("macos"):
             env["MACOSX_DEPLOYMENT_TARGET"] = tri["macos"]
@@ -1165,9 +1178,9 @@ def bump_python(pack, cache_dir, run=None, pypi=None):
         wheel_unc = wheel_py = 0
         for n, v in sorted(resolved):
             meta = pypi(n, v)
-            f = choose_wheel(p, meta.get("urls", []), cfg["excludeNewer"])
+            f = choose_wheel(p, meta.get("urls", []), newest_for(cfg, n))
             if f is None:
-                die(f"python/{p}: {n}=={v} has no wheel uploaded before {cfg['excludeNewer']} that pip on {p} would install")
+                die(f"python/{p}: {n}=={v} has no wheel uploaded before {newest_for(cfg, n)} that pip on {p} would install")
             wpath = Path(cache_dir) / f["filename"]
             if not wpath.exists():
                 fetch(f["url"], wpath)
@@ -1190,7 +1203,7 @@ def bump_python(pack, cache_dir, run=None, pypi=None):
                   f"# platform: {p} ({tri['uv']}{', macOS ' + tri['macos'] if tri.get('macos') else ''}), CPython 3.{PY_MINOR}",
                   f"# input: {cfg['requirements']} sha256 {req_sha}",
                   f"# resolved by: {uv_version} pip compile --python-version 3.{PY_MINOR} --python-platform {tri['uv']} "
-                  f"--only-binary :all: --exclude-newer {cfg['excludeNewer']}",
+                  f"--only-binary :all: {' '.join(newer_flags(cfg))}",
                   "# one wheel per package: the one pip on this platform prefers, fetched by Briglia and installed offline"]
         text = "\n".join(header + rows) + "\n"
         lock_path = f"packs/python/{p}.lock"
@@ -1292,6 +1305,11 @@ def self_test():
     old_ok = {"packagetype": "bdist_wheel", "upload_time_iso_8601": "2026-11-30T10:00:00.000000Z"}
     files = [dict(old_ok, filename="foo-1.0-py3-none-any.whl"),
              dict(old_ok, filename="foo-1.0-cp314-cp314-manylinux_2_28_x86_64.whl", upload_time_iso_8601="2026-12-02T00:00:00Z")]
+    one = {"excludeNewer": "2026-12-01T00:00:00Z", "excludeNewerPackage": {"pillow": "2027-01-02T10:00:00Z"}}
+    check("date limit: a later one for one package leaves the others where they were",
+          newest_for(one, "pillow") == "2027-01-02T10:00:00Z" and newest_for(one, "numpy") == "2026-12-01T00:00:00Z"
+          and newer_flags(one) == ["--exclude-newer", "2026-12-01T00:00:00Z", "--exclude-newer-package", "pillow=2027-01-02T10:00:00Z"]
+          and newer_flags({"excludeNewer": "x"}) == ["--exclude-newer", "x"])
     check("wheel choice: files uploaded after the cutoff are never chosen, even when better ranked",
           choose_wheel("linux-x64", files, "2026-12-01T00:00:00Z")["filename"] == "foo-1.0-py3-none-any.whl"
           and choose_wheel("linux-x64", files, "2026-12-03T00:00:00Z")["filename"].endswith("x86_64.whl"))

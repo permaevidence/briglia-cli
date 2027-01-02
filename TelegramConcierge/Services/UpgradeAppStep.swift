@@ -20,7 +20,7 @@ extension UpgradeIntent {
         (cli?.state.terminal == false && !decided) || (app?.state.terminal == false && transactionID == nil)
     }
     static let appCodes: Set<String> = ["cancelled_user", "cancelled_stop", "leaving", "revoked", "host_gone",
-        "not_started", "rolled_back", "damaged", "superseded", "not_opened", "failed", "expired"]
+        "not_started", "rolled_back", "damaged", "superseded", "not_opened", "failed", "expired", "offline"]
 
     var aggregate: String? {
         guard !active else { return nil }
@@ -53,30 +53,48 @@ extension UpgradeIntent {
         settle(now)
     }
 
-    mutating func endApp(_ state: State, _ code: String, now: Int) {
+    mutating func endApp(_ state: State, _ code: String, detail: String? = nil, now: Int) {
         guard let i = steps.firstIndex(where: { $0.kind == .app && !$0.state.terminal }) else { return }
         steps[i].state = state
         steps[i].outcome = code
-        if appFirst == true && state != .done && cli?.state.terminal == false {
-            finish(.failed, code: "prerequisite_failed", now: now)
+        steps[i].detail = detail
+        if appFirst == true, cli?.state.terminal == false {
+            if state != .done { finish(.failed, code: "prerequisite_failed", now: now) }
+            // The engine would start in another process than the one that took it. The new app looks at it afresh.
+            else if automatic == true { notStarted(now) }
         }
         settle(now)
     }
 
-    mutating func cancel(_ code: String, now: Int) {
+    /// Nobody is left who allows the app's part. For one that nobody asked for that says nothing against its version,
+    /// and whatever ends its permission for the app ends the engine's too, if that hasn't begun.
+    mutating func revokeApp(_ now: Int) {
+        guard automatic == true else { return endApp(.revoked, "revoked", now: now) }
+        if !decided { notStarted(now) }
+        endApp(.failed, "not_started", now: now)
+    }
+
+    mutating func cancel(_ code: String, detail: String? = nil, now: Int) {
         if cli?.state.terminal == false && !decided {
             steps[0].state = .cancelled
             steps[0].outcome = code
+            steps[0].detail = detail
             retryAt = nil
             initialCheck = nil
         }
-        if transactionID == nil { endApp(.cancelled, code, now: now) }
+        if transactionID == nil { endApp(.cancelled, code, detail: detail, now: now) }
         settle(now)
+    }
+
+    /// The app's part of one that nobody asked for has its hour, whatever the Mac app reports meanwhile.
+    mutating func endLateApp(_ now: Int) {
+        if transactionID == nil, automaticOver(Self.automaticApp, now: now) { endApp(.failed, "not_started", now: now) }
     }
 
     // Persist the start of an absence so a replacement or a later adoption
     // can't restart the 24-hour timer. A late report cannot reopen a step.
     mutating func observeHost(_ managed: Bool, now: Int) {
+        endLateApp(now)
         guard app?.state.terminal == false else { return }
         if let since = missingSince ?? lastHostAt, since <= now - 86_400 {
             abandoned = true
@@ -102,6 +120,10 @@ extension UpgradeIntent {
         steps[index].stepGen += 1
         steps[index].state = .wanted
         updated = now
+        guard automatic == true else { return }
+        if startedFor == nil { endApp(.failed, "not_started", now: now) }
+        // Its window ended again and again before the exchange. Nobody is there to see it.
+        else if steps[index].stepGen > Self.automaticClaims { endApp(.failed, "not_opened", now: now) }
     }
 
     mutating func apply(_ report: HostReport, now: Int) {
@@ -208,15 +230,17 @@ extension UpgradeIntent {
             return nil
         }
         guard app?.state.terminal == false else { return app?.state == .revoked ? .revoked : .superseded }
+        endLateApp(now)
+        guard app?.state.terminal == false else { return .superseded }
         guard host.managed, let report = host.report, appReady else { return .busy }
-        guard offer == host.offer else { return .superseded }
+        guard offer == host.offer, !endForeign(report, now: now) else { return .superseded }
         for i in grants.indices where grants[i].steps.contains(.app) && read(grants[i].authority) == .revoked {
             grants[i].steps.removeAll { $0 == .app }
         }
         switch validity(for: .app, read: read) {
         case .unknown: return .busy
         case .revoked:
-            endApp(.revoked, "revoked", now: now)
+            revokeApp(now)
             return .revoked
         case .valid: break
         }

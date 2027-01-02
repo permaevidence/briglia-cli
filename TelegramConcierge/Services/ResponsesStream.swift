@@ -327,6 +327,7 @@ final class ResponsesHTTPTransport: NSObject, URLSessionDataDelegate, RoutedData
               siwc: Bool = false) async throws -> Data {
         try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
+            try ModelRetry.checkSendForTesting()
             return try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 if completed { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
@@ -423,12 +424,22 @@ final class ResponsesHTTPTransport: NSObject, URLSessionDataDelegate, RoutedData
         } catch { lock.unlock(); finish(.failure(error)) }
     }
 
+    /// An answer that had begun and broke off. macOS calls that a lost
+    /// connection; Linux has no code for curl's "partial transfer" and reports
+    /// an unknown error (`_EasyHandle.urlErrorCode`). Every error with a name
+    /// of its own (certificate, decoding, timeout, stop) stays what it is.
+    static func brokenOff(_ error: Error, status: Int?) -> Error {
+        status == 200 && (error as? URLError)?.code == .unknown ? ResponsesFailure.disconnected : error
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         guard !completed else { lock.unlock(); return }
         let result: Result<Data, Error>
         do {
-            if let error { throw error }
+            if let error {
+                throw Self.brokenOff(error, status: response?.statusCode)
+            }
             guard let response else { throw ResponsesFailure.disconnected }
             guard response.statusCode == 200 else {
                 if assembler.siwc, let failure = SIWCErrors.classify(status: response.statusCode, body: data) {

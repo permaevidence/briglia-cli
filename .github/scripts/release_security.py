@@ -41,7 +41,10 @@ ECOSYSTEMS = {
     "binary": ["vendor", "product", "platform"],
 }
 SECURITY_KEYS = {"introduces", "cumulative", "securityFloor", "summary"}
-FILE_KEYS = SECURITY_KEYS | {"schema", "forSequence", "componentAdvisories", "aliasLookup"}
+FILE_KEYS = SECURITY_KEYS | {"schema", "forSequence", "componentAdvisories", "aliasLookup", "autoWaitHours"}
+# Hours before a version may be installed without anybody asking for it
+# (UpgradeService.normalWait / shortestWait). Without the field: the normal wait.
+NORMAL_WAIT, SHORTEST_WAIT, LONGEST_WAIT = 72, 4, 720
 # Releases before the Briglia rename (v0.2.0) were signed on the old channel
 # (`ada-cli`), another trust domain: they carry no security metadata and are
 # skipped by tag, never by anything the envelope claims. Every release from
@@ -117,6 +120,7 @@ def merge_transitively(entries):
             g["level"] = "critical" if "critical" in (g["level"], e["level"]) else "recommended"
             g["from"] = min(g["from"], e["from"])
             g["fixed"] = max(g["fixed"], e["fixed"])
+            g["first"] = min(g["first"], e["first"])
         else:
             groups[r] = dict(e, ids=list(e["ids"]))
             order.append(r)
@@ -167,7 +171,8 @@ def parse_security(sec, sequence):
                     if not isinstance(comp, str) or len(comp.encode()) > MAX_STRING:
                         problems.append(f"{what}.component is not a string ≤ {MAX_STRING} bytes")
             if ids:   # an entry without one valid ID is already a problem
-                out.append({"ids": ids, "level": level, "from": frm, "fixed": fixed})
+                # `first`: the lowest one named for it. After a merge `fixed` is the highest.
+                out.append({"ids": ids, "level": level, "from": frm, "fixed": fixed, "first": fixed})
     floors = sec.get("securityFloor")
     if not isinstance(floors, dict) or set(floors) - {"recommended", "critical"}:
         problems.append("securityFloor missing, not an object, or with unknown fields")
@@ -190,6 +195,24 @@ def parse_security(sec, sequence):
             if len(g["ids"]) > MAX_IDS:
                 problems.append(f"merged {key} identity {g['ids'][0]} has {len(g['ids'])} IDs after the transitive merge (limit {MAX_IDS})")
     return merged, merged_intro, fr, fc, problems
+
+
+def wait_problems(spec, cumulative, introduces, sequence, known=frozenset()):
+    """A shorter wait is only for a release that itself is the first to fix a security problem.
+    `cumulative`, `introduces`: as `parse_security` returns them. `known`: every ID an earlier release named in
+    either list; naming one again now doesn't make it urgent again."""
+    if "autoWaitHours" not in spec:
+        return []
+    hours = spec["autoWaitHours"]
+    if not _is_int(hours) or not SHORTEST_WAIT <= hours <= LONGEST_WAIT:
+        return [f"autoWaitHours is not a whole number from {SHORTEST_WAIT} to {LONGEST_WAIT}"]
+    # One identity over both lists: an ID that only `introduces` ties to an older fix is that older fix.
+    fixes, named = ({x for e in entries for x in e["ids"]} for entries in (cumulative, introduces))
+    new = [e for e in merge_transitively(cumulative + introduces)
+           if e["first"] == sequence and set(e["ids"]) & fixes and set(e["ids"]) & named and not set(e["ids"]) & known]
+    if hours < NORMAL_WAIT and not new:
+        return [f"autoWaitHours {hours} is shorter than {NORMAL_WAIT}, but no security problem is first fixed in this release"]
+    return []
 
 
 # ------------------------------------------------------- version comparison
@@ -356,6 +379,10 @@ def authorize(spec, sequence, history, osv_base=None, alias_lookup=osv_aliases):
     """`history`: verified payloads of every PUBLISHED release (any order).
     Returns the list of refusal reasons (empty = allowed)."""
     reasons = []
+    # Also a withdrawn release keeps its sequence: `latest` points below it.
+    taken = max((p["sequence"] for p in history), default=0)
+    if taken >= sequence:
+        return [f"sequence {sequence} is not above {taken}, the highest one ever published"]
     published = sorted((p for p in history if p["sequence"] < sequence), key=lambda p: p["sequence"])
     if not published:
         return ["no previous published release could be determined and verified — refusing (fail closed)"]
@@ -385,6 +412,16 @@ def authorize(spec, sequence, history, osv_base=None, alias_lookup=osv_aliases):
     sec = {k: spec[k] for k in SECURITY_KEYS if k in spec}
     cum, intro, fr, fc, problems = parse_security(sec, sequence)
     reasons += problems
+    known = set()
+    for p in published:
+        try:
+            _block(p)
+        except Refused:
+            continue   # a reason of its own below
+        if p.get("security") is not None:
+            both = parse_security(p["security"], p["sequence"])
+            known.update(x for entries in both[:2] for e in entries for x in e["ids"])
+    reasons += wait_problems(spec, cum, intro, sequence, known)
     comp = parse_components(spec["componentAdvisories"], reasons, present=True) if "componentAdvisories" in spec else {}
 
     for e in cum:
@@ -443,7 +480,8 @@ def authorize(spec, sequence, history, osv_base=None, alias_lookup=osv_aliases):
             try:
                 for e in entering:
                     aliases = alias_lookup(e["ids"], osv_base or "https://api.osv.dev")
-                    omitted = sorted((aliases & historical) - set(e["ids"]))
+                    # `known` too: an ID that only an earlier introduces list named counts as well.
+                    omitted = sorted((aliases & (historical | known)) - set(e["ids"]))
                     if omitted:
                         reasons.append(f"entering entry {e['ids'][0]}: OSV aliases {omitted} are published IDs it omits")
             except Exception as ex:   # noqa: BLE001 — any lookup failure refuses
@@ -475,6 +513,8 @@ def emit(spec):
     out = {"security": {k: spec[k] for k in ("introduces", "cumulative", "securityFloor", "summary") if k in spec}}
     if "componentAdvisories" in spec:
         out["componentAdvisories"] = spec["componentAdvisories"]
+    if "autoWaitHours" in spec:
+        out["autoWaitHours"] = spec["autoWaitHours"]
     return out
 
 
@@ -575,6 +615,8 @@ def fetch_history(repo, pubkey, channel, out_dir, api_base, verify_script):
             problems = validate_payload(payload, repo, channel, rel["tag_name"])
             if problems:
                 raise Refused(f"published release {rel['tag_name']} fails the client's manifest validation: {problems[0]}")
+            if any(p["sequence"] == payload["sequence"] for p in payloads):
+                raise Refused(f"published release {rel['tag_name']} repeats sequence {payload['sequence']}")
             payloads.append(payload)
             with open(os.path.join(out_dir, f"{payload['sequence']}.json"), "w") as f:
                 json.dump(payload, f, sort_keys=True)
@@ -603,6 +645,7 @@ def main(argv=None):
     f.add_argument("--pubkey", required=True)
     f.add_argument("--channel", default="briglia-cli")
     f.add_argument("--out", required=True)
+    f.add_argument("--above", type=int, help="refuse unless this sequence is above every published one")
     f.add_argument("--api-base", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     f.add_argument("--verify-script", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify-envelope.sh"))
     a = sub.add_parser("authorize")
@@ -619,7 +662,10 @@ def main(argv=None):
         if args.cmd == "fetch-history":
             os.makedirs(args.out, exist_ok=True)
             got = fetch_history(args.repo, args.pubkey, args.channel, args.out, args.api_base, args.verify_script)
-            print(f"✔ {len(got)} published releases verified (highest sequence {max(p['sequence'] for p in got)})")
+            highest = max(p["sequence"] for p in got)
+            if args.above is not None and args.above <= highest:
+                raise Refused(f"sequence {args.above} is not above {highest}, the highest one ever published")
+            print(f"✔ {len(got)} published releases verified (highest sequence {highest})")
             return 0
         spec = load_spec(args.file)
         if args.cmd == "authorize":
@@ -636,7 +682,8 @@ def main(argv=None):
                     print(f"✖ RELEASE_SECURITY.json is for sequence {spec.get('forSequence')!r}, not {args.sequence}")
                     return 1
                 sec = {k: spec[k] for k in SECURITY_KEYS if k in spec}
-                problems = parse_security(sec, args.sequence)[4]
+                cum, intro, _, _, problems = parse_security(sec, args.sequence)
+                problems += wait_problems(spec, cum, intro, args.sequence)
                 if "componentAdvisories" in spec:
                     parse_components(spec["componentAdvisories"], problems, present=True)
                 if problems:

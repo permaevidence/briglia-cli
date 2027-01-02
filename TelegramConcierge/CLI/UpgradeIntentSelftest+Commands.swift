@@ -15,7 +15,7 @@ extension UpgradeIntentSelftest {
         var fetches = 0
         ConversationManager.upgradeFetchForTesting = {
             fetches += 1
-            return Self.manifest()
+            return Self.served(Self.manifest(), clock.now)
         }
         var installs = 0
         UpgradeService.checkOverrideForTesting = { installs += 1; return .failed("unexpected ordinary upgrade") }
@@ -51,6 +51,8 @@ extension UpgradeIntentSelftest {
         log.check("host observation", cli?["eligible"] as? Bool == true && cli?["check"] as? String == "ok"
                   && cli?["checked_at"] as? Int == now && latest?["version"] as? String == "9.9.21"
                   && latest?["sequence"] as? Int == 999 && latest?["security"] as? String == "unknown")
+        log.check("host: when the version came out and from when it may be installed by itself",
+                  latest?["published"] as? Int == Self.instant && latest?["automatic_at"] as? Int == Self.instant + 72 * 3600)
         guard let id = host["upgrade_token"] as? String, let token = host["token"] as? String,
               let generation = host["generation"] as? Int else { throw ExitCode(1) }
         log.check("unknown selection refused",

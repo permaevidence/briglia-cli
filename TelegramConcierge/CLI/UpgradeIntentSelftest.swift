@@ -5,6 +5,31 @@ import Foundation
 struct UpgradeIntentSelftest: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "__upgrade-intent-selftest", shouldDisplay: false)
     @Flag(help: .hidden) var child = false
+    /// One part alone. That never counts as the whole group.
+    @Option(help: .hidden) var part: Part?
+
+    /// Each part runs in a process and folders of its own: one that ends early, or leaves something behind, takes no other
+    /// with it, and one run tells about all of them.
+    enum Part: String, CaseIterable, ExpressibleByArgument {
+        case storage, wait, automatic
+        case engineLooks = "engine-looks", engineClock = "engine-clock", enginePutBack = "engine-put-back"
+        case engineOthers = "engine-others", engineWithdrawn = "engine-withdrawn"
+        case worker, execution, commands
+        case hostIdentities = "host-identities", host, adoption, receiver
+        case hostRecovery = "host-recovery", ordinaryResults = "ordinary-results", handover, adoptionDependencies = "adoption-dependencies"
+        case crashes, shutdowns
+
+        /// Only the Mac app starts an update by itself, and only a Mac app has a signature to check.
+        var onlyOnMac: Bool {
+            switch self {
+            case .engineLooks, .engineClock, .enginePutBack, .engineOthers, .engineWithdrawn, .hostIdentities: true
+            default: false
+            }
+        }
+        /// The last line of a part. Without it the part didn't get to its end, whatever its exit code says.
+        var ending: String { "Part \(rawValue) ran to its end:" }
+    }
+
     static let prefix = "briglia-mw-upgrade-"
     static let instant = 1_800_000_000
     static let testAdoptionID = String(repeating: "a", count: 32)
@@ -28,17 +53,19 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
 
     static func manifest(version: String = "9.9.21", sequence: Int = 999, artifact: String = "a",
                          url: String = "https://invalid.example/test", size: Int64 = 1,
-                         renewal: Int = 0, channel: String = "test") -> ReleaseSigning.Manifest {
+                         renewal: Int = 0, channel: String = "test", wait: Any? = nil, minimum: Int? = nil) -> ReleaseSigning.Manifest {
         let d = Date(timeIntervalSince1970: Double(instant + renewal))
         let expires = d.addingTimeInterval(86400)
         let build = ReleaseSigning.Manifest.Platform(url: url, sha256: String(repeating: artifact, count: 64), size: size)
         let platform = UpgradeService.platformKey ?? "test"
         let dates = ISO8601DateFormatter()
         let fields: [String: Any] = ["url": url, "sha256": build.sha256, "size": size]
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "schema": 1, "channel": channel, "sequence": sequence, "version": version,
             "published": dates.string(from: d), "expires": dates.string(from: expires), "platforms": [platform: fields]
         ]
+        payload["autoWaitHours"] = wait
+        payload["min_host_api"] = minimum
         return ReleaseSigning.Manifest(schema: 1, channel: channel, sequence: sequence, version: version,
                                        published: d, expires: expires, platforms: [platform: build],
                                        payload: try! JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
@@ -46,28 +73,27 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
 
     @MainActor func run() async throws {
         guard adaCLIVersion.hasSuffix("-dev") else { throw ExitCode(1) }
-        let fm = FileManager.default
         if !child {
-            let domain = Self.prefix + UUID().uuidString.lowercased()
-            let root = fm.temporaryDirectory.appendingPathComponent(domain)
-            try fm.createDirectory(at: root, withIntermediateDirectories: false)
-            defer { try? fm.removeItem(at: root) }
-            let source = UpgradeService.executableURL
-            let binary = root.appendingPathComponent(domain)
-            if link(source.path, binary.path) != 0 { try fm.copyItem(at: source, to: binary) }
-            SelftestBundle.linkBeside(binary, source: source)
-            var env = HostContractLab.cleanEnvironment(root: root.path)
-            env["CFFIXED_USER_HOME"] = root.path
-            env[PhoneExperiment.key] = "0"
-            env.removeValue(forKey: AssistantProfile.experimentalKey)
-            env.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
-            let result = HostContractLab.run([binary.path, "__upgrade-intent-selftest", "--child"],
-                                             environment: env, timeout: 100, passThrough: true)
-            defer { TestPrefsDomains.purge(domain) }
-            try crashMatrix(binary: binary)
-            try roundEightBMatrix(binary: binary)
+            #if os(macOS)
+            let here = Part.allCases
+            #else
+            let here = Part.allCases.filter { !$0.onlyOnMac }
+            print("Not on this system: \(Part.allCases.filter(\.onlyOnMac).map(\.rawValue).joined(separator: ", "))")
+            #endif
+            var passed = 0, problems: [String] = []
+            for one in part.map({ [$0] }) ?? here {
+                do {
+                    let result = try runPart(one)
+                    passed += result.passed
+                    if let problem = result.problem { problems.append("✖ part \(one.rawValue) \(problem)") }
+                } catch { problems.append("✖ part \(one.rawValue) couldn't be started: \(error)") }
+            }
             TestPrefsDomains.finalSweep()
-            guard result.status == 0, result.output.contains("upgrade intent checks passed") else { throw ExitCode(1) }
+            guard problems.isEmpty else {
+                print(problems.joined(separator: "\n"))
+                throw ExitCode(1)
+            }
+            print(part.map { "Only part \($0.rawValue) passed" } ?? "All \(passed) upgrade intent checks passed")
             return
         }
         let domain = ProcessInfo.processInfo.processName
@@ -91,25 +117,82 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
             try await crashChild(point)
             return
         }
+        guard let part else { throw ExitCode(1) }
         let log = HostCheckLog()
-        try storeChecks(log)
-        try wipeChecks(log)
-        try directoryChecks(log)
-        try selectionChecks(log)
-        try durabilityChecks(log)
-        try publicationChecks(log)
-        try await workerChecks(log)
-        try await executionChecks(log)
-        try await commandChecks(log)
-        try await hostUpdateChecks(log)
-        try adoptionChecks(log)
-        try receiverContractChecks(log)
-        try await roundFiveHostChecks(log)
-        try ordinaryResultChecks(log)
-        try await handoverBatchCheck(log)
-        try await adoptionDependencyChecks(log)
+        switch part {
+        case .storage:
+            try storeChecks(log)
+            try wipeChecks(log)
+            try directoryChecks(log)
+            try selectionChecks(log)
+            try durabilityChecks(log)
+            try publicationChecks(log)
+        case .wait: try await Self.waitServiceChecks(log, root: MachinePaths.defaultDataRoot())
+        case .automatic: try automaticChecks(log)
+        case .engineLooks, .engineClock, .enginePutBack, .engineOthers, .engineWithdrawn:
+            #if os(macOS)
+            try await automaticExecutionChecks(log, part)
+            #else
+            throw ExitCode(1)
+            #endif
+        case .worker: try await workerChecks(log)
+        case .execution: try await executionChecks(log)
+        case .commands: try await commandChecks(log)
+        case .hostIdentities:
+            #if os(macOS)
+            try MacAppsFixture.checkHostIdentities(development: true)
+            log.check("only the signatures of the Mac app's own hosts are accepted", true)
+            #else
+            throw ExitCode(1)
+            #endif
+        case .host: try await hostUpdateChecks(log)
+        case .adoption: try adoptionChecks(log)
+        case .receiver: try receiverContractChecks(log)
+        case .hostRecovery: try await roundFiveHostChecks(log)
+        case .ordinaryResults: try ordinaryResultChecks(log)
+        case .handover: try await handoverBatchCheck(log)
+        case .adoptionDependencies: try await adoptionDependencyChecks(log)
+        case .crashes, .shutdowns: throw ExitCode(1)  // these start processes of their own
+        }
+        print("\(part.ending) \(log.passed) passed, \(log.failures) failed")
         guard log.failures == 0 else { throw ExitCode(1) }
-        print("All \(log.passed) upgrade intent checks passed")
+    }
+
+    /// Runs one part. `problem`: why it doesn't count as passed.
+    private func runPart(_ part: Part) throws -> (passed: Int, problem: String?) {
+        let fm = FileManager.default
+        let domain = Self.prefix + UUID().uuidString.lowercased()
+        let root = fm.temporaryDirectory.appendingPathComponent(domain)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root); TestPrefsDomains.purge(domain) }
+        let source = UpgradeService.executableURL
+        let binary = root.appendingPathComponent(domain)
+        if link(source.path, binary.path) != 0 { try fm.copyItem(at: source, to: binary) }
+        SelftestBundle.linkBeside(binary, source: source)
+        print("— part \(part.rawValue)")
+        fflush(stdout)
+        if part == .crashes || part == .shutdowns {
+            do {
+                if part == .crashes { try crashMatrix(binary: binary) } else { try roundEightBMatrix(binary: binary) }
+                return (0, nil)
+            } catch { return (0, "failed, see above: \(error)") }
+        }
+        var env = HostContractLab.cleanEnvironment(root: root.path)
+        env["CFFIXED_USER_HOME"] = root.path
+        env[PhoneExperiment.key] = "0"
+        env.removeValue(forKey: AssistantProfile.experimentalKey)
+        env.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
+        let result = HostContractLab.run([binary.path, "__upgrade-intent-selftest", "--child", "--part", part.rawValue],
+                                         environment: env, timeout: 100, passThrough: true)
+        let lines = result.output.split(separator: "\n")
+        guard let last = lines.last(where: { $0.hasPrefix(part.ending) }) else {
+            // -2: it took too long and was stopped. Otherwise the last line is where it ended.
+            return (0, "didn't run to its end: it ended with \(result.status), after \(lines.last ?? "nothing")")
+        }
+        let counts = last.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        guard counts.count == 2, counts[0] > 0 else { return (0, "checked nothing: \(last)") }
+        guard counts[1] == 0, result.status == 0 else { return (counts[0], "ran to its end, \(counts[1]) failed, and ended with \(result.status)") }
+        return (counts[0], nil)
     }
 
     func refuses(_ expected: UpgradeRefusal, _ body: () throws -> Void) -> Bool {
@@ -204,6 +287,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
                     && UpgradeObservation.last(of: [offered, nothingNew, after(60, "offline")], now: now + 60)?.check == "failed")
         let again = UpgradeObservation.last(of: [kept!, .verified(Self.manifest(), now: now + 120, floor: nil)], now: now + 120)
         log.check("a later check that works clears the failure", again?.checkedAt == now + 120 && again?.failedAt == nil)
+        Self.waitChecks(log)
         offline.checked(outage, now: offline.retryAt ?? now)
         log.check("last offline attempt settles", !offline.active && offline.steps.first?.outcome == "offline")
         record.revalidate(changed.selection, now: now)

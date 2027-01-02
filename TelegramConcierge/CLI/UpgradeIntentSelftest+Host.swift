@@ -10,9 +10,6 @@ extension UpgradeIntentSelftest {
         let store = UpgradeIntentStore(root: root)
         let epoch = try store.startup(now: now).epoch
         hostWireChecks(log)
-        #if os(macOS)
-        try MacAppsFixture.checkHostIdentities(development: true)
-        #endif
         let parent = HostPeer.Parent(pid: 7, seconds: 12345, micros: 123)
         log.check("host peer must be the same parent incarnation with valid code",
                   HostPeer.matches(parent, current: parent, pid: 7, valid: true)

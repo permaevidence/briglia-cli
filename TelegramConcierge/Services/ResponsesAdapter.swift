@@ -17,6 +17,9 @@ struct ResponsesAdapter {
     /// attempt (set by `generateResponses` for that request only; never on
     /// the subscription or Sign in with ChatGPT). nil everywhere else.
     var patientRetry: PatientRetry?
+    /// The main conversational request only, on every route: wait for the
+    /// network instead of failing the turn. nil everywhere else.
+    var networkWait: NetworkWait?
 
     init(context: ProviderExecutionContext) { self.context = context }
 
@@ -240,7 +243,7 @@ struct ResponsesAdapter {
                                 ambientRole: diagnosticsAmbientRole)
         try WireInterceptForTesting.check("responses", request.httpBody)
         let allowed = Set((tools ?? []).map { $0.function.name })
-        var usedAccess: String?
+        var usedAccess: String?, rejectedAccess: String?
         var didRefreshAfter401 = false
         var attempt = 0
         var dispatch = 0
@@ -258,6 +261,7 @@ struct ResponsesAdapter {
             subscriptionGeneration = try await SubscriptionSharing.resolveGeneration(captured, store: authStore)
         }
         var patientUsed = false
+        var networkWait = networkWait
         var lastTransport: ResponsesHTTPTransport?
         while attempt < 4 || (patientUsed && attempt == 4) {
             try Task.checkCancellation()
@@ -266,7 +270,8 @@ struct ResponsesAdapter {
                     let login = subscriptionLogin
                     // Budgeted (maintenance) contexts: no refresh when no send is left.
                     try context.sendBudget?.requireCapacity()
-                    let credential = try await login.store.credential(generation: generation, refresh: Self.refresher(login, context.authBudget))
+                    let credential = try await login.store.credential(generation: generation, rejectedAccess: rejectedAccess, refresh: Self.refresher(login, context.authBudget))
+                    rejectedAccess = nil
                     try Task.checkCancellation()
                     try login.store.validate(generation: generation)
                     request.setValue("Bearer " + credential.access, forHTTPHeaderField: "Authorization")
@@ -326,21 +331,20 @@ struct ResponsesAdapter {
                         try await authStore.requireLogin(generation: generation, rejectedAccess: usedAccess)
                         throw SubscriptionError(SubscriptionSharing.decorateRevocation("ChatGPT rejected the refreshed login; sign in again"))
                     }
-                    // Budgeted contexts never refresh for a resend they could not make.
-                    try context.sendBudget?.requireCapacity()
+                    // The next pass renews (budgeted contexts only with a send
+                    // left), so an outage that hits the renewal is retried too.
                     didRefreshAfter401 = true
-                    let login = subscriptionLogin
-                    _ = try await login.store.credential(generation: generation, rejectedAccess: usedAccess, refresh: Self.refresher(login, context.authBudget))
+                    rejectedAccess = usedAccess
                     continue
                 }
+                if context.adapterRetries == .standard,
+                   try await networkWait?.waited(after: error, provider: context.providerLabel, model: context.model) == true { continue }
                 var delay = Double(1 << attempt)
                 let retry: Bool
                 if case ResponsesFailure.http(let code, let after) = error {
                     retry = [408, 409, 429, 500, 502, 503, 504].contains(code)
                     if let after { delay = after }
-                } else if let e = error as? URLError {
-                    retry = [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(e.code)
-                } else { retry = false }
+                } else { retry = ModelRetry.isTransport(error) }
                 // Researcher rounds only (WEB_OFFLINE_HANG): a silence timeout
                 // is retried at most `silenceTimeoutRetryLimit` times; the
                 // schedule itself is untouched.
@@ -352,6 +356,7 @@ struct ResponsesAdapter {
                     }
                 }
                 if retry, attempt < 3, context.adapterRetries == .standard {
+                    Self.noteRetry(error, context: context, attempt: attempt, delay: delay)
                     try await Task.sleep(nanoseconds: UInt64(min(30, max(0, delay)) * 1_000_000_000))
                     attempt += 1
                     continue
@@ -379,6 +384,12 @@ struct ResponsesAdapter {
             }
         }
         throw ResponsesFailure.disconnected
+    }
+
+    /// One log line per retry: a turn that fails in the end must leave its
+    /// reason somewhere.
+    static func noteRetry(_ error: Error, context: ProviderExecutionContext, attempt: Int, delay: TimeInterval) {
+        print("[ResponsesAdapter] \(context.providerLabel) request for \(context.model) failed (attempt \(attempt + 1)/4): \(LogText.reason(error)). Retrying in \(String(format: "%.0f", min(30, max(0, delay))))s")
     }
 
     /// The login-refresh closure: the plain `login.refresh` unless a refresh

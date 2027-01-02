@@ -972,7 +972,7 @@ final class AppChatSocketServer {
             return
         }
         #endif
-        if ["host_updates_report", "upgrade_authorize", "upgrade_request", "upgrade_cancel", "upgrade_get"].contains(type),
+        if ["host_updates_report", "upgrade_authorize", "upgrade_permit", "upgrade_request", "upgrade_cancel", "upgrade_get"].contains(type),
            ref == nil {
             client.send(["type": type + "_result", "ok": false, "refused": "request_unreadable"])
             return
@@ -1191,8 +1191,9 @@ final class AppChatSocketServer {
 
         // The host contract: who this Briglia is and what it is doing
         // (read-only), coordinating updates, and ending it on request.
-        case "host_updates_report", "upgrade_authorize", "upgrade_request", "upgrade_cancel", "upgrade_get":
-            var reply = manager.updateRequest(type, object, fd: client.fd)
+        case "host_updates_report", "upgrade_authorize", "upgrade_permit", "upgrade_request", "upgrade_cancel", "upgrade_get":
+            let work = await manager.everyoneIsFree(for: type, object)
+            var reply = manager.updateRequest(type, object, fd: client.fd, freeAt: work)
             reply["type"] = type + "_result"
             if let ref { reply["ref"] = ref }
             client.send(reply)

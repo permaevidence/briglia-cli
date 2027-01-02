@@ -30,7 +30,7 @@ extension MidturnHarness {
         let wire = Wire()
         ResponsesAdapter.siwcSendOverride = { _ in
             wire.lock.lock(); wire.count += 1; let r = wire.replies.isEmpty ? nil : wire.replies.removeFirst(); wire.lock.unlock()
-            guard let r else { throw ResponsesFailure.disconnected }
+            guard let r else { throw ResponsesFailure.failed("selftest: no reply scripted") }
             return r
         }
         let address = ChannelAddress(kind: .app, chatId: "siwc-selftest")
@@ -44,6 +44,32 @@ extension MidturnHarness {
         _ = await manager._testAwaitIdle(timeout: 20)
         check("SIWC1 control: an SIWC turn delivers its answer", control.lines.contains { $0.contains("SIWC-CONTROL-ANSWER") },
               "\(control.lines)")
+
+        // 2026-12-30: a turn whose answer breaks off, and one that starts
+        // while the provider's name does not resolve, both end in the answer.
+        final class Faults: @unchecked Sendable { let lock = NSLock(); var left: [Error] = [] }
+        let faults = Faults()
+        let scripted = ResponsesAdapter.siwcSendOverride!
+        ResponsesAdapter.siwcSendOverride = { request in
+            faults.lock.lock(); let fault = faults.left.isEmpty ? nil : faults.left.removeFirst(); faults.lock.unlock()
+            if let fault { throw fault }
+            return try await scripted(request)
+        }
+        PatientRetry.sleepScaleForTesting = 0.01
+        for (name, errors) in [("the answer breaks off once", [ResponsesFailure.disconnected as Error]),
+                               ("the provider's name does not resolve six times", Array(repeating: URLError(.cannotFindHost) as Error, count: 6))] {
+            manager = await freshManager()
+            faults.left = errors
+            wire.replies = [Data(Self.responsesText("SIWC-AFTER-FAULT").utf8)]
+            let capture = ConversationManager.CommandResponseCapture()
+            ConversationManager.$commandCapture.withValue(capture) { manager._testStartTurn(for: userAt("fault")) }
+            _ = await manager._testAwaitIdle(timeout: 20)
+            check("SIWC1b \(name): the turn still delivers its one answer, no failure text",
+                  capture.lines.filter { $0.contains("SIWC-AFTER-FAULT") }.count == 1 && !capture.lines.contains { $0.contains("❌") || $0.contains("📡") }
+                  && faults.left.isEmpty, "\(capture.lines)")
+        }
+        PatientRetry.sleepScaleForTesting = 1
+        ResponsesAdapter.siwcSendOverride = scripted
 
         // A. Sign-out after the model answer, before final delivery.
         manager = await freshManager()

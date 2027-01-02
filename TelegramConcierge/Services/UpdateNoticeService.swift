@@ -128,7 +128,8 @@ final class UpdateNoticeService {
 
     func shouldCheckNow() -> Bool {
         let now = deps.now()
-        guard now.timeIntervalSince(startedAt) >= UpdateNotice.startupDelay else { return false }
+        // Started in the future: the clock was set back since.
+        guard now < startedAt || now.timeIntervalSince(startedAt) >= UpdateNotice.startupDelay else { return false }
         let (setting, state) = UpdateNoticeStore.snapshot(deps.paths)
         guard setting.enabled else { return false }
         if startupCheckWanted { return true }
@@ -204,6 +205,7 @@ final class UpdateNoticeService {
                 if deps.installed == adaCLIReleaseSequence, deps.installedVersion == adaCLIVersion,
                    domain == Self.noticeDomain(.effective), deps.platform == UpgradeService.platformKey {
                     s.upgradeObservation = UpgradeObservation.verified(manifest, now: Int(env.now.timeIntervalSince1970), floor: floor)
+                        .seen(since: [s.upgradeObservation].compactMap { $0 })
                     if UpgradeService.minimumHostAPI(manifest) == nil {
                         UpdateNotice.checkFailed(&s, "manifest_invalid", offline: false, now: env.now)
                         return (true, ())

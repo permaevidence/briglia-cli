@@ -15,7 +15,7 @@ extension Stage4Harness {
                AssistantProfile.extraConfigRoot("probe"), AssistantProfile.extraDataRoot("probe")].allSatisfy({
             $0.resolvingSymlinksInPath().path.contains(Stage4Selftest.rootPrefix)
         }), SoloPublication.enter() else { throw EnrollmentWait.owner }
-        if AssistantProfile.isExtra { return try observationExtra() }
+        if AssistantProfile.isExtra { return try await observationExtra() }
         let restart = AssistantRegistry.exists()
         if restart {
             guard readLine() == "restart" else { throw EnrollmentWait.membership }
@@ -197,6 +197,9 @@ extension Stage4Harness {
         check("a look at an unchanged assistant reads nothing again", watch.reads == 1 &&
               resting.allSatisfy { $0?.state == .off && $0?.key == publicKey })
         try liveObservation(arguments, source: source, expected: keyed, watch: &watch)
+        #if os(macOS)
+        try await backgroundWork(arguments, manager: manager, source: source, signal: AssistantProfile.extraDataRoot(extra.id).appendingPathComponent("directory-activity"), launch: terminal)
+        #endif
         let gone = [seen(), seen()]
         check("the freed lock alone shows that an assistant ended", watch.reads == 3 && gone.allSatisfy { $0?.state == .off })
         let exited = try source.read()
@@ -319,7 +322,7 @@ extension Stage4Harness {
               restarted.status == 0)
     }
 
-    private func observationExtra() throws {
+    private func observationExtra() async throws {
         let id = AssistantProfile.selectedName
         guard let row = registry()?.record(id), row.state == "active", let action = readLine() else { throw EnrollmentWait.owner }
         let member = try MemberLease.create(in: MemberLeases.extraDirectory(id, generation: row.generation),
@@ -352,9 +355,119 @@ extension Stage4Harness {
                 guard readLine() == "next" else { throw EnrollmentWait.runtime }
             }
             manager.activeRunId = nil
+        #if os(macOS)
+        case "background":
+            let manager = ConversationManager()
+            manager.runMode = .full
+            manager.isPolling = true
+            defer { manager.isPolling = false; manager.upgradeMonitorTask?.cancel() }
+            let ahead = Ahead()
+            UpgradeWork.shared.useClockForTesting { ahead.now }
+            manager.startUpgradeMonitor(poll: 0.1)
+            var command: BackgroundProcessRegistry.Handle?
+            // Read beside the main actor, where the monitor runs.
+            while let line = await withCheckedContinuation({ reply in DispatchQueue.global().async { reply.resume(returning: readLine()) } }) {
+                switch line {
+                case "later": ahead.jump()
+                case "start":
+                    manager.activeRunId = UUID()
+                    command = try await BackgroundProcessRegistry.shared.start(command: "sleep 120", workdir: nil, description: "fixture")
+                    manager.activeRunId = nil
+                case "stuck":
+                    // No turn this time, and what it said before can't be taken back for the next few looks.
+                    DirectoryActivity.failWithdrawalForTesting = true
+                    command = try await BackgroundProcessRegistry.shared.start(command: "sleep 120", workdir: nil, description: "fixture")
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                    DirectoryActivity.failWithdrawalForTesting = false
+                case "stop":
+                    guard let id = command?.id, await BackgroundProcessRegistry.shared.kill(handleId: id) else { throw EnrollmentWait.runtime }
+                default: throw EnrollmentWait.runtime
+                }
+                try FileHandle.standardOutput.write(contentsOf: Data([1]))
+            }
+        #endif
         default: throw EnrollmentWait.runtime
         }
     }
+
+    #if os(macOS)
+    /// This computer's clock, moved on by more than two minutes at a time. Both processes move theirs together.
+    private final class Ahead: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seconds: TimeInterval = 0
+        var now: TimeInterval { lock.withLock { ProcessInfo.processInfo.systemUptime + seconds } }
+        func jump() { lock.withLock { seconds += 121 } }
+    }
+
+    /// A command that outlives its turn in another assistant. Two minutes after that turn its tile rests, and the turn is all
+    /// the first assistant could see of it. Before an automatic update it has to know about the command.
+    private func backgroundWork(_ arguments: [String], manager: ConversationManager, source: DirectoryObservations,
+                                signal: URL, launch: HostContext.State) async throws {
+        let ahead = Ahead()
+        let hosted = HostContext.read(environment: [HostContext.hostKey: "mac-app/1", HostContext.featuresKey: "unified_updates",
+                                                    HostContext.nonceKey: "fixture"], pid: getpid(), headless: true)
+        HostContext.setForTesting(hosted)
+        let recovered = manager.startupRecoveryDone, writer = SettingsClient.inProcessWriter
+        manager.startupRecoveryDone = true
+        SettingsClient.inProcessWriter = manager.settingsWriter
+        UpgradeWork.shared.useClockForTesting { ahead.now }
+        let child = Process(), input = Pipe(), output = Pipe()
+        child.executableURL = UpgradeService.executableURL
+        child.arguments = arguments
+        child.environment = ProcessInfo.processInfo.environment.merging([AssistantProfile.experimentalKey: "1"]) { $1 }
+        child.standardInput = input
+        child.standardOutput = output
+        try child.run()
+        let send = input.fileHandleForWriting
+        defer {
+            try? send.close()
+            child.waitUntilExit()
+            HostContext.setForTesting(launch)
+            manager.startupRecoveryDone = recovered
+            SettingsClient.inProcessWriter = writer
+            UpgradeWork.shared.useClockForTesting { ProcessInfo.processInfo.systemUptime }
+        }
+        func say(_ line: String) throws {
+            try send.write(contentsOf: Data((line + "\n").utf8))
+            while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty { if byte.first == 1 { return } }
+            throw EnrollmentWait.runtime
+        }
+        func free() async -> Bool { await manager.everyoneIsFree(for: "upgrade_request", ["automatic": true]) != nil }
+        /// Two minutes in which nobody begins or ends anything. An end that is noticed late begins them again.
+        func quiet(_ settled: () async -> Bool) async throws -> Bool {
+            for _ in 0..<5 {
+                ahead.jump()
+                try say("later")
+                if await transportEventually(3, settled) { return true }
+            }
+            return false
+        }
+        try send.write(contentsOf: Data("background\n".utf8))
+        check("an assistant at rest says that nothing of it runs", try await quiet(free))
+        try say("start")
+        let rests = try await quiet { UpgradeWork.shared.free != nil }
+        var allowed = 0
+        for _ in 0..<20 {   // the extra looks every tenth of a second
+            if await free() { allowed += 1 }
+            try await Task.sleep(nanoseconds: 75_000_000)
+        }
+        let still = await transportEventually(3) { UpgradeWork.shared.free != nil }
+        // The list also says whether one can be created, and that depends on the app. Read as it was before, it stays the same list.
+        HostContext.setForTesting(launch)
+        let tile = try source.read().entries[1].state
+        HostContext.setForTesting(hosted)
+        check("a command that outlives its turn isn't on the tile, and no automatic update begins beside it",
+              rests && still && allowed == 0 && tile == .free, "\(rests) \(still) \(allowed) \(tile)")
+        try say("stop")
+        check("…and once it has ended one may begin", try await quiet(free))
+        func saysFree() throws -> Bool { try PhonePrivateFile.read(signal, limit: 53)?.count == 53 }
+        let before = try saysFree()
+        try say("stuck")
+        let takenBack = await transportEventually(3) { (try? saysFree()) == false }
+        check("what an assistant said of itself and can't take back at first is taken back soon after", before && takenBack, "\(before) \(takenBack)")
+        try say("stop")
+    }
+    #endif
 
     /// A new assistant that nothing has started yet has no `instance.lock`.
     private func neverStarted(_ extra: DirectoryIdentity, source: DirectoryObservations) throws {
@@ -441,6 +554,9 @@ extension Stage4Harness {
                                               main: expected.entries[0].identity.generation, name: entry.name)
                 check("a live extra cannot attest a different executable",
                       DirectoryActivity.extra(extra, executable: "") == .unknown)
+                // It hasn't said so, for example because it started a moment ago.
+                check("free on the tile isn't an answer to whether anything else of it runs",
+                      DirectoryActivity.extra(extra, executable: UpgradeService.executableURL.path, quietAt: 1) == .working)
             }
             try send.write(contentsOf: Data("next\n".utf8))
         }

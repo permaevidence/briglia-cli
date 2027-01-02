@@ -227,10 +227,17 @@ struct SIWCSignIn {
             }
             var claims: SIWCJWT.Claims? = nil
             if let idToken {
-                let discovery = try await auth.discovery()
-                let jwks = try await auth.jwks(discovery)
-                claims = try await SIWCJWT.verify(idToken, jwks: jwks, clientId: clientId, nonce: nil, now: clock(),
-                                                   refetch: { try await auth.jwks(discovery) })
+                do {
+                    let discovery = try await auth.discovery()
+                    let jwks = try await auth.jwks(discovery)
+                    claims = try await SIWCJWT.verify(idToken, jwks: jwks, clientId: clientId, nonce: nil, now: clock(),
+                                                       refetch: { try await auth.jwks(discovery) })
+                } catch var failure as SubscriptionError {
+                    // The token was already replaced: an outage from here on
+                    // never means that the renewal was not sent.
+                    failure.notSent = false
+                    throw failure
+                }
             }
             return SIWCRefreshed(tokens: tokens, claims: claims)
         }

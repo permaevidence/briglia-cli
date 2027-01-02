@@ -202,13 +202,17 @@ extension ConversationManager {
         }
     }
 
-    nonisolated static let upgradeCheckOnText = "✔ Update checks are on. Briglia checks for new versions and for known security problems in the tools it uses, and tells you once; it never installs anything by itself — /upgrade does. A version check is one HTTPS request to GitHub every 6 hours, and once a day one download of the same signed advisory list for everyone; both see this machine's IP address and the time, never a list of your tools."
-    nonisolated static let upgradeCheckOffText = "✔ Automatic update checks are off. Briglia makes no automatic update or advisory requests and sends no update or tool-security notices. /upgrade check requests a check now. /upgrade still works. /upgradecheck on turns automatic checks back on."
+    /// Only the Mac app installs without being asked, and it has the switch for that.
+    nonisolated static var macInstallsText: String {
+        HostContext.isHosted ? " Briglia for Mac can install updates by itself; the switch for that is in its Settings, not here." : ""
+    }
+    nonisolated static var upgradeCheckOnText: String { "✔ Update checks are on. Briglia checks for new versions and for known security problems in the tools it uses, and tells you once; this check never installs anything by itself — /upgrade does.\(macInstallsText) A version check is one HTTPS request to GitHub every 6 hours, and once a day one download of the same signed advisory list for everyone; both see this machine's IP address and the time, never a list of your tools." }
+    nonisolated static var upgradeCheckOffText: String { "✔ Automatic update checks are off. Briglia makes no automatic update or advisory requests and sends no update or tool-security notices. /upgrade check requests a check now. /upgrade still works.\(macInstallsText) /upgradecheck on turns automatic checks back on." }
 
     nonisolated static func upgradeCheckReply(status: UpdateNoticeText.Status, tools: LocalToolsText.Status? = nil) -> String {
         (["🔔 " + status.part] + status.details + status.reasons.map { "⚠ " + $0.en }).joined(separator: "\n")
             + (tools.map { "\n🧰 " + $0.part + $0.reasons.map { "\n⚠ " + $0.en }.joined() } ?? "")
-            + "\nAutomatic checks cover new versions and known security problems in the tools Briglia uses. Briglia tells you once and never installs anything by itself. /upgradecheck on|off"
+            + "\nAutomatic checks cover new versions and known security problems in the tools Briglia uses. Briglia tells you once, and a check never installs anything by itself.\(macInstallsText) /upgradecheck on|off"
     }
 
     // MARK: - /upgrade display (§5.6)

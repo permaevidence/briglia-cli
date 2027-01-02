@@ -54,12 +54,14 @@ extension OpenRouterService {
         providerLabel: String,
         model: String,
         silenceRetryLimit: Int? = nil,
-        patient: PatientRetry? = nil
+        patient: PatientRetry? = nil,
+        networkWait mainNetworkWait: NetworkWait? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         var attempt = 1
         var lastError: Error?
         var silenceTimeouts = 0
         var patientUsed = false
+        var networkWait = mainNetworkWait
         let bodyBytes = request.httpBody?.count ?? 0
 
         // The bound is the larger of the two schedules; each status class
@@ -69,6 +71,7 @@ extension OpenRouterService {
             let attemptStarted = ProcessInfo.processInfo.systemUptime
 
             do {
+                try ModelRetry.checkSendForTesting()
                 let (data, response) = try await KeyedHTTP.modelData(for: request)
 
                 guard let httpResponse = response as? HTTPURLResponse else {
@@ -157,6 +160,7 @@ extension OpenRouterService {
                 throw error
             } catch {
                 lastError = error
+                if try await networkWait?.waited(after: error, provider: providerLabel, model: model) == true { continue }
                 // Researcher rounds only: a silence timeout is retried at most
                 // `silenceRetryLimit` times; the schedule below is untouched.
                 // Classified here, at the chat boundary, from this attempt's

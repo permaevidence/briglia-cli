@@ -94,7 +94,9 @@ final class UpgradeWork: @unchecked Sendable {
         if dirty { increment(); return nil }
         guard clock() - last >= 120 else { return nil }
         guard let machine else { return try body(generation) }
-        guard case .acquired(let held) = UpgradeFiles.take(machine) else { return nil }
+        // Shared: the assistants look at this clock every two seconds, often in the same moment. One that is only looking
+        // doesn't make the others read as busy. A change still waits for its turn until the decision is written.
+        guard case .acquired(let held) = UpgradeFiles.take(machine, shared: true) else { return nil }
         defer { held.release() }
         var words = [UInt64](repeating: 0, count: 2)
         guard words.withUnsafeMutableBytes({ pread(held.fd, $0.baseAddress!, $0.count, 0) == $0.count }),
@@ -107,10 +109,28 @@ extension UpgradeService {
     static func minimumHostAPI(_ manifest: ReleaseSigning.Manifest) -> Int? {
         guard let object = try? JSONSerialization.jsonObject(with: manifest.payload) as? [String: Any] else { return nil }
         guard let field = object["min_host_api"] else { return 1 }
-        guard let number = field as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              !["f", "d"].contains(String(cString: number.objCType)),
-              let minimum = Int(number.stringValue), minimum > 0 else { return nil }
+        guard let minimum = wholeNumber(field), minimum > 0 else { return nil }
         return minimum
+    }
+
+    private static func wholeNumber(_ field: Any) -> Int? {
+        guard let number = field as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !["f", "d"].contains(String(cString: number.objCType)) else { return nil }
+        return Int(number.stringValue)
+    }
+
+    /// Hours after its release before a version may be installed without anybody asking for it. In that time a bad
+    /// one can be withdrawn. Never less than `shortestWait`.
+    static let normalWait = 72
+    static let shortestWait = 4
+    static let waits = shortestWait...720
+
+    /// Only the signed manifest can name another wait. Anything it can't mean counts as the normal one.
+    static func automaticWait(_ manifest: ReleaseSigning.Manifest) -> Int {
+        guard let object = try? JSONSerialization.jsonObject(with: manifest.payload) as? [String: Any],
+              let field = object["autoWaitHours"], let hours = wholeNumber(field),
+              waits.contains(hours) else { return normalWait }
+        return hours
     }
 
     static func hostRefusal(_ manifest: ReleaseSigning.Manifest, maximum: Int = HostContext.hostMaximum) -> String? {
@@ -124,8 +144,13 @@ extension UpgradeService {
 }
 
 extension UpgradeIntent {
-    mutating func authorize(now: Int, read: (UpgradeAuthority) -> UpgradeAuthority.Validity = { $0.validity() }) -> Bool {
+    mutating func authorize(now: Int, host: HostUpdates = .shared,
+                            read: (UpgradeAuthority) -> UpgradeAuthority.Validity = { $0.validity() }) -> Bool {
         guard active, !decided else { return false }
+        if automatic == true {
+            guard !automaticOver(Self.automaticStart, now: now), supervised(host) else { notStarted(now); return false }
+            return true
+        }
         var valid = false, unknown = false
         for index in grants.indices where grants[index].steps.contains(.cli) {
             switch read(grants[index].authority) {
@@ -144,7 +169,11 @@ extension UpgradeIntent {
             barrierID = nil
             previousPair = nil
         }
-        if reason == "busy_return" || rollback || reason == "offline" || reason == "older_feed" {
+        if automatic == true, rollback {
+            finish(.failed, code: "stuck_recovery", detail: "rolled_back", now: now)
+        } else if automatic == true, reason == "offline" || reason == "older_feed" {
+            finish(.failed, code: reason, now: now)
+        } else if reason == "busy_return" || rollback || reason == "offline" || reason == "older_feed" {
             if reason != "busy_return" {
                 let delays = [900, 3600, 14400]
                 guard attempts < delays.count else { finish(.failed, code: reason, now: now); return }
@@ -199,6 +228,8 @@ struct IntentPublication {
                     return try UpgradeAuthority.serialized(record.grants, for: .cli) {
                         _ = try files.confirm(record, id: id)
                         guard record.authorize(now: now) else { try files.save(record); return .busy }
+                        // Then it waits for the next word, within its time.
+                        guard record.automatic != true || HostUpdates.shared.permitted(id) else { return .busy }
                         if let why = UpgradeService.hostRefusal(manifest) { return UpgradeCoordinator.Reason(rawValue: why) ?? .invalid }
                         guard manifest.expires.timeIntervalSince1970 > Double(now) else { return .invalid }
                         guard !HostExitPlan.closing, !Task.isCancelled,
@@ -206,7 +237,12 @@ struct IntentPublication {
                               solo || MemberEntry.current?.held == true,
                               solo != CoordinationMode.active else { return .busy }
                         let saved = try UpgradeWork.shared.withFree { current -> Bool in
-                            guard current == work, cancellation.closeCancellation() else { return false }
+                            guard current == work else { return false }
+                            // The Mac may have slept since: the word and the time once more, now that nothing waits any longer.
+                            if record.automatic == true {
+                                guard HostUpdates.shared.permitted(id), !record.automaticOver(UpgradeIntent.automaticStart, now: clock()) else { return false }
+                            }
+                            guard cancellation.closeCancellation() else { return false }
                             record.barrierID = barrierID
                             record.previousPair = old
                             record.steps[0].state = .deciding

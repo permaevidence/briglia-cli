@@ -101,6 +101,8 @@ enum UpdateNoticeText {
         } else if let o = observed, o.expires <= now {
             part = "Briglia \(o.version) was seen on \(day(o.firstSeenAt)); current release information cannot be confirmed"
             reason("release information expired (stale)", "informazioni sulla versione scadute (non aggiornate)")
+        } else if let o = observed, o.sequence > installed, record?.lowerSince != nil {
+            part = "Briglia \(o.version) was seen on \(day(o.firstSeenAt)), but it is not offered at the moment"
         } else if let o = observed, o.sequence > installed, !o.hasBuild {
             part = "Briglia \(o.version) published; no build for this platform yet"
         } else if let o = observed, o.sequence > installed {
@@ -122,8 +124,8 @@ enum UpdateNoticeText {
         }
         if setting.enabled, let r = record {
             if let since = r.lowerSince, now.timeIntervalSince(since) > UpdateNotice.attentionAfter {
-                reason("the release information Briglia receives is older than what it already saw (GitHub may be lagging, or the check is being replayed)",
-                       "le informazioni ricevute sono più vecchie di quelle già viste (GitHub potrebbe essere in ritardo, o il controllo viene ripetuto)")
+                reason("the release information Briglia receives is older than what it already saw (a version was withdrawn, GitHub may be lagging, or the check is being replayed)",
+                       "le informazioni ricevute sono più vecchie di quelle già viste (una versione è stata ritirata, GitHub potrebbe essere in ritardo, o il controllo viene ripetuto)")
             }
             if let since = r.inconsistentSince, now.timeIntervalSince(since) > UpdateNotice.attentionAfter {
                 reason("release information inconsistent", "informazioni sulla versione incoerenti")
@@ -136,7 +138,7 @@ enum UpdateNoticeText {
         if saveFailed {
             reason("update state cannot be saved", "lo stato degli aggiornamenti non può essere salvato")
         }
-        details.append("update checks: \(setting.enabled ? "on — every 6 hours Briglia downloads the signed release manifest from GitHub (reveals this machine's IP address and timing); it never installs anything by itself" : "off — no automatic requests. Sending /upgrade check requests a check now.")")
+        details.append("update checks: \(setting.enabled ? "on — every 6 hours Briglia downloads the signed release manifest from GitHub (reveals this machine's IP address and timing); this check never installs anything by itself" : "off — no automatic requests. Sending /upgrade check requests a check now.")")
         details.append("last successful check: \(s.lastSuccess.map { age($0, now: now) } ?? "never")" + (s.lastCheckProblem.map { "; last problem: \($0)" } ?? ""))
         if let o = observed {
             details.append("newest release seen: \(o.version) (sequence \(o.sequence), first seen \(day(o.firstSeenAt)), information valid until \(day(o.expires)))")

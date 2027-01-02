@@ -161,6 +161,8 @@ extension UpgradeIntentSelftest {
         if !killing && ["repair-closed", "repair-unlink"].contains(point) {
             guard case .value(let j) = UpgradeBarrier.journal(), j.phase == .moving,
                   UpgradeBarrier.current()?.state == .closed else { throw ExitCode(1) }
+            // The update before this had noted its version. Interrupted right after it was closed, that is still there.
+            guard UpgradeBarrier.automaticRefusal(999) == (point == "repair-closed" ? .putBack : nil) else { throw ExitCode(1) }
             // A subsequent journal is outside this repair's authority.
             let file = settings.paths.journal
             let original = try Data(contentsOf: file)
@@ -193,6 +195,7 @@ extension UpgradeIntentSelftest {
                       UpgradeJournal.verifyPair(j, expect: evidence.pair) else { throw ExitCode(1) }
                 lock.release()
                 guard UpgradeCoordinator.recoverCommand(settings).ok else { throw ExitCode(1) }
+                guard UpgradeBarrier.automaticRefusal(999) == nil else { throw ExitCode(1) }
             }
             var next = settings
             next.solo = true
